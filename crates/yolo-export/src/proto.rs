@@ -31,7 +31,6 @@ fn put_str(out: &mut Vec<u8>, field: u32, s: &str) {
 #[derive(Clone, Debug)]
 pub enum Attr {
     Int(i64),
-    Float(f32),
     Ints(Vec<i64>),
     Str(String),
 }
@@ -60,11 +59,6 @@ impl Node {
             let mut at = Vec::new();
             put_str(&mut at, 1, name);
             match a {
-                Attr::Float(f) => {
-                    tag(&mut at, 2, 5);
-                    at.extend_from_slice(&f.to_le_bytes());
-                    put_varint(&mut at, 20, 1);
-                }
                 Attr::Int(i) => {
                     put_varint(&mut at, 3, *i);
                     put_varint(&mut at, 20, 2);

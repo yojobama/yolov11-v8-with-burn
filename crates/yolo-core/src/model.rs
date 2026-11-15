@@ -13,7 +13,7 @@ enum Spec {
     C2f { c: usize, shortcut: bool },
     C3k2 { c: usize, c3k: bool, e: f64 },
     Sppf { c: usize, k: usize },
-    C2psa { c: usize },
+    C2psa,
     Up,
     Cat,
 }
@@ -63,7 +63,7 @@ fn table_v11() -> (Vec<Row>, [isize; 3]) {
         (vec![-1], 1, Conv { c: 1024, k: 3, s: 2 }),
         (vec![-1], 2, C3k2 { c: 1024, c3k: true, e: 0.5 }),
         (vec![-1], 1, Sppf { c: 1024, k: 5 }),
-        (vec![-1], 2, C2psa { c: 1024 }),
+        (vec![-1], 2, C2psa),
         (vec![-1], 1, Up),
         (vec![-1, 6], 1, Cat),
         (vec![-1], 2, C3k2 { c: 512, c3k: false, e: 0.5 }),
@@ -166,7 +166,7 @@ impl Yolo {
         let mut froms = Vec::new();
         for (i, (from, rep, spec)) in rows.iter().enumerate() {
             let abs: Vec<usize> =
-                from.iter().map(|&f| if f < 0 { (i as isize + f + 1 + 0) as usize } else { f as usize + 1 }).collect();
+                from.iter().map(|&f| if f < 0 { (i as isize + f + 1) as usize } else { f as usize + 1 }).collect();
             // ch[0] is the image; layer j output is ch[j+1]. `-1` => previous layer output => ch[i].
             let c1 = ch[abs[0]];
             let n = if *rep > 1 { py_round(*rep as f64 * depth).max(1) } else { *rep };
@@ -177,18 +177,18 @@ impl Yolo {
                 }
                 Spec::C2f { c, shortcut } => {
                     let c2 = scale_c(*c);
-                    (Layer::C2f(C2f::c2f(c1, c2, n, *shortcut, device)), c2)
+                    (Layer::C2f(C2f::new_c2f(c1, c2, n, *shortcut, device)), c2)
                 }
                 Spec::C3k2 { c, c3k, e } => {
                     let c2 = scale_c(*c);
                     let c3k = *c3k || matches!(cfg.scale, Scale::M | Scale::L | Scale::X);
-                    (Layer::C2f(C2f::c3k2(c1, c2, n, c3k, *e, device)), c2)
+                    (Layer::C2f(C2f::new_c3k2(c1, c2, n, c3k, *e, device)), c2)
                 }
                 Spec::Sppf { c, k } => {
                     let c2 = scale_c(*c);
                     (Layer::Sppf(Sppf::new(c1, c2, *k, device)), c2)
                 }
-                Spec::C2psa { .. } => (Layer::C2psa(C2psa::new(c1, n, device)), c1),
+                Spec::C2psa => (Layer::C2psa(C2psa::new(c1, n, device)), c1),
                 Spec::Up => (
                     Layer::Up(Interpolate2dConfig::new().with_scale_factor(Some([2.0, 2.0])).init()),
                     c1,

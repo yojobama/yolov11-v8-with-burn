@@ -88,6 +88,7 @@ impl C3k {
 }
 
 /// Inner block of C3k2: a plain Bottleneck or a C3k.
+#[allow(clippy::large_enum_variant)] // variants are built once at model construction
 #[derive(Module, Debug)]
 pub enum Inner {
     Bottleneck(Bottleneck),
@@ -113,7 +114,7 @@ pub struct C2f {
 }
 
 impl C2f {
-    pub fn c2f(c1: usize, c2: usize, n: usize, shortcut: bool, device: &Device) -> Self {
+    pub fn new_c2f(c1: usize, c2: usize, n: usize, shortcut: bool, device: &Device) -> Self {
         let c = (c2 as f64 * 0.5) as usize;
         Self {
             cv1: ConvBlock::new(c1, 2 * c, 1, 1, 1, true, device),
@@ -125,7 +126,7 @@ impl C2f {
         }
     }
 
-    pub fn c3k2(c1: usize, c2: usize, n: usize, c3k: bool, e: f64, device: &Device) -> Self {
+    pub fn new_c3k2(c1: usize, c2: usize, n: usize, c3k: bool, e: f64, device: &Device) -> Self {
         let c = (c2 as f64 * e) as usize;
         Self {
             cv1: ConvBlock::new(c1, 2 * c, 1, 1, 1, true, device),

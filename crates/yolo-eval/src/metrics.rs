@@ -40,27 +40,31 @@ impl MapAccumulator {
             self.gt_per_class[g.cls] += 1;
         }
         let mut tps = vec![[false; 10]; dets.len()];
-        // IoU matrix restricted to same-class pairs
-        let mut pairs: Vec<(f32, usize, usize)> = Vec::new();
+        // IoU for same-class (gt, det) pairs; `dets` must be ordered by descending confidence.
+        let mut pairs: Vec<(f32, usize, usize)> = Vec::new(); // (iou, gt, det)
         for (di, d) in dets.iter().enumerate() {
             for (gi, g) in gts.iter().enumerate() {
                 if d.cls == g.cls {
-                    let v = iou([d.x1, d.y1, d.x2, d.y2], [g.x1, g.y1, g.x2, g.y2]);
-                    pairs.push((v, di, gi));
+                    pairs.push((iou([d.x1, d.y1, d.x2, d.y2], [g.x1, g.y1, g.x2, g.y2]), gi, di));
                 }
             }
         }
+        // Same matching rule as Ultralytics: per IoU threshold, each detection keeps its best-IoU gt, then
+        // each gt keeps the lowest-index (highest-confidence) detection among those. Not a global greedy match.
         pairs.sort_by(|a, b| b.0.partial_cmp(&a.0).unwrap_or(std::cmp::Ordering::Equal));
         for (ti, &thr) in IOU_THRESHOLDS.iter().enumerate() {
-            let mut used_d = vec![false; dets.len()];
-            let mut used_g = vec![false; gts.len()];
-            for &(v, di, gi) in &pairs {
-                if v < thr {
-                    break;
+            let mut best_for_det: Vec<Option<usize>> = vec![None; dets.len()]; // det -> gt
+            for &(v, gi, di) in &pairs {
+                if v >= thr && best_for_det[di].is_none() {
+                    best_for_det[di] = Some(gi);
                 }
-                if !used_d[di] && !used_g[gi] {
-                    used_d[di] = true;
-                    used_g[gi] = true;
+            }
+            let mut gt_taken = vec![false; gts.len()];
+            for (di, g) in best_for_det.iter().enumerate() {
+                if let Some(gi) = *g
+                    && !gt_taken[gi]
+                {
+                    gt_taken[gi] = true;
                     tps[di][ti] = true;
                 }
             }
@@ -180,6 +184,18 @@ mod tests {
         let m = acc.compute();
         assert!((m.recall - 1.0).abs() < 1e-6);
         assert!((m.map50 - 0.5).abs() < 0.02, "{m:?}");
+    }
+
+    #[test]
+    fn matching_follows_ultralytics_not_global_greedy() {
+        // det0 (conf high) overlaps gt0 best; det1 overlaps gt0 (0.8) and gt1 (0.7). Ultralytics gives det1 its
+        // best gt (gt0), then gt0 keeps det0, so det1 is NOT matched to gt1.
+        let gts = [g(0., 0., 10., 10., 0), g(0., 6., 10., 16., 0)];
+        let dets = [d(0., 0., 10., 10., 0.9, 0), d(0., 2., 10., 12., 0.8, 0)];
+        let mut acc = MapAccumulator::new(1);
+        acc.update(&dets, &gts);
+        assert!(acc.preds[0].tp[0]);
+        assert!(!acc.preds[1].tp[0]);
     }
 
     #[test]

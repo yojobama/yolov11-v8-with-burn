@@ -93,3 +93,48 @@ fn make_batch(ds: &YoloDataset, idxs: &[usize], cfg: &LoaderConfig, rng: &mut Rn
     }
     Ok(Batch { images, labels, size: s })
 }
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::augment::AugmentConfig;
+    use crate::dataset::{DataConfig, YoloDataset};
+    use crate::synth;
+
+    fn dataset(tag: &str, n: usize) -> (Arc<YoloDataset>, std::path::PathBuf) {
+        let dir = std::env::temp_dir().join(format!("yolo_loader_{tag}_{}", std::process::id()));
+        synth::generate(&dir, n, 2, 48, 7).unwrap();
+        let cfg = DataConfig::load(&dir.join("data.yaml")).unwrap();
+        (Arc::new(YoloDataset::open(&cfg.train, 3).unwrap()), dir)
+    }
+
+    #[test]
+    fn epoch_yields_all_batches_in_range() {
+        let (ds, dir) = dataset("aug", 10);
+        let cfg = LoaderConfig { batch: 4, imgsz: 48, shuffle: true, augment: Some(AugmentConfig::default()), workers: 3, seed: 1, drop_last: true };
+        let loader = Loader::new(ds, cfg);
+        assert_eq!(loader.num_batches(), 2);
+        let batches: Vec<Batch> = loader.epoch(0).into_iter().map(|b| b.unwrap()).collect();
+        assert_eq!(batches.len(), 2);
+        for b in batches {
+            assert_eq!(b.images.len(), 4 * 3 * 48 * 48);
+            assert!(b.images.iter().all(|v| (0.0..=1.0).contains(v)));
+            for ls in &b.labels {
+                for l in ls {
+                    assert!(l.x1 >= 0.0 && l.y1 >= 0.0 && l.x2 <= 48.0 && l.y2 <= 48.0 && l.x2 > l.x1 && l.y2 > l.y1 && l.cls < 3);
+                }
+            }
+        }
+        std::fs::remove_dir_all(dir).ok();
+    }
+
+    #[test]
+    fn eval_loader_keeps_every_image_without_augmentation() {
+        let (ds, dir) = dataset("eval", 7);
+        let cfg = LoaderConfig { batch: 3, imgsz: 48, shuffle: false, augment: None, workers: 2, seed: 0, drop_last: false };
+        let loader = Loader::new(ds, cfg);
+        let total: usize = loader.epoch(0).into_iter().map(|b| b.unwrap().labels.len()).sum();
+        assert_eq!(total, 7);
+        std::fs::remove_dir_all(dir).ok();
+    }
+}

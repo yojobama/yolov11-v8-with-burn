@@ -37,7 +37,7 @@ fn ir_version(opset: i64) -> i64 {
 }
 
 fn v1(t: &Tensor<1>) -> Vec<f32> {
-    t.clone().into_data().to_vec::<f32>().expect("f32 parameter")
+    t.clone().into_data().try_to_vec::<f32>().expect("f32 parameter")
 }
 
 #[derive(Clone, Copy)]
@@ -56,7 +56,7 @@ impl Emitter {
     fn conv_block(&mut self, cb: &ConvBlock, x: &str, s: Shape) -> (String, Shape) {
         let w = cb.conv.weight.val();
         let [co, ci_g, kh, kw] = w.dims();
-        let mut wd = w.into_data().to_vec::<f32>().expect("f32 weight");
+        let mut wd = w.into_data().try_to_vec::<f32>().expect("f32 weight");
         let gamma = v1(&cb.bn.gamma.val());
         let beta = v1(&cb.bn.beta.val());
         let mean = v1(&cb.bn.running_mean.value());
@@ -172,7 +172,7 @@ impl Emitter {
         }
         let w = br.out.weight.val();
         let [co, ci, _, _] = w.dims();
-        let wn = self.g.f32_init("w", &[co, ci, 1, 1], &w.into_data().to_vec::<f32>().unwrap());
+        let wn = self.g.f32_init("w", &[co, ci, 1, 1], &w.into_data().try_to_vec::<f32>().unwrap());
         let bias = v1(&br.out.bias.as_ref().expect("output conv has bias").val());
         let bn = self.g.f32_init("b", &[co], &bias);
         let o = self.g.conv(&y, wn, bn, [1, 1], [1, 1], [0, 0], 1);
@@ -202,7 +202,7 @@ pub fn export_onnx(yolo: &Yolo, opts: &ExportOptions) -> Result<Vec<u8>> {
     if !(MIN_OPSET..=MAX_OPSET).contains(&opts.opset) {
         bail!("opset {} is not supported (supported: {MIN_OPSET}..={MAX_OPSET})", opts.opset);
     }
-    if opts.imgsz % 32 != 0 {
+    if !opts.imgsz.is_multiple_of(32) {
         bail!("imgsz must be a multiple of 32, got {}", opts.imgsz);
     }
     let cfg = yolo.cfg;

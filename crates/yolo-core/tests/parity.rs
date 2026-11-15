@@ -9,7 +9,7 @@ use yolo_core::{YoloConfig, decode::decode, Yolo};
 
 fn read(st: &SafeTensors, name: &str) -> (Vec<usize>, Vec<f32>) {
     let t = st.tensor(name).unwrap();
-    let v = t.data().chunks_exact(4).map(|b| f32::from_le_bytes([b[0], b[1], b[2], b[3]])).collect();
+    let v = t.data().as_chunks::<4>().0.iter().map(|b| f32::from_le_bytes(*b)).collect();
     (t.shape().to_vec(), v)
 }
 
@@ -40,7 +40,7 @@ fn run(model: &str, cfg_name: &str) {
     let strides = yolo.strides;
     let dec = decode(&raw, &strides, cfg.reg_max);
 
-    let got = |t: Tensor<3>| t.into_data().to_vec::<f32>().unwrap();
+    let got = |t: Tensor<3>| t.into_data().try_to_vec::<f32>().unwrap();
     let d_box = max_diff(&got(raw.boxes.clone()), &read(&st, "boxes").1);
     let d_sc = max_diff(&got(raw.scores.clone()), &read(&st, "scores").1);
     let ref_dec = read(&st, "decoded").1;
@@ -52,12 +52,22 @@ fn run(model: &str, cfg_name: &str) {
     assert!(d_dec < 2e-4 * dec_scale, "decoded output diverges (scale {dec_scale})");
 }
 
-#[test]
-fn v8n_matches_ultralytics() {
-    run("yolov8n", "v8n");
+macro_rules! parity {
+    ($($test:ident: $model:literal, $cfg:literal;)*) => {$(
+        #[test]
+        fn $test() {
+            run($model, $cfg);
+        }
+    )*};
 }
 
-#[test]
-fn v11n_matches_ultralytics() {
-    run("yolo11n", "v11n");
+parity! {
+    v8n_matches_ultralytics: "yolov8n", "v8n";
+    v8s_matches_ultralytics: "yolov8s", "v8s";
+    v8m_matches_ultralytics: "yolov8m", "v8m";
+    v8l_matches_ultralytics: "yolov8l", "v8l";
+    v11n_matches_ultralytics: "yolo11n", "v11n";
+    v11s_matches_ultralytics: "yolo11s", "v11s";
+    v11m_matches_ultralytics: "yolo11m", "v11m";
+    v11l_matches_ultralytics: "yolo11l", "v11l";
 }

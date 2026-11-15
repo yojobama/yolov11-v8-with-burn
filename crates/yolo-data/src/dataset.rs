@@ -168,6 +168,21 @@ pub fn letterbox(s: Sample, size: usize) -> Sample {
     Sample { img: canvas, labels }
 }
 
+/// Letterbox a standalone image to `size`x`size`. Returns the canvas, the scale ratio and the (x, y) padding.
+pub fn letterbox_image(img: &RgbImage, size: usize) -> (RgbImage, f32, (u32, u32)) {
+    let (w, h) = (img.width() as f32, img.height() as f32);
+    let r = size as f32 / w.max(h);
+    let resized = if (r - 1.0).abs() > 1e-6 {
+        image::imageops::resize(img, ((w * r).round() as u32).max(1), ((h * r).round() as u32).max(1), FilterType::Triangle)
+    } else {
+        img.clone()
+    };
+    let pad = ((size as u32 - resized.width()) / 2, (size as u32 - resized.height()) / 2);
+    let mut canvas = RgbImage::from_pixel(size as u32, size as u32, image::Rgb([114, 114, 114]));
+    image::imageops::replace(&mut canvas, &resized, pad.0 as i64, pad.1 as i64);
+    (canvas, r, pad)
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -187,19 +202,4 @@ mod tests {
         assert_eq!(o.img.get_pixel(0, 0).0, [114, 114, 114]);
         assert_eq!(o.img.get_pixel(50, 50).0, [0, 0, 0]);
     }
-}
-
-/// Letterbox a standalone image to `size`x`size`. Returns the canvas, the scale ratio and the (x, y) padding.
-pub fn letterbox_image(img: &RgbImage, size: usize) -> (RgbImage, f32, (u32, u32)) {
-    let (w, h) = (img.width() as f32, img.height() as f32);
-    let r = size as f32 / w.max(h);
-    let resized = if (r - 1.0).abs() > 1e-6 {
-        image::imageops::resize(img, ((w * r).round() as u32).max(1), ((h * r).round() as u32).max(1), FilterType::Triangle)
-    } else {
-        img.clone()
-    };
-    let pad = ((size as u32 - resized.width()) / 2, (size as u32 - resized.height()) / 2);
-    let mut canvas = RgbImage::from_pixel(size as u32, size as u32, image::Rgb([114, 114, 114]));
-    image::imageops::replace(&mut canvas, &resized, pad.0 as i64, pad.1 as i64);
-    (canvas, r, pad)
 }
