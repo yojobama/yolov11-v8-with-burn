@@ -55,7 +55,7 @@ def main():
         if nk:
             w[nk] = t.detach().float().contiguous()
     save_file(w, str(out / "weights.safetensors"))
-    x = torch.rand(1, 3, imgsz, imgsz)
+    x = torch.rand(2, 3, imgsz, imgsz)
     with torch.no_grad():
         res = net(x)
     dec, raw = res if isinstance(res, tuple) else (res, None)
@@ -63,8 +63,26 @@ def main():
     if raw is not None:
         ref["boxes"] = raw["boxes"].contiguous()
         ref["scores"] = raw["scores"].contiguous()
+    # --- reference loss on random targets (normalised xywh), batch of 2 images
+    from types import SimpleNamespace
+
+    g = torch.Generator().manual_seed(1)
+    n_t = 6
+    batch_idx = torch.tensor([0, 0, 0, 1, 1, 1], dtype=torch.float32)
+    cls = torch.randint(0, 80, (n_t,), generator=g).float()
+    cxy = 0.2 + 0.6 * torch.rand(n_t, 2, generator=g)
+    wh = 0.05 + 0.4 * torch.rand(n_t, 2, generator=g)
+    bxs = torch.cat([cxy, wh], 1)
+    net.args = SimpleNamespace(box=7.5, cls=0.5, dfl=1.5)
+    crit = net.init_criterion()
+    with torch.no_grad():
+        _, items = crit(raw, {"batch_idx": batch_idx, "cls": cls, "bboxes": bxs})
+    ref["tgt_batch_idx"] = batch_idx
+    ref["tgt_cls"] = cls
+    ref["tgt_bboxes"] = bxs
+    ref["loss_items"] = torch.stack([items[k].detach().float().reshape(()) for k in ("box_loss", "cls_loss", "dfl_loss")]) if "box_loss" in items else torch.stack([v.detach().float().reshape(()) for v in items.values()])
     save_file(ref, str(out / "ref.safetensors"))
-    print(f"{name}: {len(w)} tensors, decoded {tuple(dec.shape)}")
+    print(f"{name}: {len(w)} tensors, decoded {tuple(dec.shape)}, loss items {ref['loss_items'].tolist()}")
 
 
 if __name__ == "__main__":
