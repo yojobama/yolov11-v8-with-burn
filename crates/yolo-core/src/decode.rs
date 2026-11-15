@@ -1,0 +1,51 @@
+// SPDX-License-Identifier: AGPL-3.0-or-later
+use crate::model::RawOutput;
+use burn::prelude::*;
+use burn::tensor::activation::{sigmoid, softmax};
+
+/// Anchor centres (x+0.5, y+0.5 in grid units) and strides, `[A, 2]` and `[A, 1]`.
+pub fn make_anchors(feat_hw: &[[usize; 2]], strides: &[usize], device: &Device) -> (Tensor<2>, Tensor<2>) {
+    let mut pts = Vec::new();
+    let mut st = Vec::new();
+    for (hw, &s) in feat_hw.iter().zip(strides) {
+        for y in 0..hw[0] {
+            for x in 0..hw[1] {
+                pts.push(x as f32 + 0.5);
+                pts.push(y as f32 + 0.5);
+                st.push(s as f32);
+            }
+        }
+    }
+    let a = st.len();
+    (
+        Tensor::<2>::from_data(TensorData::new(pts, [a, 2]), device),
+        Tensor::<2>::from_data(TensorData::new(st, [a, 1]), device),
+    )
+}
+
+/// DFL expectation: `[B, 4*reg_max, A]` -> `[B, 4, A]`.
+pub fn dfl(boxes: Tensor<3>, reg_max: usize) -> Tensor<3> {
+    let [b, _, a] = boxes.dims();
+    let device = boxes.device();
+    let p = softmax(boxes.reshape([b, 4, reg_max, a]), 2);
+    let proj = Tensor::<1>::from_data(TensorData::new((0..reg_max).map(|i| i as f32).collect::<Vec<_>>(), [reg_max]), &device)
+        .reshape([1, 1, reg_max, 1]);
+    (p * proj).sum_dim(2).reshape([b, 4, a])
+}
+
+/// Decode into `[B, 4 + nc, A]` with xywh boxes in input pixels and sigmoid scores.
+pub fn decode(raw: &RawOutput, strides: &[usize], reg_max: usize) -> Tensor<3> {
+    let device = raw.boxes.device();
+    let (anchors, st) = make_anchors(&raw.feat_hw, strides, &device);
+    let anchors = anchors.transpose().unsqueeze_dim::<3>(0); // [1,2,A]
+    let st = st.transpose().unsqueeze_dim::<3>(0); // [1,1,A]
+    let d = dfl(raw.boxes.clone(), reg_max);
+    let lt = d.clone().narrow(1, 0, 2);
+    let rb = d.narrow(1, 2, 2);
+    let x1y1 = anchors.clone() - lt;
+    let x2y2 = anchors + rb;
+    let c = (x1y1.clone() + x2y2.clone()).mul_scalar(0.5);
+    let wh = x2y2 - x1y1;
+    let boxes = Tensor::cat(vec![c, wh], 1) * st;
+    Tensor::cat(vec![boxes, sigmoid(raw.scores.clone())], 1)
+}
