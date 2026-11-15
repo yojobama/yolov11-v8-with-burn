@@ -1,0 +1,9 @@
+/target/
+/runs/
+/datasets/
+/weights/
+*.pt
+*.onnx
+*.safetensors
+*.mpk
+*.log

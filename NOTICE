@@ -1,0 +1,12 @@
+yolo-burn — Copyright (C) 2026 yojobama
+Licensed under the GNU Affero General Public License v3.0 or later (see LICENSE).
+
+This project implements the YOLOv8 and YOLO11 model architectures from
+Ultralytics (https://github.com/ultralytics/ultralytics), which are licensed
+under AGPL-3.0 (or a commercial Enterprise License). Pretrained weights
+published by Ultralytics are under the same terms. This project is therefore
+distributed under AGPL-3.0-or-later; anyone using it commercially without
+complying with the AGPL needs an Ultralytics Enterprise License.
+
+Built on Burn (MIT OR Apache-2.0), https://github.com/tracel-ai/burn.
+Dependency licenses are checked with `cargo deny check licenses`.
