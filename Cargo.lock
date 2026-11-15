@@ -7310,6 +7310,12 @@ dependencies = [
  "anyhow",
  "burn",
  "clap",
+ "serde_json",
+ "yolo-core",
+ "yolo-data",
+ "yolo-eval",
+ "yolo-export",
+ "yolo-train",
 ]
 
 [[package]]
@@ -7319,6 +7325,8 @@ dependencies = [
  "anyhow",
  "burn",
  "safetensors 0.6.2",
+ "serde",
+ "serde_json",
 ]
 
 [[package]]
@@ -7339,11 +7347,21 @@ dependencies = [
 ]
 
 [[package]]
+name = "yolo-export"
+version = "0.1.0"
+dependencies = [
+ "anyhow",
+ "burn",
+ "yolo-core",
+]
+
+[[package]]
 name = "yolo-train"
 version = "0.1.0"
 dependencies = [
  "anyhow",
  "burn",
+ "image",
  "safetensors 0.6.2",
  "serde",
  "serde_json",

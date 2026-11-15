@@ -1,6 +1,6 @@
 [workspace]
 resolver = "3"
-members = ["crates/yolo-core", "crates/yolo-eval", "crates/yolo-data", "crates/yolo-train", "crates/yolo-cli"]
+members = ["crates/yolo-core", "crates/yolo-eval", "crates/yolo-data", "crates/yolo-train", "crates/yolo-export", "crates/yolo-cli"]
 
 [workspace.package]
 version = "0.1.0"
@@ -9,7 +9,7 @@ license = "AGPL-3.0-or-later"
 rust-version = "1.95"
 
 [workspace.dependencies]
-burn = { version = "=0.23.0-pre.2", default-features = false, features = ["std", "vulkan", "autodiff", "fusion", "autotune", "store", "safetensors"] }
+burn = { version = "=0.23.0-pre.2", default-features = false, features = ["std", "vulkan", "autodiff", "fusion", "autotune", "store", "safetensors", "optim"] }
 clap = { version = "4", features = ["derive"] }
 anyhow = "1"
 safetensors = "0.6"

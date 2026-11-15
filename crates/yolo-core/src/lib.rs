@@ -6,6 +6,7 @@
 pub mod blocks;
 pub mod config;
 pub mod decode;
+pub mod io;
 pub mod model;
 
 pub use config::{Scale, Version, YoloConfig};

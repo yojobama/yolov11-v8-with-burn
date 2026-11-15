@@ -55,6 +55,10 @@ def main():
         if nk:
             w[nk] = t.detach().float().contiguous()
     save_file(w, str(out / "weights.safetensors"))
+    import json
+
+    short = ("v11" if "11" in name else "v8") + name[-1]
+    (out / "weights.json").write_text(json.dumps({"model": short, "num_classes": 80, "names": [f"c{i}" for i in range(80)], "imgsz": imgsz, "epoch": 0}))
     x = torch.rand(2, 3, imgsz, imgsz)
     with torch.no_grad():
         res = net(x)

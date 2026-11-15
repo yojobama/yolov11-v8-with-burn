@@ -13,3 +13,9 @@ path = "src/main.rs"
 burn.workspace = true
 clap.workspace = true
 anyhow.workspace = true
+yolo-core = { path = "../yolo-core" }
+yolo-data = { path = "../yolo-data" }
+yolo-eval = { path = "../yolo-eval" }
+yolo-train = { path = "../yolo-train" }
+serde_json = "1"
+yolo-export = { path = "../yolo-export" }
