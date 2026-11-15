@@ -1,6 +1,6 @@
 [workspace]
 resolver = "3"
-members = ["crates/yolo-core", "crates/yolo-cli"]
+members = ["crates/yolo-core", "crates/yolo-eval", "crates/yolo-cli"]
 
 [workspace.package]
 version = "0.1.0"
