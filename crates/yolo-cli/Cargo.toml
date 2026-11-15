@@ -1,0 +1,15 @@
+[package]
+name = "yolo-cli"
+version.workspace = true
+edition.workspace = true
+license.workspace = true
+rust-version.workspace = true
+
+[[bin]]
+name = "yolo-burn"
+path = "src/main.rs"
+
+[dependencies]
+burn.workspace = true
+clap.workspace = true
+anyhow.workspace = true
