@@ -202,3 +202,30 @@ fewer/lower-precision FLOPs helps); NCHW<->NHWC layout copies inside Burn's conv
 upstream change); slice-assign from concats and C2f splits 4 % (write producers straight into concat slices);
 element-wise glue 10 % (cast/scale and the loss; fusion of the casts is ~5 % at best); the optimiser's ~150 tiny
 launches (~9 ms when forced to finish; a multi-tensor kernel would cut launch overhead).
+
+### NHWC-native BatchNorm kernels, and what was ruled out
+
+Burn's convolutions run in NHWC and hand back an NCHW *view* of the NHWC buffer. Every non-fused op that read that view as
+NCHW paid a layout copy (`CopyPerpendicular`, 9 % of GPU time). The BatchNorm+SiLU forward/backward and the channel-sum
+kernels now detect such views, read the NHWC buffer directly (consecutive threads on consecutive channels, so the reads
+coalesce) and write their output as an NHWC buffer with an NCHW view, so conv -> BN -> conv chains stay copy-free
+(`tests/fused.rs::bn_accepts_nhwc_buffers_for_input_and_gradient`, mutation-checked). Layout copies dropped from 11.8 ms to
+1.3 ms per profiled step.
+
+| YOLOv8n, b8, 640 px, training step | before | now |
+|---|---|---|
+| f32 convs | 113.8 ms (70.3 img/s) | 100.0 ms (80.0 img/s) |
+| `YOLO_MIXED_CONV=1` | 97.5 ms (82 img/s) | 87.3 ms (91.7 img/s) |
+
+(PyTorch-ROCm: 129 ms, 62 img/s; the original Burn step was 186.5 ms.) A 15-epoch run with the mixed-precision path still
+trains normally (final loss 9.21, stock f32 9.23; single seed).
+
+Measured and not worth doing:
+- Multi-tensor optimiser: the 183 AdamW launches take 0.5 ms of GPU time per step in total; the ~9 ms seen with forced syncs is
+  host launch latency that overlaps with GPU work in a normal step.
+- Fusing the f16 casts into the BatchNorm kernels: the whole cast/scale overhead is ~3.5 ms of a 117 ms profiled step
+  (ElemwiseFuse 7.8 ms with f16 convs vs 4.3 ms without), so about 2 ms could be recovered, at the price of two-dtype kernels.
+- Fusing concats / writing into concat slices: slice-assign is 4 ms and moves the same bytes however it is launched; only
+  producing directly into the slice would remove it.
+- Convolution GEMMs (now ~50-60 % of the step): Burn already autotunes direct / im2col / CMMA implicit-GEMM per shape; a
+  hand-written kernel would have to beat those on every shape.
