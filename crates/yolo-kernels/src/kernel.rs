@@ -147,7 +147,26 @@ fn channel_stats_partial<F: Float>(
     partial.write(2 * cp + slot, k0);
 }
 
-/// Stage 2. One thread per channel: combine the partials into `stats = [mean (C), biased variance (C)]`.
+/// Threads per workgroup of the stage-2 kernels (one workgroup per channel).
+const FINAL_CUBE: u32 = 64;
+
+/// Sum of `sm[0..FINAL_CUBE]` into `sm[0]` (shared-memory tree; every unit of the cube must call it).
+#[cube]
+fn tree_sum<F: Float>(sm: &mut Shared<[F]>) {
+    sync_cube();
+    let mut active = CUBE_DIM / 2;
+    while active > 0 {
+        if UNIT_POS < active {
+            let other = sm[(UNIT_POS + active) as usize];
+            sm[UNIT_POS as usize] += other;
+        }
+        sync_cube();
+        active /= 2;
+    }
+}
+
+/// Stage 2. One workgroup per channel (strided loads + shared-memory tree, instead of one thread looping over all
+/// partials): combine the partials into `stats = [mean (C), biased variance (C)]`.
 #[cube(launch_unchecked, address_type = "dynamic")]
 fn channel_stats_final<F: Float>(
     partial: LinearView<'_, F>,
@@ -157,27 +176,34 @@ fn channel_stats_final<F: Float>(
     m: u32,
     #[define(F)] _dtype: ElemType,
 ) {
-    let c = ABSOLUTE_POS;
-    if c >= channels as usize {
-        terminate!();
-    }
+    let c = CUBE_POS;
     let cp = (channels * p) as usize;
+    let mut sm1 = Shared::<[F]>::new_slice(FINAL_CUBE as usize);
+    let mut sm2 = Shared::<[F]>::new_slice(FINAL_CUBE as usize);
     let mut s1 = F::new(0.0);
     let mut s2 = F::new(0.0);
-    for u in 0..p {
+    let mut u = UNIT_POS;
+    while u < p {
         let i = c * (p as usize) + (u as usize);
         s1 += partial.read(i);
         s2 += partial.read(cp + i);
+        u += FINAL_CUBE;
     }
-    let k0 = partial.read(2 * cp + c * (p as usize));
-    let mf = F::cast_from(m);
-    let mean_shifted = s1 / mf;
-    let mut var = s2 / mf - mean_shifted * mean_shifted;
-    if var < F::new(0.0) {
-        var = F::new(0.0);
+    sm1[UNIT_POS as usize] = s1;
+    sm2[UNIT_POS as usize] = s2;
+    tree_sum::<F>(&mut sm1);
+    tree_sum::<F>(&mut sm2);
+    if UNIT_POS == 0 {
+        let k0 = partial.read(2 * cp + c * (p as usize));
+        let mf = F::cast_from(m);
+        let mean_shifted = sm1[0] / mf;
+        let mut var = sm2[0] / mf - mean_shifted * mean_shifted;
+        if var < F::new(0.0) {
+            var = F::new(0.0);
+        }
+        stats.write(c, k0 + mean_shifted);
+        stats.write(channels as usize + c, var);
     }
-    stats.write(c, k0 + mean_shifted);
-    stats.write(channels as usize + c, var);
 }
 
 /// `y = silu((x - mean[c]) * rsqrt(var[c] + eps) * gamma[c] + beta[c])`.
@@ -231,8 +257,8 @@ pub(crate) fn batch_norm_silu_train(x: CubeTensor, gamma: CubeTensor, beta: Cube
     let work1 = channels * p;
     let cd1 = CubeDim::new(&client, work1);
     let cc1 = calculate_cube_count_elemwise(&client, work1, cd1);
-    let cd2 = CubeDim::new(&client, channels);
-    let cc2 = calculate_cube_count_elemwise(&client, channels, cd2);
+    let cd2 = CubeDim::new_1d(FINAL_CUBE);
+    let cc2 = CubeCount::Static(channels as u32, 1, 1);
     let total = shape.num_elements();
     let cd3 = CubeDim::new(&client, total);
     let cc3 = calculate_cube_count_elemwise(&client, total, cd3);
@@ -344,23 +370,29 @@ fn bn_silu_bwd_final<F: Float>(
     p: u32,
     #[define(F)] _dtype: ElemType,
 ) {
-    let c = ABSOLUTE_POS;
-    if c >= channels as usize {
-        terminate!();
-    }
+    let c = CUBE_POS;
     let cp = (channels * p) as usize;
+    let mut sm1 = Shared::<[F]>::new_slice(FINAL_CUBE as usize);
+    let mut sm2 = Shared::<[F]>::new_slice(FINAL_CUBE as usize);
     let mut sum_dz = F::new(0.0);
     let mut sum_dz_xhat = F::new(0.0);
-    for u in 0..p {
+    let mut u = UNIT_POS;
+    while u < p {
         let i = c * (p as usize) + (u as usize);
         sum_dz += partial.read(i);
         sum_dz_xhat += partial.read(cp + i);
+        u += FINAL_CUBE;
     }
-    red.write(c, sum_dz_xhat); // dgamma
-    red.write(channels as usize + c, sum_dz); // dbeta
+    sm1[UNIT_POS as usize] = sum_dz;
+    sm2[UNIT_POS as usize] = sum_dz_xhat;
+    tree_sum::<F>(&mut sm1);
+    tree_sum::<F>(&mut sm2);
+    if UNIT_POS == 0 {
+        red.write(c, sm2[0]); // dgamma
+        red.write(channels as usize + c, sm1[0]); // dbeta
+    }
 }
 
-/// `dx = gamma * invstd / m * (m * dz - dbeta - xhat * dgamma)`.
 #[cube(launch_unchecked, address_type = "dynamic")]
 fn bn_silu_bwd_dx<F: Float>(
     x: LinearView<'_, F>,
@@ -419,8 +451,8 @@ pub(crate) fn batch_norm_silu_backward(
     let work1 = channels * p;
     let cd1 = CubeDim::new(&client, work1);
     let cc1 = calculate_cube_count_elemwise(&client, work1, cd1);
-    let cd2 = CubeDim::new(&client, channels);
-    let cc2 = calculate_cube_count_elemwise(&client, channels, cd2);
+    let cd2 = CubeDim::new_1d(FINAL_CUBE);
+    let cc2 = CubeCount::Static(channels as u32, 1, 1);
     let total = shape.num_elements();
     let cd3 = CubeDim::new(&client, total);
     let cc3 = calculate_cube_count_elemwise(&client, total, cd3);
@@ -622,24 +654,28 @@ fn channel_sum_partial<F: Float>(
     partial.write(slot, s);
 }
 
-/// Stage 2: one thread per channel adds up its partials.
+/// Stage 2: one workgroup per channel adds up its partials.
 #[cube(launch_unchecked, address_type = "dynamic")]
 fn channel_sum_final<F: Float>(
     partial: LinearView<'_, F>,
     mut sums: LinearViewMut<'_, F>,
-    channels: u32,
+    _channels: u32,
     p: u32,
     #[define(F)] _dtype: ElemType,
 ) {
-    let c = ABSOLUTE_POS;
-    if c >= channels as usize {
-        terminate!();
+    let c = CUBE_POS;
+    let mut sm = Shared::<[F]>::new_slice(FINAL_CUBE as usize);
+    let mut acc = F::new(0.0);
+    let mut u = UNIT_POS;
+    while u < p {
+        acc += partial.read(c * (p as usize) + (u as usize));
+        u += FINAL_CUBE;
     }
-    let mut s = F::new(0.0);
-    for u in 0..p {
-        s += partial.read(c * (p as usize) + (u as usize));
+    sm[UNIT_POS as usize] = acc;
+    tree_sum::<F>(&mut sm);
+    if UNIT_POS == 0 {
+        sums.write(c, sm[0]);
     }
-    sums.write(c, s);
 }
 
 /// Sum of an NCHW tensor over N, H, W, as `[C]`. Burn's generic reduce is very slow for this shape (a few
@@ -659,8 +695,8 @@ pub(crate) fn channel_sum(x: CubeTensor) -> CubeTensor {
     let work1 = channels * p;
     let cd1 = CubeDim::new(&client, work1);
     let cc1 = calculate_cube_count_elemwise(&client, work1, cd1);
-    let cd2 = CubeDim::new(&client, channels);
-    let cc2 = calculate_cube_count_elemwise(&client, channels, cd2);
+    let cd2 = CubeDim::new_1d(FINAL_CUBE);
+    let cc2 = CubeCount::Static(channels as u32, 1, 1);
     unsafe {
         channel_sum_partial::launch_unchecked(
             &client, cc1, cd1,
