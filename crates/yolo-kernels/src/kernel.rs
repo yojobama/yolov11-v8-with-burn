@@ -118,8 +118,16 @@ fn channel_stats_partial<F: Float>(
     if t >= cp {
         terminate!();
     }
-    let c = t / (p as usize);
-    let u = t % (p as usize);
+    // NHWC buffers are read with consecutive threads on consecutive channels (coalesced); NCHW with consecutive
+    // threads on consecutive positions of one channel.
+    let nhwc = sk != 1;
+    let mut c = t / (p as usize);
+    let mut u = t % (p as usize);
+    if nhwc {
+        c = t % (channels as usize);
+        u = t / (channels as usize);
+    }
+    let slot = c * (p as usize) + u;
     let hw_u = hw as usize;
     let k0 = x.read(c * (sc as usize));
     let mut s1 = F::new(0.0);
@@ -134,9 +142,9 @@ fn channel_stats_partial<F: Float>(
             k += p as usize;
         }
     }
-    partial.write(t, s1);
-    partial.write(cp + t, s2);
-    partial.write(2 * cp + t, k0);
+    partial.write(slot, s1);
+    partial.write(cp + slot, s2);
+    partial.write(2 * cp + slot, k0);
 }
 
 /// Stage 2. One thread per channel: combine the partials into `stats = [mean (C), biased variance (C)]`.
@@ -295,8 +303,16 @@ fn bn_silu_bwd_partial<F: Float>(
     if t >= cp {
         terminate!();
     }
-    let c = t / (p as usize);
-    let u = t % (p as usize);
+    // NHWC buffers are read with consecutive threads on consecutive channels (coalesced); NCHW with consecutive
+    // threads on consecutive positions of one channel.
+    let nhwc = sk != 1;
+    let mut c = t / (p as usize);
+    let mut u = t % (p as usize);
+    if nhwc {
+        c = t % (channels as usize);
+        u = t / (channels as usize);
+    }
+    let slot = c * (p as usize) + u;
     let hw_u = hw as usize;
     let mean = stats.read(c);
     let invstd = F::new(1.0) / F::sqrt(stats.read(channels as usize + c) + F::cast_from(eps));
@@ -315,8 +331,8 @@ fn bn_silu_bwd_partial<F: Float>(
             k += p as usize;
         }
     }
-    partial.write(t, sum_dz);
-    partial.write(cp + t, sum_dz_xhat);
+    partial.write(slot, sum_dz);
+    partial.write(cp + slot, sum_dz_xhat);
 }
 
 /// Stage 2: `red = [dgamma (C); dbeta (C)]`.
@@ -549,8 +565,16 @@ fn channel_sum_partial<F: Float>(
     if t >= (channels * p) as usize {
         terminate!();
     }
-    let c = t / (p as usize);
-    let u = t % (p as usize);
+    // NHWC buffers are read with consecutive threads on consecutive channels (coalesced); NCHW with consecutive
+    // threads on consecutive positions of one channel.
+    let nhwc = sk != 1;
+    let mut c = t / (p as usize);
+    let mut u = t % (p as usize);
+    if nhwc {
+        c = t % (channels as usize);
+        u = t / (channels as usize);
+    }
+    let slot = c * (p as usize) + u;
     let hw_u = hw as usize;
     let mut s = F::new(0.0);
     for ni in 0..n {
@@ -561,7 +585,7 @@ fn channel_sum_partial<F: Float>(
             k += p as usize;
         }
     }
-    partial.write(t, s);
+    partial.write(slot, s);
 }
 
 /// Stage 2: one thread per channel adds up its partials.
