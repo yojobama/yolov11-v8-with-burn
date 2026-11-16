@@ -73,3 +73,100 @@ fn only_some_inputs_tracked() {
     let g2 = reference(x.clone(), s, t).sum().backward();
     assert!(max_diff(x.grad(&g).unwrap(), x.grad(&g2).unwrap()) < 1e-4);
 }
+
+// ---- fused BatchNorm(train) + SiLU with the custom statistics kernel ----------------------------
+
+use yolo_kernels::batch_norm_silu_train;
+
+fn bn_stats(x: &Tensor<4>) -> (Tensor<4>, Tensor<4>) {
+    let mean = x.clone().mean_dim(0).mean_dim(2).mean_dim(3);
+    let var = (x.clone() - mean.clone()).powi_scalar(2).mean_dim(0).mean_dim(2).mean_dim(3);
+    (mean, var)
+}
+
+fn bn_reference(x: Tensor<4>, g: Tensor<1>, b: Tensor<1>, eps: f32) -> Tensor<4> {
+    let c = g.dims()[0];
+    let (mean, var) = bn_stats(&x);
+    silu((x - mean) / (var + eps).sqrt() * g.reshape([1, c, 1, 1]) + b.reshape([1, c, 1, 1]))
+}
+
+#[test]
+fn bn_forward_and_stats_match() {
+    let dev = Device::vulkan(Default::default());
+    // includes a single element per channel, hw smaller than the thread split, and a large one
+    for shape in [[1, 1, 1, 1], [2, 5, 7, 6], [3, 16, 9, 11], [1, 3, 1, 50], [8, 64, 40, 40], [4, 8, 160, 160]] {
+        let (x, g, b) = inputs(&dev, shape);
+        let c = shape[1];
+        let (y, stats) = batch_norm_silu_train(x.clone(), g.clone(), b.clone(), 1e-5);
+        let (mean, var) = bn_stats(&x);
+        let dm = max_diff(stats.clone().narrow(0, 0, 1).reshape([c]), mean.clone().reshape([c]));
+        let dv = max_diff(stats.narrow(0, 1, 1).reshape([c]), var.clone().reshape([c]));
+        let dy = max_diff(y, bn_reference(x, g, b, 1e-5));
+        assert!(dm < 1e-4 && dv < 1e-4 && dy < 1e-4, "{shape:?}: mean {dm} var {dv} y {dy}");
+    }
+}
+
+#[test]
+fn bn_stats_are_stable_with_a_large_mean() {
+    // mean 1000, std 1: a naive E[x^2] - E[x]^2 in f32 is off by tens of percent here. The truth is computed
+    // in f64 on the host (the composed Burn reductions are not accurate enough at this offset to compare with).
+    let dev = Device::vulkan(Default::default());
+    let (n, c, hw) = (4usize, 8usize, 32 * 32usize);
+    let x = Tensor::<4>::random([n, c, 32, 32], Distribution::Normal(1000.0, 1.0), &dev);
+    let (g, b) = (Tensor::<1>::ones([c], &dev), Tensor::<1>::zeros([c], &dev));
+    let (_, stats) = batch_norm_silu_train(x.clone(), g, b, 1e-5);
+    let stats = stats.into_data().try_to_vec::<f32>().unwrap();
+    let data = x.into_data().try_to_vec::<f32>().unwrap();
+    for ch in 0..c {
+        let vals: Vec<f64> = (0..n).flat_map(|i| data[(i * c + ch) * hw..(i * c + ch + 1) * hw].iter().map(|&v| v as f64)).collect();
+        let mean = vals.iter().sum::<f64>() / vals.len() as f64;
+        let var = vals.iter().map(|v| (v - mean).powi(2)).sum::<f64>() / vals.len() as f64;
+        let (gm, gv) = (stats[ch] as f64, stats[c + ch] as f64);
+        assert!((gm - mean).abs() < 1e-2, "channel {ch}: mean {gm} vs {mean}");
+        assert!(((gv - var) / var).abs() < 2e-3, "channel {ch}: variance {gv} vs {var}");
+    }
+}
+
+#[test]
+fn bn_gradients_match_composed_bn() {
+    let dev = Device::vulkan(Default::default()).autodiff();
+    for shape in [[2, 5, 7, 6], [4, 32, 20, 20], [3, 16, 9, 11]] {
+        let (x, g, b) = inputs(&dev, shape);
+        let (x, g, b) = (x.require_grad(), g.require_grad(), b.require_grad());
+        let w = Tensor::<4>::random(shape, Distribution::Normal(0.0, 1.0), &dev);
+
+        let (y, _) = batch_norm_silu_train(x.clone(), g.clone(), b.clone(), 1e-5);
+        let g1 = (y * w.clone()).sum().backward();
+        let g2 = (bn_reference(x.clone(), g.clone(), b.clone(), 1e-5) * w).sum().backward();
+
+        let rel = |a: Tensor<4>, c: Tensor<4>| {
+            let s = c.clone().abs().max().into_scalar::<f32>().max(1.0);
+            max_diff(a, c) / s
+        };
+        let rel1 = |a: Tensor<1>, c: Tensor<1>| {
+            let s = c.clone().abs().max().into_scalar::<f32>().max(1.0);
+            max_diff(a, c) / s
+        };
+        let dx = rel(x.grad(&g1).unwrap(), x.grad(&g2).unwrap());
+        let dg = rel1(g.grad(&g1).unwrap(), g.grad(&g2).unwrap());
+        let db = rel1(b.grad(&g1).unwrap(), b.grad(&g2).unwrap());
+        assert!(dx < 1e-3, "{shape:?}: dx (relative) {dx}");
+        assert!(dg < 1e-3, "{shape:?}: dgamma (relative) {dg}");
+        assert!(db < 1e-3, "{shape:?}: dbeta (relative) {db}");
+    }
+}
+
+#[test]
+fn bn_untracked_and_partially_tracked() {
+    let dev = Device::vulkan(Default::default()).autodiff();
+    let (x, g, b) = inputs(&dev, [2, 4, 5, 5]);
+    // nothing tracked: plain forward
+    let (y, _) = batch_norm_silu_train(x.clone(), g.clone(), b.clone(), 1e-5);
+    assert!(max_diff(y, bn_reference(x.clone(), g.clone(), b.clone(), 1e-5)) < 1e-4);
+    // only x tracked
+    let x = x.require_grad();
+    let (y, _) = batch_norm_silu_train(x.clone(), g.clone(), b.clone(), 1e-5);
+    let g1 = y.sum().backward();
+    let g2 = bn_reference(x.clone(), g, b, 1e-5).sum().backward();
+    assert!(max_diff(x.grad(&g1).unwrap(), x.grad(&g2).unwrap()) < 1e-3);
+}

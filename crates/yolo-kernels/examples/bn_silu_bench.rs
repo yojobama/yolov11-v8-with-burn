@@ -2,7 +2,7 @@
 //! Composed BatchNorm(train)+SiLU vs batch stats + the fused `scale_shift_silu` kernel (autodiff device).
 use burn::tensor::{Device, Distribution, Tensor, activation::silu};
 use std::time::Instant;
-use yolo_kernels::scale_shift_silu;
+use yolo_kernels::{batch_norm_silu_train, scale_shift_silu};
 
 fn stats(x: &Tensor<4>) -> (Tensor<4>, Tensor<4>) {
     let mean = x.clone().mean_dim(0).mean_dim(2).mean_dim(3);
@@ -25,9 +25,14 @@ fn fused(x: Tensor<4>, g: Tensor<1>, b: Tensor<1>) -> Tensor<4> {
     scale_shift_silu(x, scale, shift)
 }
 
+fn full(x: Tensor<4>, g: Tensor<1>, b: Tensor<1>) -> Tensor<4> {
+    batch_norm_silu_train(x, g, b, 1e-5).0
+}
+
 fn main() {
     let dev = Device::vulkan(Default::default()).autodiff();
-    println!("{:<18} {:>16} {:>16} {:>9}", "shape (b8)", "fwd composed/fused", "f+b composed/fused", "speedup");
+    println!("ms per layer, batch 8, autodiff: composed | fused apply (composed stats) | fused + custom reduction");
+    println!("{:<14} {:>26} {:>26} {:>20}", "layer", "forward", "forward+backward", "speedup vs composed");
     for (c, hw) in [(16, 320), (32, 160), (64, 80), (128, 40), (256, 20)] {
         let x = Tensor::<4>::random([8, c, hw, hw], Distribution::Normal(0.0, 1.0), &dev).require_grad();
         let g = Tensor::<1>::ones([c], &dev).require_grad();
@@ -48,8 +53,8 @@ fn main() {
             for _ in 0..n { run(); }
             t.elapsed().as_secs_f64() * 1e3 / n as f64
         };
-        let (fc, ff) = (time(&composed, false), time(&fused, false));
-        let (bc, bf) = (time(&composed, true), time(&fused, true));
-        println!("{c:>4}ch {hw:>3}x{hw:<3}     {fc:7.2} / {ff:6.2}   {bc:7.2} / {bf:6.2}   fwd {:.2}x  f+b {:.2}x", fc / ff, bc / bf);
+        let (f0, f1, f2) = (time(&composed, false), time(&fused, false), time(&full, false));
+        let (b0, b1, b2) = (time(&composed, true), time(&fused, true), time(&full, true));
+        println!("{c:>4}ch {hw:>3}x{hw:<3} {f0:8.2} {f1:8.2} {f2:8.2}   {b0:8.2} {b1:8.2} {b2:8.2}    fwd {:.2}x  f+b {:.2}x", f0 / f2, b0 / b2);
     }
 }

@@ -92,15 +92,33 @@ f16 (`bench --f16`): inference reaches 14.3 ms/iter (561 img/s, vs 25 ms in f32 
 f16 as the default float type gives NaN from the first iteration (no loss scaling, f32 master weights or f32 loss), so it is not
 offered in `train`. f16 inference accuracy has not been validated against f32.
 
-### Custom fused kernel (`crates/yolo-kernels`)
+### Custom fused kernels (`crates/yolo-kernels`)
 
-`scale_shift_silu(x, scale, shift) = silu(x * scale[c] + shift[c])` is a hand-written CubeCL kernel exposed through Burn's
-backend-extension mechanism, with a hand-written autodiff backward (recomputes `z` instead of storing it) and the generated
-Fusion wrapper. With batch statistics from ordinary ops it is a fused BatchNorm(train)+SiLU. Tests (`cargo test -p
-yolo-kernels`, run on the GPU) compare forward and all three gradients against the composed ops on odd shapes. Benchmark
-(`cargo run --release -p yolo-kernels --example bn_silu_bench`, batch 8, autodiff): forward 1.3-1.65x and forward+backward
-1.06-1.74x faster than composed ops per layer (largest gain on the high-resolution early layers). It is **not yet wired
-into the model**; the end-to-end step time is unchanged.
+Hand-written CubeCL kernels exposed through Burn's backend-extension mechanism, each with a hand-written autodiff
+backward and the generated Fusion wrapper:
+
+- `scale_shift_silu(x, scale, shift)`: `silu(x * scale[c] + shift[c])` in one pass.
+- `batch_norm_silu_train(x, gamma, beta, eps) -> (y, [mean; var])`: training-mode BatchNorm + SiLU. Per-channel statistics
+  come from a two-stage reduction (thousands of threads per channel write partial sums of `x - K`, K being the channel's
+  first element so a large mean does not destroy the variance; a tiny kernel combines them), then one kernel normalises,
+  scales and applies SiLU. The backward is the full BatchNorm gradient including the paths through the statistics.
+
+Tests (`cargo test -p yolo-kernels`, on the GPU): forward, statistics and all gradients against composed Burn ops on odd
+shapes (including one element per channel and fewer elements than threads); statistics at mean 1000 against an f64 host
+reference (a naive variance fails this test: 2.67 vs 1.02); partially tracked inputs. Deliberately breaking the forward,
+the statistics-path terms of the backward, or the variance shift each makes the matching tests fail.
+
+Benchmark (`cargo run --release -p yolo-kernels --example bn_silu_bench`, batch 8, autodiff, ms per layer):
+
+| layer | forward composed / apply-only / full | forward+backward composed / apply-only / full | full speedup (fwd, f+b) |
+|---|---|---|---|
+| 16 ch 320x320 | 3.30 / 2.00 / 1.08 | 12.29 / 7.12 / 4.33 | 3.07x, 2.84x |
+| 32 ch 160x160 | 1.74 / 1.06 / 0.62 | 5.60 / 3.22 / 2.03 | 2.82x, 2.76x |
+| 64 ch 80x80 | 1.00 / 0.58 / 0.30 | 2.58 / 1.58 / 1.00 | 3.38x, 2.57x |
+| 128 ch 40x40 | 0.63 / 0.50 / 0.31 | 1.53 / 1.11 / 0.82 | 2.02x, 1.87x |
+| 256 ch 20x20 | 0.50 / 0.43 / 0.24 | 1.11 / 0.98 / 0.59 | 2.14x, 1.87x |
+
+Not yet wired into the model (the end-to-end step time is unchanged); f32 and NCHW only.
 
 ## Known limitations
 
