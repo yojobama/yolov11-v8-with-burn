@@ -54,6 +54,15 @@ sizes (attribute < 13, input ≥ 13), `Resize` `roi` input, IR version.
 | Memory / threading | Miri (`yolo-eval`), ASan (`yolo-data`, `yolo-eval`), TSan (`yolo-data`), valgrind memcheck | clean |
 | GPU API usage | `scripts/vk_validate.sh` (Khronos validation + sync validation) | 0 errors / warnings on `val` |
 
+### Throughput (YOLOv8n, 640 px, batch 8, RX 9060 XT)
+
+| | yolo-burn (Vulkan) | PyTorch (ROCm) |
+|---|---|---|
+| forward | 318 img/s | 425 img/s |
+| train step | 40 img/s (199 ms; first step 129 s) | 62 img/s (129 ms) |
+
+YOLO11n trained from scratch for 60 epochs on 512 synthetic 128 px images reaches mAP50 0.73 / mAP50-95 0.43 with no NaNs.
+
 The parity tests need reference data: generate it with
 `PYTHONPATH=~/onnx-extra ~/rocm-pytorch-venv/bin/python scripts/make_reference.py yolov8n <dir>/ref_yolov8n 128`
 and run the tests with `YOLO_REF_DIR=<dir>`. They skip themselves when it is unset.
