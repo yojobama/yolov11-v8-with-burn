@@ -1,10 +1,48 @@
 // SPDX-License-Identifier: AGPL-3.0-or-later
 use burn::backend::cubecl::dtype_to_storage_type;
-use burn_cubecl::{kernel::into_contiguous, ops::numeric::empty_device_dtype, tensor::CubeTensor};
+use burn_cubecl::{kernel::into_contiguous, ops::{numeric::empty_device_dtype, permute_nchw_to_nhwc, permute_nhwc_to_nchw}, tensor::CubeTensor};
 use burn::backend::TensorMetadata;
 use burn_cubecl::cubecl;
 use cubecl::std::tensor::layout::linear::{LinearView, LinearViewMut};
 use cubecl::{calculate_cube_count_elemwise, prelude::*};
+
+
+/// Burn's convolutions return NHWC buffers viewed as NCHW (a permutation, no copy). Reading such a tensor as NCHW
+/// forces a layout copy, so the BatchNorm kernels take either layout directly: this returns a tensor whose buffer
+/// can be read linearly, and whether that buffer is NHWC.
+fn plain_layout(x: CubeTensor) -> (CubeTensor, bool) {
+    if x.meta.shape()[1] > 1 && !x.is_contiguous() {
+        let v = permute_nchw_to_nhwc(x.clone());
+        if v.is_contiguous() {
+            return (v, true);
+        }
+    }
+    (into_contiguous(x), false)
+}
+
+/// `t` as a linearly readable buffer in the given layout (a copy only if its layout differs).
+fn in_layout(t: CubeTensor, nhwc: bool) -> CubeTensor {
+    if nhwc { into_contiguous(permute_nchw_to_nhwc(t)) } else { into_contiguous(t) }
+}
+
+/// A new output tensor of NCHW shape `shape`; returns `(buffer to write linearly, tensor to return)`. In NHWC mode
+/// the buffer is `[N, H, W, C]` and the returned tensor is its NCHW view.
+fn alloc_like(like: &CubeTensor, shape: &burn::tensor::Shape, nhwc: bool) -> (CubeTensor, CubeTensor) {
+    let (client, device, dtype) = (like.client.clone(), like.device.clone(), like.dtype);
+    if nhwc {
+        let buf = empty_device_dtype(client, device, burn::tensor::Shape::new([shape[0], shape[2], shape[3], shape[1]]), dtype);
+        let view = permute_nhwc_to_nchw(buf.clone());
+        (buf, view)
+    } else {
+        let buf = empty_device_dtype(client, device, shape.clone(), dtype);
+        (buf.clone(), buf)
+    }
+}
+
+/// `(channel stride, element stride)` of a layout for the per-channel reductions.
+fn reduce_strides(channels: usize, hw: usize, nhwc: bool) -> (u32, u32) {
+    if nhwc { (1, channels as u32) } else { (hw as u32, 1) }
+}
 
 #[cube(launch_unchecked, address_type = "dynamic")]
 fn scale_shift_silu_kernel<F: Float>(
@@ -70,6 +108,8 @@ fn channel_stats_partial<F: Float>(
     n: u32,
     channels: u32,
     hw: u32,
+    sc: u32,
+    sk: u32,
     p: u32,
     #[define(F)] _dtype: ElemType,
 ) {
@@ -81,14 +121,14 @@ fn channel_stats_partial<F: Float>(
     let c = t / (p as usize);
     let u = t % (p as usize);
     let hw_u = hw as usize;
-    let k0 = x.read(c * hw_u);
+    let k0 = x.read(c * (sc as usize));
     let mut s1 = F::new(0.0);
     let mut s2 = F::new(0.0);
     for ni in 0..n {
-        let base = ((ni * channels) as usize + c) * hw_u;
+        let base = ((ni * channels * hw) as usize) + c * (sc as usize);
         let mut k = u;
         while k < hw_u {
-            let d = x.read(base + k) - k0;
+            let d = x.read(base + k * (sk as usize)) - k0;
             s1 += d;
             s2 += d * d;
             k += p as usize;
@@ -163,10 +203,10 @@ fn threads_per_channel(channels: usize, per_channel_elems: usize) -> usize {
 
 /// Returns `(y, stats)` with `stats` of shape `[2, C]` = `[mean; biased variance]`.
 pub(crate) fn batch_norm_silu_train(x: CubeTensor, gamma: CubeTensor, beta: CubeTensor, eps: f32) -> (CubeTensor, CubeTensor) {
-    let x = into_contiguous(x);
+    let (x, nhwc) = plain_layout(x);
     let gamma = into_contiguous(gamma);
     let beta = into_contiguous(beta);
-    let shape = x.shape();
+    let shape = if nhwc { burn_cubecl::ops::permute_nhwc_to_nchw_shape(x.shape()) } else { x.shape() };
     assert_eq!(shape.num_dims(), 4, "batch_norm_silu_train expects NCHW input");
     let (n, channels, hw) = (shape[0], shape[1], shape[2] * shape[3]);
     let p = threads_per_channel(channels, n * hw);
@@ -176,7 +216,9 @@ pub(crate) fn batch_norm_silu_train(x: CubeTensor, gamma: CubeTensor, beta: Cube
 
     let partial = empty_device_dtype(client.clone(), x.device.clone(), burn::tensor::Shape::new([3, channels, p]), dtype);
     let stats = empty_device_dtype(client.clone(), x.device.clone(), burn::tensor::Shape::new([2, channels]), dtype);
-    let output = empty_device_dtype(client.clone(), x.device.clone(), shape.clone(), dtype);
+    let (out_buf, output) = alloc_like(&x, &shape, nhwc);
+    let (sc, sk) = reduce_strides(channels, hw, nhwc);
+    let hw_e = if nhwc { 1 } else { hw as u32 };
 
     let work1 = channels * p;
     let cd1 = CubeDim::new(&client, work1);
@@ -193,7 +235,7 @@ pub(crate) fn batch_norm_silu_train(x: CubeTensor, gamma: CubeTensor, beta: Cube
             [addr(&x), addr(&partial)].into_iter().max().unwrap_or_default(),
             x.clone().into_linear_view(),
             partial.clone().into_linear_view(),
-            n as u32, channels as u32, hw as u32, p as u32,
+            n as u32, channels as u32, hw as u32, sc, sk, p as u32,
             dtype_to_storage_type(dtype),
         );
         channel_stats_final::launch_unchecked(
@@ -206,13 +248,13 @@ pub(crate) fn batch_norm_silu_train(x: CubeTensor, gamma: CubeTensor, beta: Cube
         );
         bn_silu_apply::launch_unchecked(
             &client, cc3, cd3,
-            [addr(&x), addr(&output)].into_iter().max().unwrap_or_default(),
+            [addr(&x), addr(&out_buf)].into_iter().max().unwrap_or_default(),
             x.into_linear_view(),
             gamma.into_linear_view(),
             beta.into_linear_view(),
             stats.clone().into_linear_view(),
-            output.clone().into_linear_view(),
-            hw as u32, channels as u32, eps,
+            out_buf.into_linear_view(),
+            hw_e, channels as u32, eps,
             dtype_to_storage_type(dtype),
         );
     }
@@ -242,6 +284,8 @@ fn bn_silu_bwd_partial<F: Float>(
     n: u32,
     channels: u32,
     hw: u32,
+    sc: u32,
+    sk: u32,
     p: u32,
     eps: f32,
     #[define(F)] _dtype: ElemType,
@@ -261,11 +305,11 @@ fn bn_silu_bwd_partial<F: Float>(
     let mut sum_dz = F::new(0.0);
     let mut sum_dz_xhat = F::new(0.0);
     for ni in 0..n {
-        let base = ((ni * channels) as usize + c) * hw_u;
+        let base = ((ni * channels * hw) as usize) + c * (sc as usize);
         let mut k = u;
         while k < hw_u {
-            let xhat = (x.read(base + k) - mean) * invstd;
-            let dz = silu_grad::<F>(grad.read(base + k), xhat * g_c + b_c);
+            let xhat = (x.read(base + k * (sk as usize)) - mean) * invstd;
+            let dz = silu_grad::<F>(grad.read(base + k * (sk as usize)), xhat * g_c + b_c);
             sum_dz += dz;
             sum_dz_xhat += dz * xhat;
             k += p as usize;
@@ -340,19 +384,21 @@ pub(crate) fn batch_norm_silu_backward(
     grad: CubeTensor,
     eps: f32,
 ) -> (CubeTensor, CubeTensor) {
-    let x = into_contiguous(x);
-    let grad = into_contiguous(grad);
+    let (x, nhwc) = plain_layout(x);
+    let grad = in_layout(grad, nhwc);
     let (gamma, beta, stats) = (into_contiguous(gamma), into_contiguous(beta), into_contiguous(stats));
-    let shape = x.shape();
+    let shape = if nhwc { burn_cubecl::ops::permute_nhwc_to_nchw_shape(x.shape()) } else { x.shape() };
     let (n, channels, hw) = (shape[0], shape[1], shape[2] * shape[3]);
     let p = threads_per_channel(channels, n * hw);
     let client = x.client.clone();
     let dtype = x.dtype;
+    let (sc, sk) = reduce_strides(channels, hw, nhwc);
+    let hw_e = if nhwc { 1 } else { hw as u32 };
     let addr = |ts: &[&CubeTensor]| ts.iter().map(|t| t.required_address_type()).max().unwrap_or_default();
 
     let partial = empty_device_dtype(client.clone(), x.device.clone(), burn::tensor::Shape::new([2, channels, p]), dtype);
     let red = empty_device_dtype(client.clone(), x.device.clone(), burn::tensor::Shape::new([2, channels]), dtype);
-    let dx = empty_device_dtype(client.clone(), x.device.clone(), shape.clone(), dtype);
+    let (dx_buf, dx) = alloc_like(&x, &shape, nhwc);
 
     let work1 = channels * p;
     let cd1 = CubeDim::new(&client, work1);
@@ -373,7 +419,7 @@ pub(crate) fn batch_norm_silu_backward(
             beta.clone().into_linear_view(),
             stats.clone().into_linear_view(),
             partial.clone().into_linear_view(),
-            n as u32, channels as u32, hw as u32, p as u32, eps,
+            n as u32, channels as u32, hw as u32, sc, sk, p as u32, eps,
             dtype_to_storage_type(dtype),
         );
         bn_silu_bwd_final::launch_unchecked(
@@ -386,15 +432,15 @@ pub(crate) fn batch_norm_silu_backward(
         );
         bn_silu_bwd_dx::launch_unchecked(
             &client, cc3, cd3,
-            addr(&[&x, &grad, &dx]),
+            addr(&[&x, &grad, &dx_buf]),
             x.into_linear_view(),
             grad.into_linear_view(),
             gamma.into_linear_view(),
             beta.into_linear_view(),
             stats.into_linear_view(),
             red.clone().into_linear_view(),
-            dx.clone().into_linear_view(),
-            hw as u32, channels as u32, (n * hw) as u32, eps,
+            dx_buf.into_linear_view(),
+            hw_e, channels as u32, (n * hw) as u32, eps,
             dtype_to_storage_type(dtype),
         );
     }
@@ -494,6 +540,8 @@ fn channel_sum_partial<F: Float>(
     n: u32,
     channels: u32,
     hw: u32,
+    sc: u32,
+    sk: u32,
     p: u32,
     #[define(F)] _dtype: ElemType,
 ) {
@@ -506,10 +554,10 @@ fn channel_sum_partial<F: Float>(
     let hw_u = hw as usize;
     let mut s = F::new(0.0);
     for ni in 0..n {
-        let base = ((ni * channels) as usize + c) * hw_u;
+        let base = ((ni * channels * hw) as usize) + c * (sc as usize);
         let mut k = u;
         while k < hw_u {
-            s += x.read(base + k);
+            s += x.read(base + k * (sk as usize));
             k += p as usize;
         }
     }
@@ -539,9 +587,10 @@ fn channel_sum_final<F: Float>(
 /// Sum of an NCHW tensor over N, H, W, as `[C]`. Burn's generic reduce is very slow for this shape (a few
 /// hundred channels over millions of elements), which is what the bias gradient of the detection-head convs needs.
 pub(crate) fn channel_sum(x: CubeTensor) -> CubeTensor {
-    let x = into_contiguous(x);
-    let shape = x.shape();
+    let (x, nhwc) = plain_layout(x);
+    let shape = if nhwc { burn_cubecl::ops::permute_nhwc_to_nchw_shape(x.shape()) } else { x.shape() };
     assert_eq!(shape.num_dims(), 4, "channel_sum expects NCHW input");
+    let (sc, sk) = reduce_strides(shape[1], shape[2] * shape[3], nhwc);
     let (n, channels, hw) = (shape[0], shape[1], shape[2] * shape[3]);
     let p = threads_per_channel(channels, n * hw);
     let client = x.client.clone();
@@ -560,7 +609,7 @@ pub(crate) fn channel_sum(x: CubeTensor) -> CubeTensor {
             [addr(&x), addr(&partial)].into_iter().max().unwrap_or_default(),
             x.into_linear_view(),
             partial.clone().into_linear_view(),
-            n as u32, channels as u32, hw as u32, p as u32,
+            n as u32, channels as u32, hw as u32, sc, sk, p as u32,
             dtype_to_storage_type(dtype),
         );
         channel_sum_final::launch_unchecked(

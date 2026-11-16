@@ -6,11 +6,22 @@ use burn::tensor::Distribution;
 #[test]
 fn channel_bias_add_matches_composed_forward_and_gradients() {
     let dev = Device::vulkan(Default::default()).autodiff();
-    for shape in [[1, 1, 1, 1], [2, 5, 7, 6], [3, 16, 9, 11], [8, 80, 40, 40], [2, 64, 80, 80]] {
+    for shape in [[1, 1, 1, 1], [2, 5, 7, 6], [3, 16, 9, 11], [8, 80, 40, 40], [2, 64, 80, 80], [4, 8, 20, 20]] {
         let c = shape[1];
-        let x = Tensor::<4>::random(shape, Distribution::Normal(1.0, 2.0), &dev).require_grad();
+        let [n, ch, h, wd] = shape;
+        // alternate between an NCHW buffer and an NHWC buffer (what Burn's convs return)
+        let x = if (n + h) % 2 == 0 {
+            Tensor::<4>::random([n, h, wd, ch], Distribution::Normal(1.0, 2.0), &dev).permute([0, 3, 1, 2])
+        } else {
+            Tensor::<4>::random(shape, Distribution::Normal(1.0, 2.0), &dev)
+        }
+        .require_grad();
         let b = Tensor::<1>::random([c], Distribution::Normal(0.0, 1.0), &dev).require_grad();
-        let w = Tensor::<4>::random(shape, Distribution::Normal(0.0, 1.0), &dev);
+        let w = if (n + h) % 2 == 0 {
+            Tensor::<4>::random([n, h, wd, ch], Distribution::Normal(0.0, 1.0), &dev).permute([0, 3, 1, 2])
+        } else {
+            Tensor::<4>::random(shape, Distribution::Normal(0.0, 1.0), &dev)
+        };
 
         let g0 = ((x.clone() + b.clone().reshape([1, c, 1, 1])) * w.clone()).sum().backward();
         let y1 = yolo_kernels::channel_bias_add(x.clone(), b.clone());

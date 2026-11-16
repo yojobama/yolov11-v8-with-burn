@@ -170,3 +170,37 @@ fn bn_untracked_and_partially_tracked() {
     let g2 = bn_reference(x.clone(), g, b, 1e-5).sum().backward();
     assert!(max_diff(x.grad(&g1).unwrap(), x.grad(&g2).unwrap()) < 1e-3);
 }
+
+/// A random NCHW-shaped tensor whose buffer is NHWC, like the output of Burn's convolutions.
+fn nhwc_view(dev: &Device, shape: [usize; 4], mean: f32, std: f32) -> Tensor<4> {
+    let [n, c, h, w] = shape;
+    Tensor::<4>::random([n, h, w, c], Distribution::Normal(mean as f64, std as f64), dev).permute([0, 3, 1, 2])
+}
+
+#[test]
+fn bn_accepts_nhwc_buffers_for_input_and_gradient() {
+    let dev = Device::vulkan(Default::default()).autodiff();
+    for shape in [[2, 5, 7, 6], [3, 16, 9, 11], [8, 64, 40, 40], [2, 16, 80, 80]] {
+        let c = shape[1];
+        let x = nhwc_view(&dev, shape, 0.5, 2.0).require_grad();
+        let (_, g, b) = inputs(&dev, shape);
+        let (g, b) = (g.require_grad(), b.require_grad());
+        // one weight with an NHWC buffer (same layout as x) and one with an NCHW buffer (forces a layout change)
+        for w in [nhwc_view(&dev, shape, 0.0, 1.0), Tensor::<4>::random(shape, Distribution::Normal(0.0, 1.0), &dev)] {
+            let (y, stats) = batch_norm_silu_train(x.clone(), g.clone(), b.clone(), 1e-5);
+            let g1 = (y.clone() * w.clone()).sum().backward();
+            let g2 = (bn_reference(x.clone(), g.clone(), b.clone(), 1e-5) * w).sum().backward();
+            let (mean, var) = bn_stats(&x.clone().detach());
+            let dm = max_diff(stats.clone().narrow(0, 0, 1).reshape([c]), mean.reshape([c]));
+            let dv = max_diff(stats.narrow(0, 1, 1).reshape([c]), var.reshape([c]));
+            let dy = max_diff(y.detach(), bn_reference(x.clone().detach(), g.clone().detach(), b.clone().detach(), 1e-5));
+            let rel = |a: Tensor<4>, r: Tensor<4>| max_diff(a, r.clone()) / r.abs().max().into_scalar::<f32>().max(1.0);
+            let rel1 = |a: Tensor<1>, r: Tensor<1>| max_diff(a, r.clone()) / r.abs().max().into_scalar::<f32>().max(1.0);
+            let dx = rel(x.grad(&g1).unwrap(), x.grad(&g2).unwrap());
+            let dg = rel1(g.grad(&g1).unwrap(), g.grad(&g2).unwrap());
+            let db = rel1(b.grad(&g1).unwrap(), b.grad(&g2).unwrap());
+            assert!(dm < 1e-4 && dv < 1e-4 && dy < 1e-4, "{shape:?}: mean {dm} var {dv} y {dy}");
+            assert!(dx < 1e-3 && dg < 1e-3 && db < 1e-3, "{shape:?}: dx {dx} dgamma {dg} dbeta {db}");
+        }
+    }
+}
