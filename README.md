@@ -84,6 +84,14 @@ Burn's conv forward+backward is 1–3 ms for the YOLOv8n shapes, within about 2x
 first layers (MIOpen has no tuned database for gfx1200 and takes 14–59 ms there). There is no single slow conv kernel; the
 ~1.4x step gap is spread across the network, so a hand-written conv kernel is unlikely to close it.
 
+Training-step breakdown (`YOLO_PHASES=1 yolo-burn bench --train`, each phase forced to finish, so it sums to more than the
+real step): forward with autodiff 75 ms, loss + assigner 8 ms, backward 56 ms issue + 122 ms to finish with the optimiser.
+The training forward pass is ~3x slower than inference (26 ms), the largest single cost.
+
+f16 (`bench --f16`): inference reaches 14.3 ms/iter (561 img/s, vs 25 ms in f32 and 18.8 ms for PyTorch fp32). Training with
+f16 as the default float type gives NaN from the first iteration (no loss scaling, f32 master weights or f32 loss), so it is not
+offered in `train`. f16 inference accuracy has not been validated against f32.
+
 ## Known limitations
 
 - **First training step takes ~2.5 minutes** while ~950 GPU kernels compile; later steps are fast. CubeCL's

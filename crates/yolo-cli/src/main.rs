@@ -94,6 +94,9 @@ enum Cmd {
         /// Also time a full training step (loss + backward + AdamW)
         #[arg(long)]
         train: bool,
+        /// Run with f16 as the default float type (forward timing only; training in f16 produces NaN)
+        #[arg(long)]
+        f16: bool,
     },
     /// Export weights to ONNX at a chosen opset.
     Export {
@@ -170,7 +173,7 @@ fn main() -> Result<()> {
             anyhow::ensure!(status.success(), "{python} {} failed", script.display());
             Ok(())
         }
-        Cmd::Bench { model, imgsz, batch, iters, classes, train } => bench(&model, imgsz, batch, iters, classes, train),
+        Cmd::Bench { model, imgsz, batch, iters, classes, train, f16 } => bench(&model, imgsz, batch, iters, classes, train, f16),
         Cmd::Export { weights, out, format, opset, imgsz, dynamic, batch } => {
             anyhow::ensure!(format == "onnx", "only --format onnx is supported");
             let meta = read_meta(&weights)?;
@@ -253,7 +256,7 @@ fn predict(weights: PathBuf, source: PathBuf, out: PathBuf, imgsz: Option<usize>
     Ok(())
 }
 
-fn bench(model: &str, imgsz: usize, batch: usize, iters: usize, classes: usize, train: bool) -> Result<()> {
+fn bench(model: &str, imgsz: usize, batch: usize, iters: usize, classes: usize, train: bool, f16: bool) -> Result<()> {
     use std::time::Instant;
     use yolo_train::loss::{LossConfig, detection_loss};
     use yolo_train::train::targets_from;
@@ -261,7 +264,10 @@ fn bench(model: &str, imgsz: usize, batch: usize, iters: usize, classes: usize, 
     let rate = |label: &str, secs: f64| println!("{label}: {:.1} ms/iter, {:.1} img/s", secs * 1e3 / iters as f64, (iters * batch) as f64 / secs);
 
     // inference
-    let device = Device::vulkan(Default::default());
+    let mut device = Device::vulkan(Default::default());
+    if f16 {
+        device.configure(burn::tensor::FloatDType::F16).map_err(|e| anyhow::anyhow!("f16 not available: {e:?}"))?;
+    }
     let yolo = Yolo::new(cfg, &device);
     let x = Tensor::<4>::random([batch, 3, imgsz, imgsz], Distribution::Default, &device);
     let run = |x: Tensor<4>| -> f32 { yolo.forward(x).scores.sum().into_scalar() };
@@ -307,6 +313,35 @@ fn bench(model: &str, imgsz: usize, batch: usize, iters: usize, classes: usize, 
             step(&mut yolo, &mut optim);
         }
         rate(&format!("{model} train    b{batch} {imgsz}px"), t.elapsed().as_secs_f64());
+
+        // Optional breakdown: each phase is forced to finish (scalar readback) so its time is isolated.
+        if std::env::var_os("YOLO_PHASES").is_some() {
+            let mut acc = [0f64; 4];
+            let n = iters.min(10);
+            for _ in 0..n {
+                let x = Tensor::<4>::random([batch, 3, imgsz, imgsz], Distribution::Default, &device);
+                let tg = targets_from(&labels, &device);
+                let _ = x.clone().sum().into_scalar::<f32>();
+                let t0 = Instant::now();
+                let raw = yolo.forward(x);
+                let _ = raw.scores.clone().detach().sum().into_scalar::<f32>();
+                let t1 = Instant::now();
+                let (loss, _) = detection_loss(&lcfg, &raw, &yolo.strides, &tg);
+                let _ = loss.clone().detach().into_scalar::<f32>();
+                let t2 = Instant::now();
+                let g = loss.backward();
+                let grads = burn::optim::GradientsParams::from_grads(g, &yolo.net);
+                let t3 = Instant::now();
+                yolo.net = optim.step(1e-4, yolo.net.clone(), grads);
+                // a parameter readback forces the queued backward + optimiser work to finish
+                let _ = Tensor::<1>::zeros([1], &device).into_scalar::<f32>();
+                let t4 = Instant::now();
+                for (a, d) in acc.iter_mut().zip([t1 - t0, t2 - t1, t3 - t2, t4 - t3]) {
+                    *a += d.as_secs_f64() * 1e3 / n as f64;
+                }
+            }
+            println!("phases (ms): forward {:.1}  loss {:.1}  backward-issue {:.1}  backward+optim-finish {:.1}", acc[0], acc[1], acc[2], acc[3]);
+        }
     }
     Ok(())
 }
