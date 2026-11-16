@@ -6,31 +6,13 @@
 No pretrained download is needed. Run with:
   PYTHONPATH=~/onnx-extra ~/rocm-pytorch-venv/bin/python scripts/make_reference.py yolov8n out/ [imgsz]
 """
-import re
 import sys
 from pathlib import Path
 
 import torch
 from safetensors.torch import save_file
+from convert_weights import rename
 from ultralytics import YOLO
-
-
-def rename(key: str, last: int, v11: bool):
-    m = re.match(r"model\.(\d+)\.(.*)", key)
-    i, rest = int(m.group(1)), m.group(2)
-    if rest.endswith("num_batches_tracked") or rest == "dfl.conv.weight":
-        return None
-    rest = re.sub(r"\bbn\.weight$", "bn.gamma", rest)
-    rest = re.sub(r"\bbn\.bias$", "bn.beta", rest)
-    if i != last:
-        return f"layers.{i}.{rest}"
-    d = re.match(r"cv([23])\.(\d+)\.(\d+)\.(.*)", rest)
-    br, lvl, stage, tail = d.group(1), d.group(2), int(d.group(3)), d.group(4)
-    if stage == 2:
-        return f"detect.cv{br}.{lvl}.out.{tail}"
-    if br == "3" and v11:  # tail like "0.conv.weight": DWConv/Conv pair
-        return f"detect.cv3.{lvl}.s{stage}.{tail}"
-    return f"detect.cv{br}.{lvl}.s{stage}.0.{tail}"
 
 
 def main():

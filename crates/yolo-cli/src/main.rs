@@ -69,6 +69,32 @@ enum Cmd {
         #[arg(long, default_value_t = 1)]
         val_every: usize,
     },
+    /// Convert an Ultralytics .pt checkpoint to this tool's SafeTensors (runs scripts/convert_weights.py).
+    ConvertWeights {
+        pt: PathBuf,
+        out: PathBuf,
+        /// Python with torch + ultralytics + safetensors installed
+        #[arg(long, default_value = "python3")]
+        python: String,
+        #[arg(long, default_value = "scripts/convert_weights.py")]
+        script: PathBuf,
+    },
+    /// Measure forward (and optionally train-step) throughput with random data.
+    Bench {
+        #[arg(long, default_value = "v8n")]
+        model: String,
+        #[arg(long, default_value_t = 640)]
+        imgsz: usize,
+        #[arg(long, default_value_t = 8)]
+        batch: usize,
+        #[arg(long, default_value_t = 20)]
+        iters: usize,
+        #[arg(long, default_value_t = 80)]
+        classes: usize,
+        /// Also time a full training step (loss + backward + AdamW)
+        #[arg(long)]
+        train: bool,
+    },
     /// Export weights to ONNX at a chosen opset.
     Export {
         #[arg(long)]
@@ -139,6 +165,12 @@ fn main() -> Result<()> {
             println!("done: final loss {:.4}, best mAP50-95 {:.4}, weights {}", s.final_loss, s.best_map50_95, s.best_weights.display());
             Ok(())
         }
+        Cmd::ConvertWeights { pt, out, python, script } => {
+            let status = std::process::Command::new(&python).arg(&script).arg(&pt).arg(&out).status()?;
+            anyhow::ensure!(status.success(), "{python} {} failed", script.display());
+            Ok(())
+        }
+        Cmd::Bench { model, imgsz, batch, iters, classes, train } => bench(&model, imgsz, batch, iters, classes, train),
         Cmd::Export { weights, out, format, opset, imgsz, dynamic, batch } => {
             anyhow::ensure!(format == "onnx", "only --format onnx is supported");
             let meta = read_meta(&weights)?;
@@ -218,5 +250,63 @@ fn predict(weights: PathBuf, source: PathBuf, out: PathBuf, imgsz: Option<usize>
         json.push(serde_json::json!({"image": f.display().to_string(), "detections": items}));
     }
     std::fs::write(out.join("predictions.json"), serde_json::to_string_pretty(&json)?)?;
+    Ok(())
+}
+
+fn bench(model: &str, imgsz: usize, batch: usize, iters: usize, classes: usize, train: bool) -> Result<()> {
+    use std::time::Instant;
+    use yolo_train::loss::{LossConfig, detection_loss};
+    use yolo_train::train::targets_from;
+    let cfg = YoloConfig::parse(model, classes)?;
+    let rate = |label: &str, secs: f64| println!("{label}: {:.1} ms/iter, {:.1} img/s", secs * 1e3 / iters as f64, (iters * batch) as f64 / secs);
+
+    // inference
+    let device = Device::vulkan(Default::default());
+    let yolo = Yolo::new(cfg, &device);
+    let x = Tensor::<4>::random([batch, 3, imgsz, imgsz], Distribution::Default, &device);
+    let run = |x: Tensor<4>| -> f32 { yolo.forward(x).scores.sum().into_scalar() };
+    for _ in 0..3 {
+        run(x.clone());
+    }
+    let t = Instant::now();
+    for _ in 0..iters {
+        run(x.clone());
+    }
+    rate(&format!("{model} forward  b{batch} {imgsz}px"), t.elapsed().as_secs_f64());
+
+    if train {
+        let device = Device::vulkan(Default::default()).autodiff();
+        let mut yolo = Yolo::new(cfg, &device);
+        let mut optim = burn::optim::AdamWConfig::new().init();
+        let lcfg = LossConfig::new(classes);
+        let labels: Vec<Vec<yolo_data::Label>> = (0..batch)
+            .map(|i| (0..4).map(|k| {
+                let o = (8 + 20 * k + i) as f32 % (imgsz as f32 * 0.5);
+                yolo_data::Label { cls: k % classes, x1: o, y1: o, x2: o + imgsz as f32 * 0.3, y2: o + imgsz as f32 * 0.25 }
+            }).collect())
+            .collect();
+        let step = |yolo: &mut Yolo, optim: &mut burn::optim::ModuleOptimizer| -> f32 {
+            let x = Tensor::<4>::random([batch, 3, imgsz, imgsz], Distribution::Default, &device);
+            let t = targets_from(&labels, &device);
+            let raw = yolo.forward(x);
+            let (loss, _) = detection_loss(&lcfg, &raw, &yolo.strides, &t);
+            let v: f32 = loss.clone().into_scalar();
+            let grads = burn::optim::GradientsParams::from_grads(loss.backward(), &yolo.net);
+            yolo.net = optim.step(1e-4, yolo.net.clone(), grads);
+            v
+        };
+        println!("compiling training kernels (first step is slow)...");
+        let t0 = Instant::now();
+        step(&mut yolo, &mut optim);
+        println!("first step: {:.1}s", t0.elapsed().as_secs_f64());
+        for _ in 0..2 {
+            step(&mut yolo, &mut optim);
+        }
+        let t = Instant::now();
+        for _ in 0..iters {
+            step(&mut yolo, &mut optim);
+        }
+        rate(&format!("{model} train    b{batch} {imgsz}px"), t.elapsed().as_secs_f64());
+    }
     Ok(())
 }

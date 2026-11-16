@@ -1,4 +1,76 @@
 # yolo-burn
 
-Rust + [Burn](https://burn.dev) (Vulkan) CLI to train, validate, run and export
-YOLOv8 / YOLO11 to ONNX. License: AGPL-3.0-or-later (see NOTICE).
+A Rust command-line tool that trains, validates, runs and exports **YOLOv8** and **YOLO11** detection models
+using [Burn](https://burn.dev) 0.23 on the **Vulkan** backend (developed on an AMD RX 9060 XT / RADV).
+
+License: **AGPL-3.0-or-later**. The architectures, losses and assigner follow Ultralytics (AGPL-3.0); see `NOTICE`.
+Pretrained Ultralytics weights are AGPL too and are never committed; anything trained from them inherits those terms.
+
+## Build
+
+```bash
+cargo build --release -p yolo-cli        # binary: target/release/yolo-burn
+```
+
+Needs Rust 1.95+, a Vulkan driver, and `mold` + `clang` (see `.cargo/config.toml`).
+
+## Commands
+
+```text
+yolo-burn doctor                                   # Vulkan device + matmul smoke test
+yolo-burn synth  <dir> [--train N --val N --size S]# synthetic shapes dataset (smoke tests)
+yolo-burn train  --model v8n|v8s|...|v11x --data data.yaml --epochs N --batch B --imgsz 640 [--weights w.safetensors]
+yolo-burn val    --weights best.safetensors --data data.yaml          # precision/recall/mAP50/mAP50-95
+yolo-burn predict --weights best.safetensors --source img_or_dir --conf 0.25   # boxes drawn + .txt + JSON
+yolo-burn convert-weights model.pt out.safetensors --python ~/rocm-pytorch-venv/bin/python   # Ultralytics .pt -> this tool
+yolo-burn export --weights best.safetensors --opset 17 [--dynamic] [--batch N] [--imgsz S]
+yolo-burn bench  --model v8n --imgsz 640 --batch 8 [--train]          # throughput
+```
+
+Datasets use the Ultralytics layout: `data.yaml` with `path`, `train`, `val`, `names`; images under
+`images/<split>/` and labels (`cls cx cy w h`, normalised) under `labels/<split>/`.
+
+Checkpoints are SafeTensors with a sidecar `.json` (model name, classes, image size).
+`convert-weights` imports an Ultralytics `.pt` (needs Python with torch + ultralytics + safetensors; the
+converted file inherits Ultralytics' AGPL terms). Checked: `.pt` -> convert -> export -> ONNX Runtime matches
+Ultralytics to 3e-5 for v8s and v11s.
+
+### ONNX export
+
+`export` writes `output0` of shape `[B, 4 + nc, A]` (centre-xywh pixels + sigmoid scores), the same layout
+Ultralytics exports. Opsets **11–24** are supported. Burn's own exporter (burn-onnx) only targets opset 18 and
+cannot lower transpose, softmax, max or clamp, so the graph is emitted directly from the model
+(`crates/yolo-export`), with BatchNorm folded into the convolutions. Per-opset differences handled: `Split`
+sizes (attribute < 13, input ≥ 13), `Resize` `roi` input, IR version.
+
+## Verification
+
+| What | How | Result |
+|---|---|---|
+| Forward pass vs Ultralytics | `cargo test -p yolo-core --test parity` (random weights, v8/v11 n/s/m/l) | max raw error < 4e-4 |
+| Loss vs Ultralytics `v8DetectionLoss` | `cargo test -p yolo-train --test loss_parity` | agrees to ~1e-5 |
+| mAP vs Ultralytics NMS + `ap_per_class` | `scripts/ref_val.py` on the same ONNX outputs | within 0.003 |
+| ONNX validity | `scripts/verify_onnx.py` (`onnx.checker` full check + ONNX Runtime vs Ultralytics) | v8n and v11n × opsets 11–24 pass |
+| Memory / threading | Miri (`yolo-eval`), ASan (`yolo-data`, `yolo-eval`), TSan (`yolo-data`), valgrind memcheck | clean |
+| GPU API usage | `scripts/vk_validate.sh` (Khronos validation + sync validation) | 0 errors / warnings on `val` |
+
+The parity tests need reference data: generate it with
+`PYTHONPATH=~/onnx-extra ~/rocm-pytorch-venv/bin/python scripts/make_reference.py yolov8n <dir>/ref_yolov8n 128`
+and run the tests with `YOLO_REF_DIR=<dir>`. They skip themselves when it is unset.
+
+## Known limitations
+
+- **First training step takes ~2.5 minutes** while ~950 GPU kernels compile; later steps are fast. CubeCL's
+  persistent cache did not help in testing. Inference commands compile far less.
+- Detection only (no segment / pose / classify / OBB). YOLO "x" sizes follow the same code as "l" but are untested.
+- Optimiser is AdamW (not SGD) with cosine LR, warmup, EMA and gradient clipping; optimiser state is not
+  saved, so `--weights` resumes from weights only.
+- Augmentation: mosaic, random scale/translate, horizontal flip, HSV jitter. No mixup/copy-paste/rotation.
+- Box drawing in `predict` has no text labels.
+- Training from scratch on tiny data is slow to converge; start from converted pretrained weights for real work.
+  Pretrained-weight fine-tuning itself has not been run (no checkpoints were downloaded).
+
+## Tooling used
+
+`cargo clippy -D warnings`, `cargo nextest`, `cargo llvm-cov`, `cargo deny` (`deny.toml`), criterion
+(`cargo bench -p yolo-eval`), valgrind/callgrind, Miri and the AddressSanitizer/ThreadSanitizer (nightly).

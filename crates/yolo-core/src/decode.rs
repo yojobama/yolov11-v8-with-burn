@@ -1,15 +1,7 @@
 // SPDX-License-Identifier: AGPL-3.0-or-later
 use crate::model::RawOutput;
 use burn::prelude::*;
-use burn::tensor::activation::sigmoid;
-
-/// Softmax written with exp/sum so every step is an op the ONNX exporter can lower.
-/// There is no max-subtraction or clamp (neither is exportable), so this is only safe for logits well below
-/// ~80 in magnitude, which holds for DFL bins and the BN-normalised attention scores it is used on.
-pub fn softmax<const D: usize>(x: Tensor<D>, dim: usize) -> Tensor<D> {
-    let e = x.exp();
-    e.clone() / e.sum_dim(dim)
-}
+use burn::tensor::activation::{sigmoid, softmax};
 
 /// Anchor centres (x+0.5, y+0.5 in grid units) and strides, `[A, 2]` and `[A, 1]`.
 pub fn make_anchors(feat_hw: &[[usize; 2]], strides: &[usize], device: &Device) -> (Tensor<2>, Tensor<2>) {

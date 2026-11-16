@@ -3,8 +3,7 @@ use burn::nn::pool::{MaxPool2d, MaxPool2dConfig};
 use burn::nn::{BatchNorm, BatchNormConfig, PaddingConfig2d};
 use burn::nn::conv::{Conv2d, Conv2dConfig};
 use burn::prelude::*;
-use crate::decode::softmax;
-use burn::tensor::activation::silu;
+use burn::tensor::activation::{silu, softmax};
 
 /// Conv2d (no bias) + BatchNorm + optional SiLU.
 #[derive(Module, Debug)]
@@ -219,8 +218,8 @@ impl Attention {
         let parts = qkv.split_with_sizes(vec![self.key_dim, self.key_dim, self.head_dim], 2);
         let (q, k, v) = (parts[0].clone(), parts[1].clone(), parts[2].clone());
         let scale = (self.key_dim as f64).powf(-0.5);
-        let attn = softmax(q.mul_scalar(scale).permute([0, 1, 3, 2]).matmul(k), 3);
-        let out = v.clone().matmul(attn.permute([0, 1, 3, 2])).reshape([b, c, h, w]);
+        let attn = softmax(q.mul_scalar(scale).swap_dims(2, 3).matmul(k), 3);
+        let out = v.clone().matmul(attn.swap_dims(2, 3)).reshape([b, c, h, w]);
         let pe = self.pe.forward(v.reshape([b, c, h, w]));
         self.proj.forward(out + pe)
     }
