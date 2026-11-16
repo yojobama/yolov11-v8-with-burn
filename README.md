@@ -162,3 +162,21 @@ Winograd) would have to beat CubeCL's tuned kernels on every shape and is not at
 
 `cargo clippy -D warnings`, `cargo nextest`, `cargo llvm-cov`, `cargo deny` (`deny.toml`), criterion
 (`cargo bench -p yolo-eval`), valgrind/callgrind, Miri and the AddressSanitizer/ThreadSanitizer (nightly).
+
+### Experiment: f16 convolutions with built-in loss scaling (`YOLO_MIXED_CONV=1`, off by default)
+
+Training-time convolutions can run in f16 while everything else (BatchNorm, SiLU, loss, optimiser, master weights)
+stays f32. `ConvBlock::mixed_conv` divides the activation and the weight by 32 each, casts both to f16, convolves,
+casts back and multiplies by 32². Backward gradients are therefore 1024x larger inside f16 (no underflow) and come
+out exactly unscaled, so no optimiser or clipping changes are needed. `crates/yolo-core/tests/mixed_conv.rs` checks
+forward/dx/dw against f32 with gradients of ~1e-6: relative error <= 2e-3.
+
+| YOLOv8n, b8, 640 px | f32 convs | f16 convs |
+|---|---|---|
+| training step | 115.2 ms (69.4 img/s) | 105.3 ms (76.0 img/s) |
+| forward / backward (forced-sync phases) | 34.5 / 97.8 ms | 31.2 / 99.0 ms |
+
+Only ~9% faster: the convolutions are not simply compute-bound in f32, and the extra cast and scale kernels eat
+part of the gain. A 15-epoch run on the synthetic set (128 px, batch 16) trains normally (final loss 7.23 vs 8.74 for
+f32, mAP50 0.322 vs 0.232; single seed, both far from converged, so treat it as "no sign of instability", not
+"better"). Off by default because the gain is small; enable with `YOLO_MIXED_CONV=1` on `train` or `bench`.

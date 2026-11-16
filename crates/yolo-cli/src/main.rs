@@ -156,6 +156,10 @@ fn main() -> Result<()> {
     if std::env::var_os("YOLO_NO_FUSED").is_some() {
         yolo_core::blocks::set_fused_bn(false);
     }
+    // YOLO_MIXED_CONV=1: experimental f16 convolutions with built-in loss scaling in training.
+    if std::env::var_os("YOLO_MIXED_CONV").is_some() {
+        yolo_core::blocks::set_mixed_conv(true);
+    }
     match Cli::parse().cmd {
         Cmd::Doctor => doctor(),
         Cmd::Synth { out, train, val, size, seed } => {

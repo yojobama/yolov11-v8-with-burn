@@ -14,6 +14,18 @@ pub fn set_fused_bn(enabled: bool) {
     FUSED_BN.store(enabled, Ordering::Relaxed);
 }
 
+static MIXED_CONV: AtomicBool = AtomicBool::new(false);
+
+/// Experimental: run training-time convolutions in f16 (weights and activations cast down, result cast back to f32).
+/// Static loss scaling is built into the graph: the input and weight are each divided by `MIX_S` before the f16
+/// conv and the output multiplied by `MIX_S^2` after, so backward gradients are `MIX_S^2` times larger inside f16
+/// (avoiding underflow) and come out exactly unscaled. Only affects autodiff forward passes.
+pub fn set_mixed_conv(enabled: bool) {
+    MIXED_CONV.store(enabled, Ordering::Relaxed);
+}
+
+const MIX_S: f32 = 32.0;
+
 /// Conv2d (no bias) + BatchNorm + optional SiLU.
 #[derive(Module, Debug)]
 pub struct ConvBlock {
@@ -37,12 +49,28 @@ impl ConvBlock {
     }
 
     pub fn forward(&self, x: Tensor<4>) -> Tensor<4> {
-        let y = self.conv.forward(x);
+        let y = if MIXED_CONV.load(Ordering::Relaxed) && x.device().is_autodiff() && self.bn.training.is_enabled() {
+            self.mixed_conv(x)
+        } else {
+            self.conv.forward(x)
+        };
         if self.act && FUSED_BN.load(Ordering::Relaxed) && y.device().is_autodiff() && self.bn.training.is_enabled() {
             return self.fused_train(y);
         }
         let y = self.bn.forward(y);
         if self.act { silu(y) } else { y }
+    }
+
+    fn mixed_conv(&self, x: Tensor<4>) -> Tensor<4> {
+        use burn::tensor::FloatDType;
+        use burn::tensor::ops::ConvOptions;
+        let c = &self.conv;
+        let PaddingConfig2d::Explicit(pt, pl, _, _) = &c.padding else { return c.forward(x) };
+        let opts = ConvOptions::new(c.stride, [*pt, *pl], c.dilation, c.groups);
+        let xs = x.mul_scalar(1.0 / MIX_S).cast(FloatDType::F16);
+        let ws = c.weight.val().mul_scalar(1.0 / MIX_S).cast(FloatDType::F16);
+        let z = burn::tensor::module::conv2d(xs, ws, None, opts);
+        z.cast(FloatDType::F32).mul_scalar(MIX_S * MIX_S)
     }
 
     /// Training-mode BatchNorm + SiLU in two fused kernels, with the same running-statistics update as
