@@ -180,3 +180,12 @@ Only ~9% faster: the convolutions are not simply compute-bound in f32, and the e
 part of the gain. A 15-epoch run on the synthetic set (128 px, batch 16) trains normally (final loss 7.23 vs 8.74 for
 f32, mAP50 0.322 vs 0.232; single seed, both far from converged, so treat it as "no sign of instability", not
 "better"). Off by default because the gain is small; enable with `YOLO_MIXED_CONV=1` on `train` or `bench`.
+
+**Follow-up (profile of the f16 step, CubeCL logger, one steady-state step):** ~47 % of GPU time is the im2col/implicit-GEMM
+matmuls behind the convolutions, ~9 % `CopyPerpendicular` (layout copies inside Burn's conv), ~10 % element-wise
+(including my cast and scale ops), ~4 % slice-assign (concats). The single largest kernel was a 4.8 ms f16 matmul of the
+first stride-2 layer, which has only 3 to 16 channels. Keeping convolutions with fewer than 32 input or output channels
+in f32 (`YOLO_MIXED_MIN_C`, default 32) brings the YOLOv8n step to 100.1 ms (79.9 img/s), 13 % under the f32 step
+(min 64: 102.6 ms). Not pursued: fusing the casts into the BatchNorm kernels (the whole element-wise share is ~10 %, so
+the ceiling is about 5 % for a lot of dtype-generic plumbing) and a hand-written convolution kernel (`ConvStrategy`
+autotune already chooses between direct, im2col and CMMA implicit-GEMM per shape).

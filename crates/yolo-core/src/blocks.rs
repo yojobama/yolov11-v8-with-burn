@@ -26,6 +26,13 @@ pub fn set_mixed_conv(enabled: bool) {
 
 const MIX_S: f32 = 32.0;
 
+/// Convolutions with fewer input or output channels than this stay in f32 (default 32, set with `YOLO_MIXED_MIN_C`): f16 only
+/// pays off where the matrix units can be fed.
+fn mixed_min_channels() -> usize {
+    static V: std::sync::OnceLock<usize> = std::sync::OnceLock::new();
+    *V.get_or_init(|| std::env::var("YOLO_MIXED_MIN_C").ok().and_then(|v| v.parse().ok()).unwrap_or(32))
+}
+
 /// Conv2d (no bias) + BatchNorm + optional SiLU.
 #[derive(Module, Debug)]
 pub struct ConvBlock {
@@ -49,7 +56,7 @@ impl ConvBlock {
     }
 
     pub fn forward(&self, x: Tensor<4>) -> Tensor<4> {
-        let y = if MIXED_CONV.load(Ordering::Relaxed) && x.device().is_autodiff() && self.bn.training.is_enabled() {
+        let y = if MIXED_CONV.load(Ordering::Relaxed) && self.conv.weight.dims()[0].min(self.conv.weight.dims()[1] * self.conv.groups) >= mixed_min_channels() && x.device().is_autodiff() && self.bn.training.is_enabled() {
             self.mixed_conv(x)
         } else {
             self.conv.forward(x)
