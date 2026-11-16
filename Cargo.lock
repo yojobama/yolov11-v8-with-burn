@@ -7356,6 +7356,14 @@ dependencies = [
 ]
 
 [[package]]
+name = "yolo-kernels"
+version = "0.1.0"
+dependencies = [
+ "burn",
+ "burn-cubecl",
+]
+
+[[package]]
 name = "yolo-train"
 version = "0.1.0"
 dependencies = [

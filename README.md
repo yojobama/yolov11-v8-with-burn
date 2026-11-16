@@ -92,6 +92,16 @@ f16 (`bench --f16`): inference reaches 14.3 ms/iter (561 img/s, vs 25 ms in f32 
 f16 as the default float type gives NaN from the first iteration (no loss scaling, f32 master weights or f32 loss), so it is not
 offered in `train`. f16 inference accuracy has not been validated against f32.
 
+### Custom fused kernel (`crates/yolo-kernels`)
+
+`scale_shift_silu(x, scale, shift) = silu(x * scale[c] + shift[c])` is a hand-written CubeCL kernel exposed through Burn's
+backend-extension mechanism, with a hand-written autodiff backward (recomputes `z` instead of storing it) and the generated
+Fusion wrapper. With batch statistics from ordinary ops it is a fused BatchNorm(train)+SiLU. Tests (`cargo test -p
+yolo-kernels`, run on the GPU) compare forward and all three gradients against the composed ops on odd shapes. Benchmark
+(`cargo run --release -p yolo-kernels --example bn_silu_bench`, batch 8, autodiff): forward 1.3-1.65x and forward+backward
+1.06-1.74x faster than composed ops per layer (largest gain on the high-resolution early layers). It is **not yet wired
+into the model**; the end-to-end step time is unchanged.
+
 ## Known limitations
 
 - **First training step takes ~2.5 minutes** while ~950 GPU kernels compile; later steps are fast. CubeCL's
