@@ -218,3 +218,269 @@ pub(crate) fn batch_norm_silu_train(x: CubeTensor, gamma: CubeTensor, beta: Cube
     }
     (output, stats)
 }
+
+// ---------------------------------------------------------------------------------------------
+// Batch-norm + SiLU backward.
+// ---------------------------------------------------------------------------------------------
+
+/// `dz = grad * sig(z) * (1 + z * (1 - sig(z)))` where `z = xhat * gamma + beta` (SiLU backward).
+#[cube]
+fn silu_grad<F: Float>(g: F, z: F) -> F {
+    let sig = F::new(1.0) / (F::new(1.0) + F::exp(-z));
+    g * sig * (F::new(1.0) + z * (F::new(1.0) - sig))
+}
+
+/// Stage 1 of the backward reductions: per channel partial sums of `dz` and `dz * xhat`, into `[2, C, P]`.
+#[cube(launch_unchecked, address_type = "dynamic")]
+fn bn_silu_bwd_partial<F: Float>(
+    x: LinearView<'_, F>,
+    grad: LinearView<'_, F>,
+    gamma: LinearView<'_, F>,
+    beta: LinearView<'_, F>,
+    stats: LinearView<'_, F>,
+    mut partial: LinearViewMut<'_, F>,
+    n: u32,
+    channels: u32,
+    hw: u32,
+    p: u32,
+    eps: f32,
+    #[define(F)] _dtype: ElemType,
+) {
+    let t = ABSOLUTE_POS;
+    let cp = (channels * p) as usize;
+    if t >= cp {
+        terminate!();
+    }
+    let c = t / (p as usize);
+    let u = t % (p as usize);
+    let hw_u = hw as usize;
+    let mean = stats.read(c);
+    let invstd = F::new(1.0) / F::sqrt(stats.read(channels as usize + c) + F::cast_from(eps));
+    let g_c = gamma.read(c);
+    let b_c = beta.read(c);
+    let mut sum_dz = F::new(0.0);
+    let mut sum_dz_xhat = F::new(0.0);
+    for ni in 0..n {
+        let base = ((ni * channels) as usize + c) * hw_u;
+        let mut k = u;
+        while k < hw_u {
+            let xhat = (x.read(base + k) - mean) * invstd;
+            let dz = silu_grad::<F>(grad.read(base + k), xhat * g_c + b_c);
+            sum_dz += dz;
+            sum_dz_xhat += dz * xhat;
+            k += p as usize;
+        }
+    }
+    partial.write(t, sum_dz);
+    partial.write(cp + t, sum_dz_xhat);
+}
+
+/// Stage 2: `red = [dgamma (C); dbeta (C)]`.
+#[cube(launch_unchecked, address_type = "dynamic")]
+fn bn_silu_bwd_final<F: Float>(
+    partial: LinearView<'_, F>,
+    mut red: LinearViewMut<'_, F>,
+    channels: u32,
+    p: u32,
+    #[define(F)] _dtype: ElemType,
+) {
+    let c = ABSOLUTE_POS;
+    if c >= channels as usize {
+        terminate!();
+    }
+    let cp = (channels * p) as usize;
+    let mut sum_dz = F::new(0.0);
+    let mut sum_dz_xhat = F::new(0.0);
+    for u in 0..p {
+        let i = c * (p as usize) + (u as usize);
+        sum_dz += partial.read(i);
+        sum_dz_xhat += partial.read(cp + i);
+    }
+    red.write(c, sum_dz_xhat); // dgamma
+    red.write(channels as usize + c, sum_dz); // dbeta
+}
+
+/// `dx = gamma * invstd / m * (m * dz - dbeta - xhat * dgamma)`.
+#[cube(launch_unchecked, address_type = "dynamic")]
+fn bn_silu_bwd_dx<F: Float>(
+    x: LinearView<'_, F>,
+    grad: LinearView<'_, F>,
+    gamma: LinearView<'_, F>,
+    beta: LinearView<'_, F>,
+    stats: LinearView<'_, F>,
+    red: LinearView<'_, F>,
+    mut dx: LinearViewMut<'_, F>,
+    hw: u32,
+    channels: u32,
+    m: u32,
+    eps: f32,
+    #[define(F)] _dtype: ElemType,
+) {
+    if !dx.is_in_bounds(ABSOLUTE_POS) {
+        terminate!();
+    }
+    let c = ((ABSOLUTE_POS as u32 / hw) % channels) as usize;
+    let mean = stats.read(c);
+    let invstd = F::new(1.0) / F::sqrt(stats.read(channels as usize + c) + F::cast_from(eps));
+    let g_c = gamma.read(c);
+    let xhat = (x.read(ABSOLUTE_POS) - mean) * invstd;
+    let dz = silu_grad::<F>(grad.read(ABSOLUTE_POS), xhat * g_c + beta.read(c));
+    let mf = F::cast_from(m);
+    let dgamma = red.read(c);
+    let dbeta = red.read(channels as usize + c);
+    dx.write(ABSOLUTE_POS, g_c * invstd / mf * (mf * dz - dbeta - xhat * dgamma));
+}
+
+/// Returns `(dx, red)` with `red` of shape `[2, C]` = `[dgamma; dbeta]`.
+pub(crate) fn batch_norm_silu_backward(
+    x: CubeTensor,
+    gamma: CubeTensor,
+    beta: CubeTensor,
+    stats: CubeTensor,
+    grad: CubeTensor,
+    eps: f32,
+) -> (CubeTensor, CubeTensor) {
+    let x = into_contiguous(x);
+    let grad = into_contiguous(grad);
+    let (gamma, beta, stats) = (into_contiguous(gamma), into_contiguous(beta), into_contiguous(stats));
+    let shape = x.shape();
+    let (n, channels, hw) = (shape[0], shape[1], shape[2] * shape[3]);
+    let p = threads_per_channel(channels, n * hw);
+    let client = x.client.clone();
+    let dtype = x.dtype;
+    let addr = |ts: &[&CubeTensor]| ts.iter().map(|t| t.required_address_type()).max().unwrap_or_default();
+
+    let partial = empty_device_dtype(client.clone(), x.device.clone(), burn::tensor::Shape::new([2, channels, p]), dtype);
+    let red = empty_device_dtype(client.clone(), x.device.clone(), burn::tensor::Shape::new([2, channels]), dtype);
+    let dx = empty_device_dtype(client.clone(), x.device.clone(), shape.clone(), dtype);
+
+    let work1 = channels * p;
+    let cd1 = CubeDim::new(&client, work1);
+    let cc1 = calculate_cube_count_elemwise(&client, work1, cd1);
+    let cd2 = CubeDim::new(&client, channels);
+    let cc2 = calculate_cube_count_elemwise(&client, channels, cd2);
+    let total = shape.num_elements();
+    let cd3 = CubeDim::new(&client, total);
+    let cc3 = calculate_cube_count_elemwise(&client, total, cd3);
+
+    unsafe {
+        bn_silu_bwd_partial::launch_unchecked(
+            &client, cc1, cd1,
+            addr(&[&x, &grad, &partial]),
+            x.clone().into_linear_view(),
+            grad.clone().into_linear_view(),
+            gamma.clone().into_linear_view(),
+            beta.clone().into_linear_view(),
+            stats.clone().into_linear_view(),
+            partial.clone().into_linear_view(),
+            n as u32, channels as u32, hw as u32, p as u32, eps,
+            dtype_to_storage_type(dtype),
+        );
+        bn_silu_bwd_final::launch_unchecked(
+            &client, cc2, cd2,
+            addr(&[&partial, &red]),
+            partial.into_linear_view(),
+            red.clone().into_linear_view(),
+            channels as u32, p as u32,
+            dtype_to_storage_type(dtype),
+        );
+        bn_silu_bwd_dx::launch_unchecked(
+            &client, cc3, cd3,
+            addr(&[&x, &grad, &dx]),
+            x.into_linear_view(),
+            grad.into_linear_view(),
+            gamma.into_linear_view(),
+            beta.into_linear_view(),
+            stats.into_linear_view(),
+            red.clone().into_linear_view(),
+            dx.clone().into_linear_view(),
+            hw as u32, channels as u32, (n * hw) as u32, eps,
+            dtype_to_storage_type(dtype),
+        );
+    }
+    (dx, red)
+}
+
+// ---------------------------------------------------------------------------------------------
+// Fused AdamW step.
+// ---------------------------------------------------------------------------------------------
+
+/// One AdamW step for a whole parameter tensor, matching Burn's `AdamW` exactly:
+/// `m = b1*m + (1-b1)*g`, `v = b2*v + (1-b2)*g^2`, `p = p*(1-decay) - lr * (m/bc1) / (sqrt(v/bc2) + eps)`.
+#[cube(launch_unchecked, address_type = "dynamic")]
+fn adamw_kernel<F: Float>(
+    p: LinearView<'_, F>,
+    g: LinearView<'_, F>,
+    m: LinearView<'_, F>,
+    v: LinearView<'_, F>,
+    mut p_out: LinearViewMut<'_, F>,
+    mut m_out: LinearViewMut<'_, F>,
+    mut v_out: LinearViewMut<'_, F>,
+    lr: f32,
+    beta1: f32,
+    beta2: f32,
+    eps: f32,
+    decay: f32,
+    bc1: f32,
+    bc2: f32,
+    #[define(F)] _dtype: ElemType,
+) {
+    if !p_out.is_in_bounds(ABSOLUTE_POS) {
+        terminate!();
+    }
+    let grad = g.read(ABSOLUTE_POS);
+    let b1 = F::cast_from(beta1);
+    let b2 = F::cast_from(beta2);
+    let m_new = m.read(ABSOLUTE_POS) * b1 + grad * (F::new(1.0) - b1);
+    let v_new = v.read(ABSOLUTE_POS) * b2 + grad * grad * (F::new(1.0) - b2);
+    let m_hat = m_new / F::cast_from(bc1);
+    let v_hat = v_new / F::cast_from(bc2);
+    let delta = m_hat / (F::sqrt(v_hat) + F::cast_from(eps));
+    p_out.write(ABSOLUTE_POS, p.read(ABSOLUTE_POS) * (F::new(1.0) - F::cast_from(decay)) - delta * F::cast_from(lr));
+    m_out.write(ABSOLUTE_POS, m_new);
+    v_out.write(ABSOLUTE_POS, v_new);
+}
+
+#[allow(clippy::too_many_arguments)]
+pub(crate) fn adamw_step(
+    p: CubeTensor,
+    g: CubeTensor,
+    m: CubeTensor,
+    v: CubeTensor,
+    lr: f32,
+    beta1: f32,
+    beta2: f32,
+    eps: f32,
+    decay: f32,
+    bc1: f32,
+    bc2: f32,
+) -> (CubeTensor, CubeTensor, CubeTensor) {
+    let (p, g, m, v) = (into_contiguous(p), into_contiguous(g), into_contiguous(m), into_contiguous(v));
+    let shape = p.shape();
+    let client = p.client.clone();
+    let dtype = p.dtype;
+    let alloc = || empty_device_dtype(client.clone(), p.device.clone(), shape.clone(), dtype);
+    let (p_out, m_out, v_out) = (alloc(), alloc(), alloc());
+    let n = shape.num_elements();
+    if n == 0 {
+        return (p_out, m_out, v_out);
+    }
+    let cd = CubeDim::new(&client, n);
+    let cc = calculate_cube_count_elemwise(&client, n, cd);
+    let address = [&p, &g, &m, &v, &p_out].iter().map(|t| t.required_address_type()).max().unwrap_or_default();
+    unsafe {
+        adamw_kernel::launch_unchecked(
+            &client, cc, cd, address,
+            p.into_linear_view(),
+            g.into_linear_view(),
+            m.into_linear_view(),
+            v.into_linear_view(),
+            p_out.clone().into_linear_view(),
+            m_out.clone().into_linear_view(),
+            v_out.clone().into_linear_view(),
+            lr, beta1, beta2, eps, decay, bc1, bc2,
+            dtype_to_storage_type(dtype),
+        );
+    }
+    (p_out, m_out, v_out)
+}

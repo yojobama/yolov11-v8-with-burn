@@ -287,7 +287,11 @@ fn bench(model: &str, imgsz: usize, batch: usize, iters: usize, classes: usize, 
     if train {
         let device = Device::vulkan(Default::default()).autodiff();
         let mut yolo = Yolo::new(cfg, &device);
-        let mut optim = burn::optim::AdamWConfig::new().init();
+        let mut optim = if yolo_kernels::optim::fused_optimizer_enabled() {
+            yolo_kernels::optim::FusedAdamW::default().init(None)
+        } else {
+            burn::optim::AdamWConfig::new().init()
+        };
         let lcfg = LossConfig::new(classes);
         let labels: Vec<Vec<yolo_data::Label>> = (0..batch)
             .map(|i| (0..4).map(|k| {
@@ -322,6 +326,10 @@ fn bench(model: &str, imgsz: usize, batch: usize, iters: usize, classes: usize, 
         if std::env::var_os("YOLO_PHASES").is_some() {
             let mut acc = [0f64; 4];
             let n = iters.min(10);
+            let sync = || {
+                // a readback of a fresh tensor queues behind everything already submitted
+                let _ = Tensor::<1>::zeros([1], &device).into_scalar::<f32>();
+            };
             for _ in 0..n {
                 let x = Tensor::<4>::random([batch, 3, imgsz, imgsz], Distribution::Default, &device);
                 let tg = targets_from(&labels, &device);
@@ -333,18 +341,17 @@ fn bench(model: &str, imgsz: usize, batch: usize, iters: usize, classes: usize, 
                 let (loss, _) = detection_loss(&lcfg, &raw, &yolo.strides, &tg);
                 let _ = loss.clone().detach().into_scalar::<f32>();
                 let t2 = Instant::now();
-                let g = loss.backward();
-                let grads = burn::optim::GradientsParams::from_grads(g, &yolo.net);
+                let grads = burn::optim::GradientsParams::from_grads(loss.backward(), &yolo.net);
+                sync();
                 let t3 = Instant::now();
                 yolo.net = optim.step(1e-4, yolo.net.clone(), grads);
-                // a parameter readback forces the queued backward + optimiser work to finish
-                let _ = Tensor::<1>::zeros([1], &device).into_scalar::<f32>();
+                sync();
                 let t4 = Instant::now();
                 for (a, d) in acc.iter_mut().zip([t1 - t0, t2 - t1, t3 - t2, t4 - t3]) {
                     *a += d.as_secs_f64() * 1e3 / n as f64;
                 }
             }
-            println!("phases (ms): forward {:.1}  loss {:.1}  backward-issue {:.1}  backward+optim-finish {:.1}", acc[0], acc[1], acc[2], acc[3]);
+            println!("phases (ms, each forced to finish): forward {:.1}  loss {:.1}  backward {:.1}  optimiser {:.1}", acc[0], acc[1], acc[2], acc[3]);
         }
     }
     Ok(())

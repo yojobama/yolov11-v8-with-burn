@@ -17,5 +17,6 @@ yolo-core = { path = "../yolo-core" }
 yolo-data = { path = "../yolo-data" }
 yolo-eval = { path = "../yolo-eval" }
 yolo-train = { path = "../yolo-train" }
+yolo-kernels = { path = "../yolo-kernels" }
 serde_json = "1"
 yolo-export = { path = "../yolo-export" }

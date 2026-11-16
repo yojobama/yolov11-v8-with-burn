@@ -59,7 +59,7 @@ sizes (attribute < 13, input ≥ 13), `Resize` `roi` input, IR version.
 | | yolo-burn (Vulkan) | PyTorch (ROCm) |
 |---|---|---|
 | forward | 318 img/s | 425 img/s |
-| train step | 63 img/s (126 ms; first step ~110 s), 40 img/s (186 ms) with `YOLO_NO_FUSED=1` | 62 img/s (129 ms) |
+| train step | 70 img/s (114 ms; first step ~115 s), 43 img/s (186 ms) with `YOLO_NO_FUSED=1` | 62 img/s (129 ms) |
 
 YOLO11n trained from scratch for 60 epochs on 512 synthetic 128 px images reaches mAP50 0.73 / mAP50-95 0.43 with no NaNs.
 
@@ -85,7 +85,7 @@ first layers (MIOpen has no tuned database for gfx1200 and takes 14–59 ms ther
 ~1.4x step gap is spread across the network, so a hand-written conv kernel is unlikely to close it.
 
 Training-step breakdown (`YOLO_PHASES=1 yolo-burn bench --train`, each phase forced to finish, so it sums to more than the
-real step): forward with autodiff 75 ms, loss + assigner 8 ms, backward 56 ms issue + 122 ms to finish with the optimiser.
+real step): forward with autodiff 75 ms, loss + assigner 8 ms, backward 56 ms issue + 122 ms to finish with the optimiser (before the fused backward/optimiser below).
 The training forward pass was ~3x slower than inference (26 ms), the largest single cost; the fused BatchNorm+SiLU kernels below remove most of that.
 
 f16 (`bench --f16`): inference reaches 14.3 ms/iter (561 img/s, vs 25 ms in f32 and 18.8 ms for PyTorch fp32). Training with
@@ -122,17 +122,22 @@ Against Burn's own `BatchNorm` + SiLU (what the model used before) the full op i
 faster forward+backward per layer.
 
 **Wired into the model.** `ConvBlock` uses `batch_norm_silu_train` for SiLU blocks in training mode on the autodiff device
-(running statistics updated exactly as `BatchNorm` does); inference, export and non-SiLU blocks are unchanged. Set
-`YOLO_NO_FUSED=1` to fall back to the stock path. End-to-end training step, batch 8, 640 px:
+(running statistics updated exactly as `BatchNorm` does); inference, export and non-SiLU blocks are unchanged.
+The backward of that op is also three kernels (two-stage reduction for `dgamma`/`dbeta`, then `dx`) instead of ~20 composed
+ops, and `yolo_kernels::optim::FusedAdamW` is a one-kernel-per-tensor AdamW that reproduces Burn's `AdamW` (tested over several
+steps against it) and is used by `train` and `bench` with the same weight decay and gradient clipping.
+Set `YOLO_NO_FUSED=1` to fall back to the stock BatchNorm+SiLU and AdamW. End-to-end training step, batch 8, 640 px:
 
-| model | stock | fused | speedup |
-|---|---|---|---|
-| v8n | 186.5 ms (42.9 img/s) | 126.2 ms (63.4 img/s) | 1.48x |
-| v11n | 229.7 ms (34.8 img/s) | 152.3 ms (52.5 img/s) | 1.51x |
+| model | stock | + fused BatchNorm+SiLU | + fused backward and AdamW | total speedup |
+|---|---|---|---|---|
+| v8n | 186.5 ms (42.9 img/s) | 126.2 ms | 113.9 ms (70.2 img/s) | 1.64x |
+| v11n | 229.7 ms (34.8 img/s) | 152.3 ms | 113.3 ms (70.6 img/s) | 2.03x |
 
-`cargo test -p yolo-core --test fused_bn` checks that the fused and stock paths give the same output, input / gamma / beta /
-conv-weight gradients and running statistics. A 15-epoch v8n run on the synthetic set follows the stock loss curve
-(final loss 9.02 vs 9.23); both are far from converged at that length. f32 and NCHW only.
+Phase split for v8n (each phase forced to finish, so it sums to more than the real step): forward 37 ms, loss 9.5 ms,
+backward 103 ms, optimiser 8.7 ms (it was 57 ms with Burn's composed AdamW). The remaining time is mostly convolution.
+`cargo test -p yolo-core --test fused_bn` and `-p yolo-kernels` check that the fused paths give the same outputs, gradients,
+running statistics and optimiser updates as the stock ones. A 15-epoch v8n run on the synthetic set follows the stock loss
+curve (final loss 8.74 vs 9.23); both are far from converged at that length. f32 and NCHW only.
 
 ## Known limitations
 

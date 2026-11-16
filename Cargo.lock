@@ -7315,6 +7315,7 @@ dependencies = [
  "yolo-data",
  "yolo-eval",
  "yolo-export",
+ "yolo-kernels",
  "yolo-train",
 ]
 
@@ -7377,6 +7378,7 @@ dependencies = [
  "yolo-core",
  "yolo-data",
  "yolo-eval",
+ "yolo-kernels",
 ]
 
 [[package]]

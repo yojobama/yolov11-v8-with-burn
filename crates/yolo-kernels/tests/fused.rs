@@ -130,7 +130,7 @@ fn bn_stats_are_stable_with_a_large_mean() {
 #[test]
 fn bn_gradients_match_composed_bn() {
     let dev = Device::vulkan(Default::default()).autodiff();
-    for shape in [[2, 5, 7, 6], [4, 32, 20, 20], [3, 16, 9, 11]] {
+    for shape in [[2, 5, 7, 6], [4, 32, 20, 20], [3, 16, 9, 11], [1, 3, 1, 50], [8, 64, 40, 40], [2, 16, 80, 80]] {
         let (x, g, b) = inputs(&dev, shape);
         let (x, g, b) = (x.require_grad(), g.require_grad(), b.require_grad());
         let w = Tensor::<4>::random(shape, Distribution::Normal(0.0, 1.0), &dev);

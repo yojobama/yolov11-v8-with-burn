@@ -18,6 +18,7 @@ use burn::backend::fusion::custom::TensorSpec;
 use burn::tensor::{Shape, Slice, Tensor};
 
 mod kernel;
+pub mod optim;
 
 #[backend_extension(Cube, Autodiff, Fusion)]
 pub trait YoloKernels: Backend {
@@ -30,9 +31,58 @@ pub trait YoloKernels: Backend {
     /// the backward of `y` already accounts for the dependence of the statistics on `x`).
     #[fusion(meta = |x, _gamma, _beta, _eps| (x.clone(), TensorSpec::new(Shape::new([2, x.shape[1]]), x.dtype)))]
     fn batch_norm_silu_train(x: FloatTensor<Self>, gamma: FloatTensor<Self>, beta: FloatTensor<Self>, eps: f32) -> (FloatTensor<Self>, FloatTensor<Self>);
+
+    /// Backward of [`batch_norm_silu_train`](Self::batch_norm_silu_train) given the forward's `stats`.
+    /// Returns `(dx, red)` with `red` `[2, C]` = `[dgamma; dbeta]`. Not itself differentiable.
+    #[fusion(meta = |x, _gamma, _beta, _stats, _grad, _eps| (x.clone(), TensorSpec::new(Shape::new([2, x.shape[1]]), x.dtype)))]
+    fn batch_norm_silu_backward(
+        x: FloatTensor<Self>,
+        gamma: FloatTensor<Self>,
+        beta: FloatTensor<Self>,
+        stats: FloatTensor<Self>,
+        grad: FloatTensor<Self>,
+        eps: f32,
+    ) -> (FloatTensor<Self>, FloatTensor<Self>);
+
+    /// One AdamW step on a whole tensor: returns `(param, moment_1, moment_2)` after the update. `decay` is
+    /// `lr * weight_decay`; `bc1`/`bc2` are the bias corrections `1 - beta^t`.
+    #[fusion(meta = |p, _g, m, v, _lr, _b1, _b2, _eps, _decay, _bc1, _bc2| (p.clone(), m.clone(), v.clone()))]
+    #[allow(clippy::too_many_arguments)]
+    fn adamw_step(
+        p: FloatTensor<Self>,
+        g: FloatTensor<Self>,
+        m: FloatTensor<Self>,
+        v: FloatTensor<Self>,
+        lr: f32,
+        beta1: f32,
+        beta2: f32,
+        eps: f32,
+        decay: f32,
+        bc1: f32,
+        bc2: f32,
+    ) -> (FloatTensor<Self>, FloatTensor<Self>, FloatTensor<Self>);
 }
 
 impl YoloKernels for burn_cubecl::CubeBackend {
+    #[allow(clippy::too_many_arguments)]
+    fn adamw_step(
+        p: FloatTensor<Self>, g: FloatTensor<Self>, m: FloatTensor<Self>, v: FloatTensor<Self>,
+        lr: f32, beta1: f32, beta2: f32, eps: f32, decay: f32, bc1: f32, bc2: f32,
+    ) -> (FloatTensor<Self>, FloatTensor<Self>, FloatTensor<Self>) {
+        kernel::adamw_step(p, g, m, v, lr, beta1, beta2, eps, decay, bc1, bc2)
+    }
+
+    fn batch_norm_silu_backward(
+        x: FloatTensor<Self>,
+        gamma: FloatTensor<Self>,
+        beta: FloatTensor<Self>,
+        stats: FloatTensor<Self>,
+        grad: FloatTensor<Self>,
+        eps: f32,
+    ) -> (FloatTensor<Self>, FloatTensor<Self>) {
+        kernel::batch_norm_silu_backward(x, gamma, beta, stats, grad, eps)
+    }
+
     fn batch_norm_silu_train(x: FloatTensor<Self>, gamma: FloatTensor<Self>, beta: FloatTensor<Self>, eps: f32) -> (FloatTensor<Self>, FloatTensor<Self>) {
         kernel::batch_norm_silu_train(x, gamma, beta, eps)
     }
@@ -43,13 +93,41 @@ impl YoloKernels for burn_cubecl::CubeBackend {
 }
 
 impl<B: Backend + YoloKernels, C: CheckpointStrategy> YoloKernels for Autodiff<B, C> {
+    #[allow(clippy::too_many_arguments)]
+    fn adamw_step(
+        p: FloatTensor<Self>, g: FloatTensor<Self>, m: FloatTensor<Self>, v: FloatTensor<Self>,
+        lr: f32, beta1: f32, beta2: f32, eps: f32, decay: f32, bc1: f32, bc2: f32,
+    ) -> (FloatTensor<Self>, FloatTensor<Self>, FloatTensor<Self>) {
+        // Optimiser updates are never differentiated: run on the primitives, untracked.
+        let (p, m, v) = B::adamw_step(
+            p.into_primitive(), g.into_primitive(), m.into_primitive(), v.into_primitive(),
+            lr, beta1, beta2, eps, decay, bc1, bc2,
+        );
+        (FloatTensor::<Self>::new(p), FloatTensor::<Self>::new(m), FloatTensor::<Self>::new(v))
+    }
+
+    fn batch_norm_silu_backward(
+        x: FloatTensor<Self>,
+        gamma: FloatTensor<Self>,
+        beta: FloatTensor<Self>,
+        stats: FloatTensor<Self>,
+        grad: FloatTensor<Self>,
+        eps: f32,
+    ) -> (FloatTensor<Self>, FloatTensor<Self>) {
+        // Only called from backward passes, which are not differentiated again: run on the primitives, untracked.
+        let (dx, red) = B::batch_norm_silu_backward(
+            x.into_primitive(), gamma.into_primitive(), beta.into_primitive(), stats.into_primitive(), grad.into_primitive(), eps,
+        );
+        (FloatTensor::<Self>::new(dx), FloatTensor::<Self>::new(red))
+    }
+
     fn batch_norm_silu_train(x: FloatTensor<Self>, gamma: FloatTensor<Self>, beta: FloatTensor<Self>, eps: f32) -> (FloatTensor<Self>, FloatTensor<Self>) {
         #[derive(Debug)]
         struct BnBackward {
             eps: f32,
         }
 
-        impl<B: Backend> Backward<B, 3> for BnBackward {
+        impl<B: Backend + YoloKernels> Backward<B, 3> for BnBackward {
             // x, gamma, beta, stats
             type State = (FloatTensor<B>, FloatTensor<B>, FloatTensor<B>, FloatTensor<B>);
 
@@ -57,36 +135,18 @@ impl<B: Backend + YoloKernels, C: CheckpointStrategy> YoloKernels for Autodiff<B
                 let [node_x, node_g, node_b] = ops.parents;
                 let g = grads.consume::<B>(&ops.node);
                 let (x, gamma, beta, stats) = ops.state;
-                let shape = x.shape();
-                let (n, c, hw) = (shape[0], shape[1], shape[2] * shape[3]);
-                let m = (n * hw) as f32;
-                let ch = |t: FloatTensor<B>| B::float_reshape(t, [1, c, 1, 1].into());
-                let mean = ch(B::float_slice(stats.clone(), &[Slice::new(0, Some(1), 1), Slice::new(0, Some(c as isize), 1)]));
-                let var = ch(B::float_slice(stats, &[Slice::new(1, Some(2), 1), Slice::new(0, Some(c as isize), 1)]));
-                let invstd = B::float_recip(B::float_sqrt(B::float_add_scalar(var, self.eps.into())));
-                let (g4, b4) = (ch(gamma), ch(beta));
-
-                let xhat = B::float_mul(B::float_sub(x, mean), invstd.clone());
-                let z = B::float_add(B::float_mul(xhat.clone(), g4.clone()), b4);
-                let sig = B::sigmoid(z.clone());
-                let one_minus = B::float_add_scalar(B::float_neg(sig.clone()), 1.0.into());
-                let slope = B::float_add_scalar(B::float_mul(z, one_minus), 1.0.into());
-                let dz = B::float_mul(g, B::float_mul(sig, slope));
-
-                let sum_nhw = |t: FloatTensor<B>| B::float_sum_dim(B::float_sum_dim(B::float_sum_dim(t, 0), 2), 3); // [1,C,1,1]
-                let dbeta = sum_nhw(dz.clone());
-                let dgamma = sum_nhw(B::float_mul(dz.clone(), xhat.clone()));
+                let c = x.shape()[1];
+                let (dx, red) = B::batch_norm_silu_backward(x, gamma, beta, stats, g, self.eps);
 
                 if let Some(node) = node_x {
-                    // dx = gamma * invstd / m * (m * dz - dbeta - xhat * dgamma)
-                    let inner = B::float_sub(B::float_sub(B::float_mul_scalar(dz, m.into()), dbeta.clone()), B::float_mul(xhat, dgamma.clone()));
-                    let coef = B::float_mul_scalar(B::float_mul(g4, invstd), (1.0 / m).into());
-                    grads.register::<B>(node.id, B::float_mul(inner, coef));
+                    grads.register::<B>(node.id, dx);
                 }
                 if let Some(node) = node_g {
+                    let dgamma = B::float_slice(red.clone(), &[Slice::new(0, Some(1), 1), Slice::new(0, Some(c as isize), 1)]);
                     grads.register::<B>(node.id, B::float_reshape(dgamma, [c].into()));
                 }
                 if let Some(node) = node_b {
+                    let dbeta = B::float_slice(red, &[Slice::new(1, Some(2), 1), Slice::new(0, Some(c as isize), 1)]);
                     grads.register::<B>(node.id, B::float_reshape(dbeta, [c].into()));
                 }
             }

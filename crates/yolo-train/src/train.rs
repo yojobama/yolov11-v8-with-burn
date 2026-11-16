@@ -104,10 +104,12 @@ pub fn train(cfg: &TrainConfig) -> Result<TrainSummary> {
     if let Some(w) = &cfg.weights {
         load_weights(&mut yolo, w)?;
     }
-    let mut optim = AdamWConfig::new()
-        .with_weight_decay(cfg.weight_decay as f32)
-        .with_grad_clipping(Some(GradientClippingConfig::Norm(10.0)))
-        .init();
+    let clip = Some(GradientClippingConfig::Norm(10.0));
+    let mut optim = if yolo_kernels::optim::fused_optimizer_enabled() {
+        yolo_kernels::optim::FusedAdamW::default().with_weight_decay(cfg.weight_decay as f32).init(clip)
+    } else {
+        AdamWConfig::new().with_weight_decay(cfg.weight_decay as f32).with_grad_clipping(clip).init()
+    };
     let mut ema = cfg.ema.then(|| Ema::new(&yolo.net, &inner, 0.9999, 2000.0));
     let lcfg = LossConfig::new(nc);
 
