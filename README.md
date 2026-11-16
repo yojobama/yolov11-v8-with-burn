@@ -139,6 +139,13 @@ backward 103 ms, optimiser 8.7 ms (it was 57 ms with Burn's composed AdamW). The
 running statistics and optimiser updates as the stock ones. A 15-epoch v8n run on the synthetic set follows the stock loss
 curve (final loss 8.74 vs 9.23); both are far from converged at that length. f32 and NCHW only.
 
+Convolution investigation: Burn already autotunes between direct, im2col and implicit-GEMM (CMMA) conv kernels, and the
+driver exposes `VK_KHR_cooperative_matrix`. Timing the same YOLOv8n conv shapes with f16 as the default float type
+(`CONV_F16=1 cargo run --release -p yolo-cli --example convbench`) gives only 1.3-2x on the mid-network layers (e.g. 128->128
+3x3: 3.2 -> 1.8 ms forward+backward), so the remaining conv gap to MIOpen is not just missing matrix-unit use. Mixed-precision
+convolutions would need loss scaling and change the numerics, so they were not enabled; a hand-written conv kernel (e.g.
+Winograd) would have to beat CubeCL's tuned kernels on every shape and is not attempted.
+
 ## Known limitations
 
 - **First training step takes ~2.5 minutes** while ~950 GPU kernels compile; later steps are fast. CubeCL's
