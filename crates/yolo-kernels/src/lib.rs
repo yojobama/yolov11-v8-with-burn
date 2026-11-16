@@ -52,9 +52,10 @@ pub trait YoloKernels: Backend {
         eps: f32,
     ) -> (FloatTensor<Self>, FloatTensor<Self>);
 
-    /// One AdamW step on a whole tensor: returns `(param, moment_1, moment_2)` after the update. `decay` is
+    /// One AdamW step on a whole tensor, with the gradient first clipped to L2 norm `max_norm` if `max_norm > 0`
+    /// (per tensor, like Burn's `GradientClipping::Norm`): returns `(param, moment_1, moment_2)` after the update. `decay` is
     /// `lr * weight_decay`; `bc1`/`bc2` are the bias corrections `1 - beta^t`.
-    #[fusion(meta = |p, _g, m, v, _lr, _b1, _b2, _eps, _decay, _bc1, _bc2| (p.clone(), m.clone(), v.clone()))]
+    #[fusion(meta = |p, _g, m, v, _lr, _b1, _b2, _eps, _decay, _bc1, _bc2, _max_norm| (p.clone(), m.clone(), v.clone()))]
     #[allow(clippy::too_many_arguments)]
     fn adamw_step(
         p: FloatTensor<Self>,
@@ -68,10 +69,12 @@ pub trait YoloKernels: Backend {
         decay: f32,
         bc1: f32,
         bc2: f32,
+        max_norm: f32,
     ) -> (FloatTensor<Self>, FloatTensor<Self>, FloatTensor<Self>);
 }
 
 impl YoloKernels for burn_cubecl::CubeBackend {
+
     fn channel_bias_add(x: FloatTensor<Self>, bias: FloatTensor<Self>) -> FloatTensor<Self> {
         use burn::backend::ops::FloatTensorOps;
         let c = x.shape()[1];
@@ -85,9 +88,9 @@ impl YoloKernels for burn_cubecl::CubeBackend {
     #[allow(clippy::too_many_arguments)]
     fn adamw_step(
         p: FloatTensor<Self>, g: FloatTensor<Self>, m: FloatTensor<Self>, v: FloatTensor<Self>,
-        lr: f32, beta1: f32, beta2: f32, eps: f32, decay: f32, bc1: f32, bc2: f32,
+        lr: f32, beta1: f32, beta2: f32, eps: f32, decay: f32, bc1: f32, bc2: f32, max_norm: f32,
     ) -> (FloatTensor<Self>, FloatTensor<Self>, FloatTensor<Self>) {
-        kernel::adamw_step(p, g, m, v, lr, beta1, beta2, eps, decay, bc1, bc2)
+        kernel::adamw_step(p, g, m, v, lr, beta1, beta2, eps, decay, bc1, bc2, max_norm)
     }
 
     fn batch_norm_silu_backward(
@@ -111,6 +114,7 @@ impl YoloKernels for burn_cubecl::CubeBackend {
 }
 
 impl<B: Backend + YoloKernels, C: CheckpointStrategy> YoloKernels for Autodiff<B, C> {
+
     fn channel_sum(x: FloatTensor<Self>) -> FloatTensor<Self> {
         FloatTensor::<Self>::new(B::channel_sum(x.into_primitive()))
     }
@@ -141,12 +145,12 @@ impl<B: Backend + YoloKernels, C: CheckpointStrategy> YoloKernels for Autodiff<B
     #[allow(clippy::too_many_arguments)]
     fn adamw_step(
         p: FloatTensor<Self>, g: FloatTensor<Self>, m: FloatTensor<Self>, v: FloatTensor<Self>,
-        lr: f32, beta1: f32, beta2: f32, eps: f32, decay: f32, bc1: f32, bc2: f32,
+        lr: f32, beta1: f32, beta2: f32, eps: f32, decay: f32, bc1: f32, bc2: f32, max_norm: f32,
     ) -> (FloatTensor<Self>, FloatTensor<Self>, FloatTensor<Self>) {
         // Optimiser updates are never differentiated: run on the primitives, untracked.
         let (p, m, v) = B::adamw_step(
             p.into_primitive(), g.into_primitive(), m.into_primitive(), v.into_primitive(),
-            lr, beta1, beta2, eps, decay, bc1, bc2,
+            lr, beta1, beta2, eps, decay, bc1, bc2, max_norm,
         );
         (FloatTensor::<Self>::new(p), FloatTensor::<Self>::new(m), FloatTensor::<Self>::new(v))
     }
@@ -278,3 +282,4 @@ pub fn batch_norm_silu_train(x: Tensor<4>, gamma: Tensor<1>, beta: Tensor<1>, ep
 pub fn channel_bias_add(x: Tensor<4>, bias: Tensor<1>) -> Tensor<4> {
     Tensor::from_dispatch(<Dispatch as YoloKernels>::channel_bias_add(x.into_dispatch(), bias.into_dispatch()))
 }
+

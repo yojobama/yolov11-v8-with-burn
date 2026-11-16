@@ -485,12 +485,27 @@ fn adamw_kernel<F: Float>(
     decay: f32,
     bc1: f32,
     bc2: f32,
+    norm_partial: LinearView<'_, F>,
+    n_partial: u32,
+    max_norm: f32,
     #[define(F)] _dtype: ElemType,
 ) {
     if !p_out.is_in_bounds(ABSOLUTE_POS) {
         terminate!();
     }
-    let grad = g.read(ABSOLUTE_POS);
+    let mut grad = g.read(ABSOLUTE_POS);
+    if max_norm > 0.0 {
+        // every thread reads the same few partials (broadcast loads), so this is nearly free
+        let mut ss = F::new(0.0);
+        for i in 0..n_partial {
+            ss += norm_partial.read(i as usize);
+        }
+        // Burn: coef = min(1, max_norm / (norm + f32::MIN_POSITIVE))
+        let coef = F::cast_from(max_norm) / (F::sqrt(ss) + F::cast_from(1.1754944e-38f32));
+        if coef < F::new(1.0) {
+            grad *= coef;
+        }
+    }
     let b1 = F::cast_from(beta1);
     let b2 = F::cast_from(beta2);
     let m_new = m.read(ABSOLUTE_POS) * b1 + grad * (F::new(1.0) - b1);
@@ -516,6 +531,7 @@ pub(crate) fn adamw_step(
     decay: f32,
     bc1: f32,
     bc2: f32,
+    max_norm: f32,
 ) -> (CubeTensor, CubeTensor, CubeTensor) {
     let (p, g, m, v) = (into_contiguous(p), into_contiguous(g), into_contiguous(m), into_contiguous(v));
     let shape = p.shape();
@@ -529,6 +545,22 @@ pub(crate) fn adamw_step(
     }
     let cd = CubeDim::new(&client, n);
     let cc = calculate_cube_count_elemwise(&client, n, cd);
+    // Clipping: one reduction kernel writes per-cube sums of squares, which the update kernel adds up.
+    let n_partial = if max_norm > 0.0 { n.div_ceil(SUMSQ_CUBE * 16).clamp(1, 64) } else { 1 };
+    let partial = empty_device_dtype(client.clone(), p.device.clone(), burn::tensor::Shape::new([n_partial]), dtype);
+    if max_norm > 0.0 {
+        let cd = CubeDim::new_1d(SUMSQ_CUBE as u32);
+        unsafe {
+            sumsq_partial::launch_unchecked(
+                &client, CubeCount::Static(n_partial as u32, 1, 1), cd,
+                [g.required_address_type(), partial.required_address_type()].into_iter().max().unwrap_or_default(),
+                g.clone().into_linear_view(),
+                partial.clone().into_linear_view(),
+                n as u32, (n_partial * SUMSQ_CUBE) as u32,
+                dtype_to_storage_type(dtype),
+            );
+        }
+    }
     let address = [&p, &g, &m, &v, &p_out].iter().map(|t| t.required_address_type()).max().unwrap_or_default();
     unsafe {
         adamw_kernel::launch_unchecked(
@@ -541,6 +573,8 @@ pub(crate) fn adamw_step(
             m_out.clone().into_linear_view(),
             v_out.clone().into_linear_view(),
             lr, beta1, beta2, eps, decay, bc1, bc2,
+            partial.into_linear_view(),
+            n_partial as u32, max_norm,
             dtype_to_storage_type(dtype),
         );
     }
@@ -647,3 +681,39 @@ pub(crate) fn channel_sum(x: CubeTensor) -> CubeTensor {
     }
     sums
 }
+
+const SUMSQ_CUBE: usize = 256;
+
+/// Per-cube sum of squares of `g` (grid-stride loop, then a shared-memory tree within the cube) into `partial[cube]`.
+#[cube(launch_unchecked, address_type = "dynamic")]
+fn sumsq_partial<F: Float>(
+    g: LinearView<'_, F>,
+    mut partial: LinearViewMut<'_, F>,
+    n: u32,
+    total_threads: u32,
+    #[define(F)] _dtype: ElemType,
+) {
+    let mut sm = Shared::<[F]>::new_slice(256usize);
+    let mut s = F::new(0.0);
+    let mut i = ABSOLUTE_POS;
+    while i < n as usize {
+        let v = g.read(i);
+        s += v * v;
+        i += total_threads as usize;
+    }
+    sm[UNIT_POS as usize] = s;
+    sync_cube();
+    let mut active = 128u32;
+    while active > 0 {
+        if UNIT_POS < active {
+            let other = sm[(UNIT_POS + active) as usize];
+            sm[UNIT_POS as usize] += other;
+        }
+        sync_cube();
+        active /= 2;
+    }
+    if UNIT_POS == 0 {
+        partial.write(CUBE_POS, sm[0]);
+    }
+}
+

@@ -15,12 +15,14 @@ pub struct FusedAdamW {
     pub beta_2: f32,
     pub epsilon: f32,
     pub weight_decay: f32,
+    /// Per-tensor L2-norm gradient clipping done inside the fused update (0 = off).
+    pub max_norm: f32,
 }
 
 impl Default for FusedAdamW {
     /// Burn's `AdamWConfig` defaults.
     fn default() -> Self {
-        Self { beta_1: 0.9, beta_2: 0.999, epsilon: 1e-5, weight_decay: 1e-4 }
+        Self { beta_1: 0.9, beta_2: 0.999, epsilon: 1e-5, weight_decay: 1e-4, max_norm: 0.0 }
     }
 }
 
@@ -30,10 +32,17 @@ impl FusedAdamW {
         self
     }
 
-    /// Whole-module optimiser, with optional gradient clipping, like `AdamWConfig::init`.
-    pub fn init(self, clipping: Option<GradientClippingConfig>) -> ModuleOptimizer {
+    /// Whole-module optimiser, with optional gradient clipping, like `AdamWConfig::init`. Norm clipping is fused into
+    /// the update kernels (Burn's composed per-tensor clipping costs ~0.3 ms of host time per parameter tensor);
+    /// value clipping uses Burn's.
+    pub fn init(mut self, clipping: Option<GradientClippingConfig>) -> ModuleOptimizer {
+        let mut burn_clip = None;
+        match clipping {
+            Some(GradientClippingConfig::Norm(t)) => self.max_norm = t,
+            other => burn_clip = other,
+        }
         let mut optim = ModuleOptimizer::from(self);
-        if let Some(c) = clipping {
+        if let Some(c) = burn_clip {
             optim = optim.with_grad_clipping(c.init());
         }
         optim
@@ -57,7 +66,7 @@ impl Optimizer for FusedAdamW {
         let decay = (lr * self.weight_decay as f64) as f32;
         let (p, m, v) = <Dispatch as YoloKernels>::adamw_step(
             tensor.into_dispatch(), grad.into_dispatch(), m.into_dispatch(), v.into_dispatch(),
-            lr as f32, self.beta_1, self.beta_2, self.epsilon, decay, bc1, bc2,
+            lr as f32, self.beta_1, self.beta_2, self.epsilon, decay, bc1, bc2, self.max_norm,
         );
         let (p, m, v) = (Tensor::from_dispatch(p), Tensor::from_dispatch(m), Tensor::from_dispatch(v));
         (p, Some(AdamWState { momentum: AdaptiveMomentumState { time, moment_1: m, moment_2: v, max_moment_2: None } }))

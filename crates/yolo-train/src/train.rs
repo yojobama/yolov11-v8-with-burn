@@ -139,14 +139,35 @@ pub fn train(cfg: &TrainConfig) -> Result<TrainSummary> {
         let t0 = Instant::now();
         let (mut sums, mut n) = ([0f32; 3], 0usize);
         let lr = lr_at(cfg, epoch, iter);
+        let timing = std::env::var_os("YOLO_TRAIN_TIMING").is_some();
+        let mut tacc = [0f64; 6];
+        let mut cacc = [0f64; 6];
+        let thread_cpu_ms = || {
+            let mut ts = libc::timespec { tv_sec: 0, tv_nsec: 0 };
+            // SAFETY: valid pointer to a timespec; CLOCK_THREAD_CPUTIME_ID is always available on Linux.
+            unsafe { libc::clock_gettime(libc::CLOCK_THREAD_CPUTIME_ID, &mut ts) };
+            ts.tv_sec as f64 * 1e3 + ts.tv_nsec as f64 * 1e-6
+        };
+        let (mut tmark, mut cmark) = (Instant::now(), thread_cpu_ms());
+        let mut lap = |slot: usize, tacc: &mut [f64; 6], cacc: &mut [f64; 6]| {
+            if timing {
+                let (now, c) = (Instant::now(), thread_cpu_ms());
+                tacc[slot] += (now - tmark).as_secs_f64() * 1e3;
+                cacc[slot] += c - cmark;
+                (tmark, cmark) = (now, c);
+            }
+        };
         for batch in loader.epoch(epoch as u64) {
             let batch = batch?;
+            lap(0, &mut tacc, &mut cacc);
             let b = batch.labels.len();
             let lr_now = lr_at(cfg, epoch, iter);
             let x = images_tensor(batch.images, b, batch.size, &device);
             let t = targets_from(&batch.labels, &device);
+            lap(5, &mut tacc, &mut cacc);
             let raw = yolo.forward(x);
             let (loss, items) = detection_loss(&lcfg, &raw, &yolo.strides, &t);
+            lap(1, &mut tacc, &mut cacc);
             let vals: Vec<f32> = items.iter().map(|i| i.clone().into_scalar()).collect();
             if !vals.iter().all(|v| v.is_finite()) {
                 anyhow::bail!("non-finite loss {vals:?} at epoch {epoch} iter {iter}");
@@ -155,12 +176,26 @@ pub fn train(cfg: &TrainConfig) -> Result<TrainSummary> {
                 sums[k] += vals[k];
             }
             n += 1;
+            lap(2, &mut tacc, &mut cacc);
             let grads = GradientsParams::from_grads(loss.backward(), &yolo.net);
             yolo.net = optim.step(lr_now, yolo.net, grads);
+            lap(3, &mut tacc, &mut cacc);
             if let Some(e) = ema.as_mut() {
                 e.update(&yolo.net);
             }
+            lap(4, &mut tacc, &mut cacc);
             iter += 1;
+        }
+        if timing {
+            let k = n.max(1) as f64;
+            eprintln!(
+                "timing (ms/iter, host side): wait data {:.1}  upload {:.1}  forward+loss enqueue {:.1}  loss readback {:.1}  backward+optim enqueue {:.1}  ema {:.1}",
+                tacc[0] / k, tacc[5] / k, tacc[1] / k, tacc[2] / k, tacc[3] / k, tacc[4] / k
+            );
+            eprintln!(
+                "   main-thread CPU (ms/iter):  wait data {:.1}  upload {:.1}  forward+loss enqueue {:.1}  loss readback {:.1}  backward+optim enqueue {:.1}  ema {:.1}",
+                cacc[0] / k, cacc[5] / k, cacc[1] / k, cacc[2] / k, cacc[3] / k, cacc[4] / k
+            );
         }
         let avg: Vec<f32> = sums.iter().map(|s| s / n as f32).collect();
         final_loss = avg.iter().sum();
