@@ -229,3 +229,32 @@ Measured and not worth doing:
   producing directly into the slice would remove it.
 - Convolution GEMMs (now ~50-60 % of the step): Burn already autotunes direct / im2col / CMMA implicit-GEMM per shape; a
   hand-written kernel would have to beat those on every shape.
+
+### Profiling round 3: the real training loop, host side, loader, start-up
+
+Tools: `YOLO_TRAIN_TIMING=1 yolo-burn train` (per-phase wall and main-thread CPU time), `perf` (with call graphs and
+context-switch sampling), `radeontop`, the CubeCL kernel profiler, `heaptrack`, and `examples/loaderbench` (data loader).
+
+| Finding | Change | Effect |
+|---|---|---|
+| `train` ran at 161 ms/iter while `bench` (no clipping) ran at 100 ms: Burn's per-tensor `clip_by_norm` adds ~6 ops per parameter, ~57 ms/iter of host work on the fusion thread | norm clipping fused into the AdamW kernel (sum-of-squares kernel + coefficient in the update; tested against Burn's clipping) | 161 -> 105 ms/iter, then ~100 ms with the loader changes |
+| Every run spent 2-4 min compiling ~1150 kernels (single-threaded) | `persistence` feature + CubeCL compilation cache | `bench --train` start-up 243 s -> 5 s; `val` 39 s -> 0.2 s |
+| Stored autotune results gave 3-4 % slower steps than tuning in-process | `train` re-tunes each run (~70 s); other commands reuse stored results | |
+| Loader: 30 ms/image/worker at 640 px (PNG decode 28 %, affine 19 %, out-of-line `roundf`/`floorf` 13 %, HSV 11 %) | raw-buffer affine/HSV, `x86-64-v3` build, u8 batches scaled on the GPU, default workers = threads - 2 | 18-19 ms/image (letterbox only: 5.4 -> 3.0 ms) |
+| Stage-2 BN reductions: one thread per channel looping over up to 512 partials, ~50 us per launch | one workgroup per channel, shared-memory tree | YOLO11n step 96.8 -> 92.6 ms |
+| f16 inference unvalidated | `val`/`predict --half` (weights cast after loading) | mAP within 0.003 on three models, -0.022 mAP50 on one 640 px model; opt-in |
+
+Current (YOLOv8n / YOLO11n, b8, 640 px, f32): 98.4 / 92.6 ms per `bench` step; YOLOv8n with `YOLO_MIXED_CONV=1`: 85.2 ms.
+
+Measured and not kept:
+- Reading the loss back after queuing the step (instead of before the backward pass): 6.7 -> 9.8 s/epoch, because the
+  readback then waits for the whole step. Summing losses on the GPU and reading every 50 iterations: no change. The
+  per-iteration readback is not what limits the loop.
+- A fused EMA kernel: slower than Burn's own fusion of the three EMA ops.
+- mimalloc as global allocator: perf showed the device thread blocking in glibc `free` (arena lock), but replacing the
+  allocator did not change iteration time.
+
+What limits the step now: the GPU is ~84-90 % busy (radeontop) and no host thread is saturated. The main thread spends most of
+its CPU spinning on Burn's fusion queue (`ChannelDeviceHandle::submit_inner`), which in turn waits on the device thread
+(memory-pool bookkeeping, Vulkan submission). Burn makes ~1.25 M heap allocations per second (heaptrack; peak heap only 83 MB).
+The remaining gains are in fewer ops per step (each op costs host time in three threads) and in the convolution GEMMs.
