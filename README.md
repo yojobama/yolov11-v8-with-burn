@@ -189,3 +189,16 @@ in f32 (`YOLO_MIXED_MIN_C`, default 32) brings the YOLOv8n step to 100.1 ms (79.
 (min 64: 102.6 ms). Not pursued: fusing the casts into the BatchNorm kernels (the whole element-wise share is ~10 %, so
 the ceiling is about 5 % for a lot of dtype-generic plumbing) and a hand-written convolution kernel (`ConvStrategy`
 autotune already chooses between direct, im2col and CMMA implicit-GEMM per shape).
+
+**More small wins (same profile):** the six detection-head output convs have a bias whose gradient Burn computes with its
+generic reduce (up to 2.2 ms for the 80-channel class branch). `yolo_kernels::channel_bias_add` does the add with a
+backward that uses the custom per-channel sum (`tests/bias.rs`, mutation-checked), and the reduction split is capped at
+512 partials per channel (was 2048; 256 to 1024 are all within noise). Together: 100.1 -> ~97.5 ms (f16 convs) and
+115.2 -> 113.8 ms (f32). A 15-epoch run with the 32-channel cutoff reaches a final loss of 8.70 (f32 fused: 8.74), so
+it still converges the same.
+
+Remaining ideas, with rough ceilings from the profile (percent of GPU time): conv matmuls 47 % (only a better GEMM or
+fewer/lower-precision FLOPs helps); NCHW<->NHWC layout copies inside Burn's conv 9 % (would need an NHWC model or an
+upstream change); slice-assign from concats and C2f splits 4 % (write producers straight into concat slices);
+element-wise glue 10 % (cast/scale and the loss; fusion of the casts is ~5 % at best); the optimiser's ~150 tiny
+launches (~9 ms when forced to finish; a multi-tensor kernel would cut launch overhead).

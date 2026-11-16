@@ -26,6 +26,14 @@ pub trait YoloKernels: Backend {
     #[fusion(dtype = x, shape = x)]
     fn scale_shift_silu(x: FloatTensor<Self>, scale: FloatTensor<Self>, shift: FloatTensor<Self>) -> FloatTensor<Self>;
 
+    /// `x + bias[c]` for `x` `[N, C, H, W]`, `bias` `[C]`, with a backward whose bias gradient uses a fast channel sum.
+    #[fusion(dtype = x, shape = x)]
+    fn channel_bias_add(x: FloatTensor<Self>, bias: FloatTensor<Self>) -> FloatTensor<Self>;
+
+    /// Sum over N, H, W of an NCHW tensor, as `[C]`. Not differentiable.
+    #[fusion(meta = |x| TensorSpec::new(Shape::new([x.shape[1]]), x.dtype))]
+    fn channel_sum(x: FloatTensor<Self>) -> FloatTensor<Self>;
+
     /// Training-mode BatchNorm + SiLU. `x`: `[N, C, H, W]`; `gamma`/`beta`: `[C]`.
     /// Returns `(y, stats)` where `stats` is `[2, C]` = batch mean and biased batch variance (not differentiable;
     /// the backward of `y` already accounts for the dependence of the statistics on `x`).
@@ -64,6 +72,16 @@ pub trait YoloKernels: Backend {
 }
 
 impl YoloKernels for burn_cubecl::CubeBackend {
+    fn channel_bias_add(x: FloatTensor<Self>, bias: FloatTensor<Self>) -> FloatTensor<Self> {
+        use burn::backend::ops::FloatTensorOps;
+        let c = x.shape()[1];
+        Self::float_add(x, Self::float_reshape(bias, [1, c, 1, 1].into()))
+    }
+
+    fn channel_sum(x: FloatTensor<Self>) -> FloatTensor<Self> {
+        kernel::channel_sum(x)
+    }
+
     #[allow(clippy::too_many_arguments)]
     fn adamw_step(
         p: FloatTensor<Self>, g: FloatTensor<Self>, m: FloatTensor<Self>, v: FloatTensor<Self>,
@@ -93,6 +111,33 @@ impl YoloKernels for burn_cubecl::CubeBackend {
 }
 
 impl<B: Backend + YoloKernels, C: CheckpointStrategy> YoloKernels for Autodiff<B, C> {
+    fn channel_sum(x: FloatTensor<Self>) -> FloatTensor<Self> {
+        FloatTensor::<Self>::new(B::channel_sum(x.into_primitive()))
+    }
+
+    fn channel_bias_add(x: FloatTensor<Self>, bias: FloatTensor<Self>) -> FloatTensor<Self> {
+        #[derive(Debug)]
+        struct Backwards;
+
+        impl<B: Backend + YoloKernels> Backward<B, 2> for Backwards {
+            type State = ();
+
+            fn backward(self, ops: Ops<Self::State, 2>, grads: &mut Gradients, _checkpointer: &mut Checkpointer) {
+                let [node_x, node_b] = ops.parents;
+                let g = grads.consume::<B>(&ops.node);
+                if let Some(node) = node_b {
+                    grads.register::<B>(node.id, B::channel_sum(g.clone()));
+                }
+                if let Some(node) = node_x {
+                    grads.register::<B>(node.id, g);
+                }
+            }
+        }
+
+        let prep = Backwards.prepare::<C>([x.node(), bias.node()]).compute_bound();
+        prep.stateless(B::channel_bias_add(x.into_primitive(), bias.into_primitive()))
+    }
+
     #[allow(clippy::too_many_arguments)]
     fn adamw_step(
         p: FloatTensor<Self>, g: FloatTensor<Self>, m: FloatTensor<Self>, v: FloatTensor<Self>,
@@ -227,4 +272,9 @@ pub fn scale_shift_silu(x: Tensor<4>, scale: Tensor<1>, shift: Tensor<1>) -> Ten
 pub fn batch_norm_silu_train(x: Tensor<4>, gamma: Tensor<1>, beta: Tensor<1>, eps: f32) -> (Tensor<4>, Tensor<2>) {
     let (y, stats) = <Dispatch as YoloKernels>::batch_norm_silu_train(x.into_dispatch(), gamma.into_dispatch(), beta.into_dispatch(), eps);
     (Tensor::from_dispatch(y), Tensor::from_dispatch(stats))
+}
+
+/// `x + bias[c]` (`x`: `[N, C, H, W]`, `bias`: `[C]`) whose bias gradient uses a fast custom channel reduction.
+pub fn channel_bias_add(x: Tensor<4>, bias: Tensor<1>) -> Tensor<4> {
+    Tensor::from_dispatch(<Dispatch as YoloKernels>::channel_bias_add(x.into_dispatch(), bias.into_dispatch()))
 }

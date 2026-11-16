@@ -158,7 +158,7 @@ fn bn_silu_apply<F: Float>(
 
 /// Number of threads per channel in stage 1: enough total threads to fill the GPU, bounded by the work per channel.
 fn threads_per_channel(channels: usize, per_channel_elems: usize) -> usize {
-    (32768 / channels).clamp(32, 2048).min(per_channel_elems.max(1))
+    (32768 / channels).clamp(32, 512).min(per_channel_elems.max(1))
 }
 
 /// Returns `(y, stats)` with `stats` of shape `[2, C]` = `[mean; biased variance]`.
@@ -483,4 +483,94 @@ pub(crate) fn adamw_step(
         );
     }
     (p_out, m_out, v_out)
+}
+
+
+/// Stage 1 of a per-channel sum over N, H, W of an NCHW tensor: thread (channel, split) writes a partial sum.
+#[cube(launch_unchecked, address_type = "dynamic")]
+fn channel_sum_partial<F: Float>(
+    x: LinearView<'_, F>,
+    mut partial: LinearViewMut<'_, F>,
+    n: u32,
+    channels: u32,
+    hw: u32,
+    p: u32,
+    #[define(F)] _dtype: ElemType,
+) {
+    let t = ABSOLUTE_POS;
+    if t >= (channels * p) as usize {
+        terminate!();
+    }
+    let c = t / (p as usize);
+    let u = t % (p as usize);
+    let hw_u = hw as usize;
+    let mut s = F::new(0.0);
+    for ni in 0..n {
+        let base = ((ni * channels) as usize + c) * hw_u;
+        let mut k = u;
+        while k < hw_u {
+            s += x.read(base + k);
+            k += p as usize;
+        }
+    }
+    partial.write(t, s);
+}
+
+/// Stage 2: one thread per channel adds up its partials.
+#[cube(launch_unchecked, address_type = "dynamic")]
+fn channel_sum_final<F: Float>(
+    partial: LinearView<'_, F>,
+    mut sums: LinearViewMut<'_, F>,
+    channels: u32,
+    p: u32,
+    #[define(F)] _dtype: ElemType,
+) {
+    let c = ABSOLUTE_POS;
+    if c >= channels as usize {
+        terminate!();
+    }
+    let mut s = F::new(0.0);
+    for u in 0..p {
+        s += partial.read(c * (p as usize) + (u as usize));
+    }
+    sums.write(c, s);
+}
+
+/// Sum of an NCHW tensor over N, H, W, as `[C]`. Burn's generic reduce is very slow for this shape (a few
+/// hundred channels over millions of elements), which is what the bias gradient of the detection-head convs needs.
+pub(crate) fn channel_sum(x: CubeTensor) -> CubeTensor {
+    let x = into_contiguous(x);
+    let shape = x.shape();
+    assert_eq!(shape.num_dims(), 4, "channel_sum expects NCHW input");
+    let (n, channels, hw) = (shape[0], shape[1], shape[2] * shape[3]);
+    let p = threads_per_channel(channels, n * hw);
+    let client = x.client.clone();
+    let dtype = x.dtype;
+    let addr = |t: &CubeTensor| t.required_address_type();
+    let partial = empty_device_dtype(client.clone(), x.device.clone(), burn::tensor::Shape::new([channels, p]), dtype);
+    let sums = empty_device_dtype(client.clone(), x.device.clone(), burn::tensor::Shape::new([channels]), dtype);
+    let work1 = channels * p;
+    let cd1 = CubeDim::new(&client, work1);
+    let cc1 = calculate_cube_count_elemwise(&client, work1, cd1);
+    let cd2 = CubeDim::new(&client, channels);
+    let cc2 = calculate_cube_count_elemwise(&client, channels, cd2);
+    unsafe {
+        channel_sum_partial::launch_unchecked(
+            &client, cc1, cd1,
+            [addr(&x), addr(&partial)].into_iter().max().unwrap_or_default(),
+            x.into_linear_view(),
+            partial.clone().into_linear_view(),
+            n as u32, channels as u32, hw as u32, p as u32,
+            dtype_to_storage_type(dtype),
+        );
+        channel_sum_final::launch_unchecked(
+            &client, cc2, cd2,
+            [addr(&partial), addr(&sums)].into_iter().max().unwrap_or_default(),
+            partial.into_linear_view(),
+            sums.clone().into_linear_view(),
+            channels as u32, p as u32,
+            dtype_to_storage_type(dtype),
+        );
+    }
+    sums
 }

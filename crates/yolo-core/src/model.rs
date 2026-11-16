@@ -103,7 +103,16 @@ impl Branch {
         for l in self.s0.iter().chain(self.s1.iter()) {
             x = l.forward(x);
         }
-        self.out.forward(x)
+        // Training: bias added by a custom op whose bias gradient uses a fast channel reduction (Burn's generic
+        // reduce takes ~2 ms for the 80-channel class branch).
+        match (&self.out.bias, x.device().is_autodiff()) {
+            (Some(bias), true) => {
+                let opts = burn::tensor::ops::ConvOptions::new([1, 1], [0, 0], [1, 1], 1);
+                let y = burn::tensor::module::conv2d(x, self.out.weight.val(), None, opts);
+                yolo_kernels::channel_bias_add(y, bias.val())
+            }
+            _ => self.out.forward(x),
+        }
     }
 }
 
