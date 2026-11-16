@@ -79,6 +79,11 @@ Host profile (`perf`, now enabled) and CubeCL's logger on `bench --train`, YOLOv
 - Two host-side stalls were removed anyway: the TAL assigner's top-k used Burn's host-side sort (now GPU argmax rounds,
   loss parity unchanged), and the benchmark no longer reads the loss back before the backward pass (~3 ms gain).
 
+Per-layer conv check (`cargo run --release -p yolo-cli --example convbench` vs `scripts/bench_conv_torch.py`, b8):
+Burn's conv forward+backward is 1–3 ms for the YOLOv8n shapes, within about 2x of MIOpen on mid-network layers and faster on the
+first layers (MIOpen has no tuned database for gfx1200 and takes 14–59 ms there). There is no single slow conv kernel; the
+~1.4x step gap is spread across the network, so a hand-written conv kernel is unlikely to close it.
+
 ## Known limitations
 
 - **First training step takes ~2.5 minutes** while ~950 GPU kernels compile; later steps are fast. CubeCL's
