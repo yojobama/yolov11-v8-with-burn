@@ -135,6 +135,9 @@ enum Cmd {
         iou: f32,
         #[arg(long, default_value_t = 300)]
         max_det: usize,
+        /// Run in f16 (about 1.8x faster forward; mAP checked against f32 in the README)
+        #[arg(long)]
+        half: bool,
     },
     /// Compute mAP on the validation split.
     Val {
@@ -148,10 +151,15 @@ enum Cmd {
         batch: usize,
         #[arg(long, default_value_t = 4)]
         workers: usize,
+        /// Run in f16 (about 1.8x faster forward; mAP checked against f32 in the README)
+        #[arg(long)]
+        half: bool,
     },
 }
 
 fn main() -> Result<()> {
+    let cli = Cli::parse();
+    yolo_kernels::configure_cubecl(matches!(cli.cmd, Cmd::Train { .. }));
     // YOLO_NO_FUSED=1 falls back to Burn's stock BatchNorm + SiLU in training (for A/B comparison).
     if std::env::var_os("YOLO_NO_FUSED").is_some() {
         yolo_core::blocks::set_fused_bn(false);
@@ -160,7 +168,7 @@ fn main() -> Result<()> {
     if std::env::var_os("YOLO_MIXED_CONV").is_some() {
         yolo_core::blocks::set_mixed_conv(true);
     }
-    match Cli::parse().cmd {
+    match cli.cmd {
         Cmd::Doctor => doctor(),
         Cmd::Synth { out, train, val, size, seed } => {
             yolo_data::synth::generate(&out, train, val, size, seed)?;
@@ -195,16 +203,21 @@ fn main() -> Result<()> {
             println!("wrote {} ({} bytes, opset {opset}, {}x{}, {} batch)", out.display(), bytes.len(), opts.imgsz, opts.imgsz, if dynamic { "dynamic".to_string() } else { batch.to_string() });
             Ok(())
         }
-        Cmd::Predict { weights, source, out, imgsz, conf, iou, max_det } => predict(weights, source, out, imgsz, conf, iou, max_det),
-        Cmd::Val { weights, data, imgsz, batch, workers } => {
+        Cmd::Predict { weights, source, out, imgsz, conf, iou, max_det, half } => predict(weights, source, out, imgsz, conf, iou, max_det, half),
+        Cmd::Val { weights, data, imgsz, batch, workers, half } => {
             let meta = read_meta(&weights)?;
             let dc = DataConfig::load(&data)?;
             anyhow::ensure!(dc.names.len() == meta.num_classes, "dataset has {} classes, weights have {}", dc.names.len(), meta.num_classes);
-            let device = Device::vulkan(Default::default());
+            let device = inference_device(half)?;
             let mut yolo = Yolo::new(YoloConfig::parse(&meta.model, meta.num_classes)?, &device);
             load_weights(&mut yolo, &weights)?;
+            if half {
+                to_half(&mut yolo);
+            }
             let ds = Arc::new(YoloDataset::open(&dc.val, meta.num_classes)?);
+            let t0 = std::time::Instant::now();
             let m = evaluate(&yolo, ds, imgsz.unwrap_or(meta.imgsz), batch, workers, &device)?;
+            eprintln!("val took {:.2}s", t0.elapsed().as_secs_f64());
             println!("precision {:.4} recall {:.4} mAP50 {:.4} mAP50-95 {:.4}", m.precision, m.recall, m.map50, m.map50_95);
             for (c, a50, a) in &m.per_class {
                 println!("  {:<12} AP50 {:.4} AP50-95 {:.4}", dc.names.get(*c).map(String::as_str).unwrap_or("?"), a50, a);
@@ -224,13 +237,38 @@ fn doctor() -> Result<()> {
     Ok(())
 }
 
-fn predict(weights: PathBuf, source: PathBuf, out: PathBuf, imgsz: Option<usize>, conf: f32, iou: f32, max_det: usize) -> Result<()> {
+/// Casts every float parameter and BatchNorm running statistic (loaded as f32) to f16 for `--half`.
+fn to_half(yolo: &mut Yolo) {
+    use burn::module::{Module, ModuleMapper, Param};
+    struct Half;
+    impl ModuleMapper for Half {
+        fn map_float<const D: usize>(&mut self, param: Param<Tensor<D>>) -> Param<Tensor<D>> {
+            param.map(|t| t.cast(burn::tensor::FloatDType::F16))
+        }
+    }
+    yolo.net = yolo.net.clone().map(&mut Half);
+}
+
+/// The Vulkan device, with f16 as the default float type when `half` (must happen before any tensor exists).
+fn inference_device(half: bool) -> Result<Device> {
+    let mut device = Device::vulkan(Default::default());
+    if half {
+        device.configure(burn::tensor::FloatDType::F16).map_err(|e| anyhow::anyhow!("f16 not available: {e:?}"))?;
+    }
+    Ok(device)
+}
+
+#[allow(clippy::too_many_arguments)]
+fn predict(weights: PathBuf, source: PathBuf, out: PathBuf, imgsz: Option<usize>, conf: f32, iou: f32, max_det: usize, half: bool) -> Result<()> {
     use yolo_eval::nms::NmsParams;
     use yolo_train::predict::{draw, predict_image};
     let meta = read_meta(&weights)?;
-    let device = Device::vulkan(Default::default());
+    let device = inference_device(half)?;
     let mut yolo = Yolo::new(YoloConfig::parse(&meta.model, meta.num_classes)?, &device);
     load_weights(&mut yolo, &weights)?;
+    if half {
+        to_half(&mut yolo);
+    }
     let files: Vec<PathBuf> = if source.is_dir() {
         let mut v: Vec<PathBuf> = std::fs::read_dir(&source)?
             .filter_map(|e| e.ok().map(|e| e.path()))

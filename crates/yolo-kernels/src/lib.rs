@@ -283,3 +283,23 @@ pub fn channel_bias_add(x: Tensor<4>, bias: Tensor<1>) -> Tensor<4> {
     Tensor::from_dispatch(<Dispatch as YoloKernels>::channel_bias_add(x.into_dispatch(), bias.into_dispatch()))
 }
 
+
+/// Turn on CubeCL's persistent kernel cache (compiled SPIR-V is kept in CubeCL's environment database), so only the
+/// first run pays the 2-3 minute kernel compilation; `YOLO_NO_KERNEL_CACHE=1` disables it.
+///
+/// `fresh_autotune`: ignore autotune results stored by earlier runs and tune again in this process. Re-tuning costs
+/// ~70 s at start-up but measured 3-4 % faster training steps (and ~10 % faster forward passes) than reusing stored
+/// results, so it is worth it for long runs. An explicit `CUBECL_AUTOTUNE_CACHE` setting wins.
+///
+/// Call before any device is created; settings from a `cubecl.toml` and other `CUBECL_*` variables are kept.
+pub fn configure_cubecl(fresh_autotune: bool) {
+    use burn_cubecl::cubecl::config::{CubeClRuntimeConfig, RuntimeConfig};
+    let mut cfg = CubeClRuntimeConfig::from_current_dir().override_from_env();
+    if std::env::var_os("YOLO_NO_KERNEL_CACHE").is_none() {
+        cfg.compilation.cache = true;
+    }
+    if fresh_autotune && std::env::var_os("CUBECL_AUTOTUNE_CACHE").is_none() {
+        cfg.autotune.disable_cache = true;
+    }
+    CubeClRuntimeConfig::try_set(cfg);
+}

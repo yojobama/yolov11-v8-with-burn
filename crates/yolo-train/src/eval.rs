@@ -20,7 +20,8 @@ pub fn detect(yolo: &Yolo, x: Tensor<4>, p: &NmsParams) -> Vec<Vec<Detection>> {
     let dec = decode(&raw, &yolo.strides, yolo.cfg.reg_max);
     let [_, c, a] = dec.dims();
     let nc = c - 4;
-    let data: Vec<f32> = dec.into_data().try_to_vec::<f32>().expect("f32 output");
+    // `convert` handles an f16 model (`--half`); it is a no-op for f32
+    let data: Vec<f32> = dec.into_data().convert::<f32>().try_to_vec::<f32>().expect("f32 output");
     (0..b).map(|i| non_max_suppression(&data[i * c * a..(i + 1) * c * a], nc, a, p)).collect()
 }
 
