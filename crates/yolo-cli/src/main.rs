@@ -54,7 +54,8 @@ enum Cmd {
         /// Start from these weights (SafeTensors made by this tool or convert_weights.py).
         #[arg(long)]
         weights: Option<PathBuf>,
-        #[arg(long, default_value_t = 4)]
+        /// Data-loader threads (default: CPU threads - 2, at most 8)
+        #[arg(long, default_value_t = default_workers())]
         workers: usize,
         #[arg(long, default_value_t = 0)]
         seed: u64,
@@ -149,12 +150,18 @@ enum Cmd {
         imgsz: Option<usize>,
         #[arg(long, default_value_t = 16)]
         batch: usize,
-        #[arg(long, default_value_t = 4)]
+        /// Data-loader threads (default: CPU threads - 2, at most 8)
+        #[arg(long, default_value_t = default_workers())]
         workers: usize,
         /// Run in f16 (about 1.8x faster forward; mAP checked against f32 in the README)
         #[arg(long)]
         half: bool,
     },
+}
+
+/// One augmenting worker produces ~55 images/s at 640 px, so 4 can starve a fast GPU step.
+fn default_workers() -> usize {
+    std::thread::available_parallelism().map_or(4, |n| n.get().saturating_sub(2)).clamp(2, 8)
 }
 
 fn main() -> Result<()> {

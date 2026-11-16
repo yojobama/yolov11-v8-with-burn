@@ -90,13 +90,34 @@ pub fn affine(src: Sample, s: usize, cfg: &AugmentConfig, rng: &mut Rng) -> Samp
     let ty = rng.range(0.5 - cfg.translate, 0.5 + cfg.translate) * s as f32;
     let c = s as f32; // source centre
     let mut out = RgbImage::from_pixel(s as u32, s as u32, Rgb([114; 3]));
-    let (sw, sh) = (src.img.width() as f32, src.img.height() as f32);
-    for y in 0..s as u32 {
-        for x in 0..s as u32 {
-            let sx = (x as f32 + 0.5 - tx) / scale + c;
-            let sy = (y as f32 + 0.5 - ty) / scale + c;
-            if sx >= 0.0 && sy >= 0.0 && sx < sw - 1.0 && sy < sh - 1.0 {
-                out.put_pixel(x, y, bilinear(&src.img, sx, sy));
+    let (sw, sh) = (src.img.width() as usize, src.img.height() as usize);
+    let inv = 1.0 / scale;
+    // Raw-buffer bilinear warp: no per-pixel bounds checks or libm calls (this loop is the loader's hot spot).
+    let sbuf: &[u8] = src.img.as_raw();
+    let obuf: &mut [u8] = &mut out;
+    let row = sw * 3;
+    for y in 0..s {
+        let sy = (y as f32 + 0.5 - ty) * inv + c;
+        if sy < 0.0 || sy >= (sh - 1) as f32 {
+            continue;
+        }
+        let y0 = sy as usize; // sy >= 0, so truncation is floor
+        let fy = sy - y0 as f32;
+        let (r0, r1) = (&sbuf[y0 * row..(y0 + 1) * row], &sbuf[(y0 + 1) * row..(y0 + 2) * row]);
+        let orow = &mut obuf[y * s * 3..(y + 1) * s * 3];
+        for x in 0..s {
+            let sx = (x as f32 + 0.5 - tx) * inv + c;
+            if sx < 0.0 || sx >= (sw - 1) as f32 {
+                continue;
+            }
+            let x0 = sx as usize;
+            let fx = sx - x0 as f32;
+            let (i0, i1) = (x0 * 3, x0 * 3 + 3);
+            for k in 0..3 {
+                let top = r0[i0 + k] as f32 + (r0[i1 + k] as f32 - r0[i0 + k] as f32) * fx;
+                let bot = r1[i0 + k] as f32 + (r1[i1 + k] as f32 - r1[i0 + k] as f32) * fx;
+                // values are in [0, 255]: +0.5 and truncate rounds half up
+                orow[x * 3 + k] = (top + (bot - top) * fy + 0.5) as u8;
             }
         }
     }
@@ -120,20 +141,6 @@ pub fn affine(src: Sample, s: usize, cfg: &AugmentConfig, rng: &mut Rng) -> Samp
     Sample { img: out, labels }
 }
 
-fn bilinear(img: &RgbImage, x: f32, y: f32) -> Rgb<u8> {
-    let (x0, y0) = (x.floor() as u32, y.floor() as u32);
-    let (fx, fy) = (x - x0 as f32, y - y0 as f32);
-    let p = |xx: u32, yy: u32| img.get_pixel(xx, yy).0;
-    let (a, b, c, d) = (p(x0, y0), p(x0 + 1, y0), p(x0, y0 + 1), p(x0 + 1, y0 + 1));
-    let mut o = [0u8; 3];
-    for i in 0..3 {
-        let top = a[i] as f32 * (1.0 - fx) + b[i] as f32 * fx;
-        let bot = c[i] as f32 * (1.0 - fx) + d[i] as f32 * fx;
-        o[i] = (top * (1.0 - fy) + bot * fy).round().clamp(0.0, 255.0) as u8;
-    }
-    Rgb(o)
-}
-
 pub fn flip_lr(s: &mut Sample) {
     image::imageops::flip_horizontal_in_place(&mut s.img);
     let w = s.img.width() as f32;
@@ -152,10 +159,16 @@ pub fn hsv_jitter(img: &mut RgbImage, cfg: &AugmentConfig, rng: &mut Rng) {
     let gh = rng.range(-1.0, 1.0) * cfg.hsv_h;
     let gs = 1.0 + rng.range(-1.0, 1.0) * cfg.hsv_s;
     let gv = 1.0 + rng.range(-1.0, 1.0) * cfg.hsv_v;
-    for p in img.pixels_mut() {
-        let (h, s, v) = rgb_to_hsv(p.0);
-        let h = (h + gh).rem_euclid(1.0);
-        *p = Rgb(hsv_to_rgb(h, (s * gs).clamp(0.0, 1.0), (v * gv).clamp(0.0, 1.0)));
+    for px in img.as_mut().as_chunks_mut::<3>().0 {
+        let (h, s, v) = rgb_to_hsv([px[0], px[1], px[2]]);
+        // h in [0, 1) and |gh| < 1, so one wrap is enough (cheaper than rem_euclid)
+        let mut h = h + gh;
+        if h < 0.0 {
+            h += 1.0;
+        } else if h >= 1.0 {
+            h -= 1.0;
+        }
+        px.copy_from_slice(&hsv_to_rgb(h, (s * gs).clamp(0.0, 1.0), (v * gv).clamp(0.0, 1.0)));
     }
 }
 
@@ -167,7 +180,8 @@ fn rgb_to_hsv(c: [u8; 3]) -> (f32, f32, f32) {
     let h = if d == 0.0 {
         0.0
     } else if mx == r {
-        ((g - b) / d).rem_euclid(6.0) / 6.0
+        let x = (g - b) / d; // in [-1, 1]
+        (if x < 0.0 { x + 6.0 } else { x }) / 6.0
     } else if mx == g {
         ((b - r) / d + 2.0) / 6.0
     } else {
@@ -180,15 +194,16 @@ fn hsv_to_rgb(h: f32, s: f32, v: f32) -> [u8; 3] {
     let i = (h * 6.0).floor();
     let f = h * 6.0 - i;
     let (p, q, t) = (v * (1.0 - s), v * (1.0 - f * s), v * (1.0 - (1.0 - f) * s));
-    let (r, g, b) = match (i as i32).rem_euclid(6) {
-        0 => (v, t, p),
+    let (r, g, b) = match i as i32 {
+        0 | 6 => (v, t, p), // 6: h*6 rounded up to 6.0 for h just below 1
         1 => (q, v, p),
         2 => (p, v, t),
         3 => (p, q, v),
         4 => (t, p, v),
         _ => (v, p, q),
     };
-    [(r * 255.0).round() as u8, (g * 255.0).round() as u8, (b * 255.0).round() as u8]
+    // r, g, b are in [0, 1]: +0.5 and truncate rounds half up
+    [(r * 255.0 + 0.5) as u8, (g * 255.0 + 0.5) as u8, (b * 255.0 + 0.5) as u8]
 }
 
 #[cfg(test)]
@@ -211,6 +226,58 @@ mod tests {
                 assert!((b[i] as i32 - c[i] as i32).abs() <= 1, "{c:?} -> {b:?}");
             }
         }
+    }
+
+    /// The previous straightforward implementation (image-crate pixel access, libm rounding), kept as a reference.
+    fn affine_reference(src: &RgbImage, s: usize, scale: f32, tx: f32, ty: f32) -> RgbImage {
+        let c = s as f32;
+        let mut out = RgbImage::from_pixel(s as u32, s as u32, Rgb([114; 3]));
+        let (sw, sh) = (src.width() as f32, src.height() as f32);
+        for y in 0..s as u32 {
+            for x in 0..s as u32 {
+                let sx = (x as f32 + 0.5 - tx) / scale + c;
+                let sy = (y as f32 + 0.5 - ty) / scale + c;
+                if sx >= 0.0 && sy >= 0.0 && sx < sw - 1.0 && sy < sh - 1.0 {
+                    let (x0, y0) = (sx.floor() as u32, sy.floor() as u32);
+                    let (fx, fy) = (sx - x0 as f32, sy - y0 as f32);
+                    let p = |xx: u32, yy: u32| src.get_pixel(xx, yy).0;
+                    let (a, b, cc, d) = (p(x0, y0), p(x0 + 1, y0), p(x0, y0 + 1), p(x0 + 1, y0 + 1));
+                    let mut o = [0u8; 3];
+                    for i in 0..3 {
+                        let top = a[i] as f32 * (1.0 - fx) + b[i] as f32 * fx;
+                        let bot = cc[i] as f32 * (1.0 - fx) + d[i] as f32 * fx;
+                        o[i] = (top * (1.0 - fy) + bot * fy).round().clamp(0.0, 255.0) as u8;
+                    }
+                    out.put_pixel(x, y, Rgb(o));
+                }
+            }
+        }
+        out
+    }
+
+    #[test]
+    fn fast_affine_matches_reference_within_one_level() {
+        let mut rng = Rng::new(7);
+        let src = RgbImage::from_fn(96, 96, |x, y| Rgb([(x * 7 + y * 3) as u8, (x * y) as u8, (255 - x * 2) as u8]));
+        for _ in 0..20 {
+            let cfg = AugmentConfig::default();
+            let mut r2 = rng.clone();
+            let o = affine(Sample { img: src.clone(), labels: vec![] }, 48, &cfg, &mut rng);
+            // replay the same random draws for the reference
+            let scale = r2.range(1.0 - cfg.scale, 1.0 + cfg.scale);
+            let tx = r2.range(0.5 - cfg.translate, 0.5 + cfg.translate) * 48.0;
+            let ty = r2.range(0.5 - cfg.translate, 0.5 + cfg.translate) * 48.0;
+            let r = affine_reference(&src, 48, scale, tx, ty);
+            for (a, b) in o.img.as_raw().iter().zip(r.as_raw()) {
+                assert!((*a as i32 - *b as i32).abs() <= 1, "fast {a} vs reference {b}");
+            }
+        }
+    }
+
+    #[test]
+    fn hsv_to_rgb_wraps_hue_six() {
+        // h*6 == 6.0 must behave like h == 0 (red), not like the last sector
+        assert_eq!(hsv_to_rgb(0.99999999, 1.0, 1.0), hsv_to_rgb(0.0, 1.0, 1.0));
     }
 
     #[test]

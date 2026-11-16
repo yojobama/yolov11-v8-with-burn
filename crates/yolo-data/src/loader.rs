@@ -19,10 +19,11 @@ pub struct LoaderConfig {
     pub drop_last: bool,
 }
 
-/// One batch: images CHW float RGB in [0,1] plus labels per image (pixel xyxy in the input frame).
+/// One batch: images CHW 8-bit RGB plus labels per image (pixel xyxy in the input frame). The bytes go to the GPU
+/// as-is and are scaled to [0, 1] there (4x less host work and upload than f32).
 pub struct Batch {
     /// `[B, 3, S, S]` flattened
-    pub images: Vec<f32>,
+    pub images: Vec<u8>,
     pub labels: Vec<Vec<Label>>,
     pub size: usize,
 }
@@ -75,7 +76,7 @@ impl Loader {
 
 fn make_batch(ds: &YoloDataset, idxs: &[usize], cfg: &LoaderConfig, rng: &mut Rng) -> Result<Batch> {
     let s = cfg.imgsz;
-    let mut images = vec![0f32; idxs.len() * 3 * s * s];
+    let mut images = vec![0u8; idxs.len() * 3 * s * s];
     let mut labels = Vec::with_capacity(idxs.len());
     for (bi, &i) in idxs.iter().enumerate() {
         let sample = match &cfg.augment {
@@ -83,11 +84,14 @@ fn make_batch(ds: &YoloDataset, idxs: &[usize], cfg: &LoaderConfig, rng: &mut Rn
             None => ds.load_letterbox(i, s)?,
         };
         let base = bi * 3 * s * s;
-        for (x, y, p) in sample.img.enumerate_pixels() {
-            let o = (y as usize) * s + x as usize;
-            for c in 0..3 {
-                images[base + c * s * s + o] = p.0[c] as f32 / 255.0;
-            }
+        // HWC -> CHW
+        let (plane, raw) = (s * s, sample.img.as_raw());
+        let (r, rest) = images[base..base + 3 * plane].split_at_mut(plane);
+        let (g, b) = rest.split_at_mut(plane);
+        for (o, px) in raw.as_chunks::<3>().0.iter().enumerate() {
+            r[o] = px[0];
+            g[o] = px[1];
+            b[o] = px[2];
         }
         labels.push(sample.labels);
     }
@@ -118,7 +122,6 @@ mod tests {
         assert_eq!(batches.len(), 2);
         for b in batches {
             assert_eq!(b.images.len(), 4 * 3 * 48 * 48);
-            assert!(b.images.iter().all(|v| (0.0..=1.0).contains(v)));
             for ls in &b.labels {
                 for l in ls {
                     assert!(l.x1 >= 0.0 && l.y1 >= 0.0 && l.x2 <= 48.0 && l.y2 <= 48.0 && l.x2 > l.x1 && l.y2 > l.y1 && l.cls < 3);

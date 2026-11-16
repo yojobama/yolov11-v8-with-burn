@@ -9,8 +9,10 @@ use yolo_eval::metrics::{MapAccumulator, Metrics};
 use yolo_eval::nms::{NmsParams, non_max_suppression};
 use yolo_eval::{Detection, GtBox};
 
-pub fn images_tensor(images: Vec<f32>, b: usize, s: usize, device: &Device) -> Tensor<4> {
-    Tensor::<4>::from_data(TensorData::new(images, [b, 3, s, s]), device)
+/// `[B, 3, S, S]` 8-bit CHW images -> float tensor in [0, 1]; the scaling runs on the GPU.
+pub fn images_tensor(images: Vec<u8>, b: usize, s: usize, device: &Device) -> Tensor<4> {
+    let opts = burn::tensor::TensorCreationOptions::new(device.clone()).with_dtype(burn::tensor::DType::U8);
+    Tensor::<4, Int>::from_data(TensorData::new(images, [b, 3, s, s]), opts).float().div_scalar(255.0)
 }
 
 /// Decode, NMS and return detections per image (in the model-input pixel frame).

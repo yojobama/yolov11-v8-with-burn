@@ -1,3 +1,5 @@
 [target.x86_64-unknown-linux-gnu]
 linker = "clang"
-rustflags = ["-C", "link-arg=-fuse-ld=mold"]
+# x86-64-v3 (AVX2/FMA, any x86 CPU since ~2015): turns libm round/floor calls in the data loader into single
+# instructions and lets the per-pixel loops vectorise.
+rustflags = ["-C", "link-arg=-fuse-ld=mold", "-C", "target-cpu=x86-64-v3"]

@@ -13,11 +13,11 @@ use yolo_eval::nms::NmsParams;
 pub fn predict_image(yolo: &Yolo, path: &Path, imgsz: usize, p: &NmsParams, device: &Device) -> Result<(RgbImage, Vec<Detection>)> {
     let img = image::open(path).with_context(|| format!("opening {}", path.display()))?.to_rgb8();
     let (canvas, r, (px, py)) = letterbox_image(&img, imgsz);
-    let mut data = vec![0f32; 3 * imgsz * imgsz];
+    let mut data = vec![0u8; 3 * imgsz * imgsz];
     for (x, y, pix) in canvas.enumerate_pixels() {
         let o = y as usize * imgsz + x as usize;
         for c in 0..3 {
-            data[c * imgsz * imgsz + o] = pix.0[c] as f32 / 255.0;
+            data[c * imgsz * imgsz + o] = pix.0[c];
         }
     }
     let dets = detect(yolo, images_tensor(data, 1, imgsz, device), p).remove(0);
