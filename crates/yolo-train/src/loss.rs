@@ -1,6 +1,5 @@
 // SPDX-License-Identifier: AGPL-3.0-or-later
 use burn::prelude::*;
-use burn::tensor::IndexingUpdateOp;
 use burn::tensor::activation::{log_softmax, sigmoid, softmax};
 use yolo_core::decode::make_anchors;
 use yolo_core::RawOutput;
@@ -118,11 +117,7 @@ pub fn assign(cfg: &LossConfig, pd_scores: Tensor<3>, pd_bboxes: Tensor<3>, anc_
 
     // --- top-k candidates per gt
     let k = cfg.topk.min(a);
-    let (_, idx) = align.clone().topk_with_indices(k, 2); // [B,M,k]
-    let valid_k = valid_b.clone().expand([b, m, k]);
-    let idx = idx.mask_fill(valid_k.bool_not(), 0);
-    let counts = Tensor::<3>::zeros([b, m, a], &device).scatter(2, idx, Tensor::<3>::ones([b, m, k], &device), IndexingUpdateOp::Add);
-    let counts = counts.clone().mask_fill(counts.greater_elem(1.5), 0.0);
+    let counts = topk_mask(align.clone(), k); // [B,M,A] of 0/1; invalid gts are zeroed by `t.mask` below
     let mask_pos = counts * mask_in_gts * t.mask.clone();
 
     // --- resolve anchors assigned to several gts: keep the highest overlap
@@ -149,6 +144,22 @@ pub fn assign(cfg: &LossConfig, pd_scores: Tensor<3>, pd_bboxes: Tensor<3>, anc_
     let am = am * pos_ov / (pos_am + 1e-9);
     let norm = am.max_dim(1).reshape([b, a, 1]);
     Assigned { bboxes, scores: scores * norm, fg: fg3 }
+}
+
+/// 0/1 mask of the `k` largest entries along the last axis. Built from `k` rounds of argmax + masking so it
+/// stays on the GPU (Burn's `topk` falls back to a host-side sort, which stalls the whole pipeline every step).
+fn topk_mask(mut s: Tensor<3>, k: usize) -> Tensor<3> {
+    let [b, m, a] = s.dims();
+    let device = s.device();
+    let ar = Tensor::<1, Int>::arange(0..a as i64, &device).reshape([1, 1, a]).expand([b, m, a]);
+    let mut out = Tensor::<3>::zeros([b, m, a], &device);
+    for _ in 0..k {
+        let (_, i) = s.clone().max_dim_with_indices(2); // [B,M,1]
+        let hit = ar.clone().equal(i.expand([b, m, a]));
+        out = out.mask_fill(hit.clone(), 1.0);
+        s = s.mask_fill(hit, f32::NEG_INFINITY);
+    }
+    out
 }
 
 /// Decode DFL box distributions to xyxy in grid units. `boxes` `[B,A,4*reg_max]`, `anchors` `[A,2]`.

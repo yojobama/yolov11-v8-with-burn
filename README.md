@@ -67,6 +67,18 @@ The parity tests need reference data: generate it with
 `PYTHONPATH=~/onnx-extra ~/rocm-pytorch-venv/bin/python scripts/make_reference.py yolov8n <dir>/ref_yolov8n 128`
 and run the tests with `YOLO_REF_DIR=<dir>`. They skip themselves when it is unset.
 
+## Profiling notes
+
+Host profile (`perf`, now enabled) and CubeCL's logger on `bench --train`, YOLOv8n 640 px batch 8:
+
+- The 2-minute first step is the CubeCL kernel compiler (`cubecl_opt` dataflow solver, `pliron`, malloc) running on a
+  single thread; ~1150 kernels are compiled. It is an upstream cost and is unaffected by `CUBECL_AUTOTUNE_LEVEL`.
+- Steady state is GPU-bound: step time scales linearly with batch (b2 53 ms, b8 185 ms, b16 442 ms), the host threads
+  are each 25–40 % busy, and `CUBECL_AUTOTUNE_LEVEL=balanced|extensive` makes no difference (187 ms).
+  The remaining gap to PyTorch-ROCm (129 ms) is conv/matmul kernel speed in CubeCL versus MIOpen/rocBLAS.
+- Two host-side stalls were removed anyway: the TAL assigner's top-k used Burn's host-side sort (now GPU argmax rounds,
+  loss parity unchanged), and the benchmark no longer reads the loss back before the backward pass (~3 ms gain).
+
 ## Known limitations
 
 - **First training step takes ~2.5 minutes** while ~950 GPU kernels compile; later steps are fast. CubeCL's

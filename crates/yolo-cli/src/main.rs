@@ -290,10 +290,10 @@ fn bench(model: &str, imgsz: usize, batch: usize, iters: usize, classes: usize, 
             let t = targets_from(&labels, &device);
             let raw = yolo.forward(x);
             let (loss, _) = detection_loss(&lcfg, &raw, &yolo.strides, &t);
-            let v: f32 = loss.clone().into_scalar();
+            let v = loss.clone().detach();
             let grads = burn::optim::GradientsParams::from_grads(loss.backward(), &yolo.net);
             yolo.net = optim.step(1e-4, yolo.net.clone(), grads);
-            v
+            v.into_scalar() // read back only after the whole step is queued
         };
         println!("compiling training kernels (first step is slow)...");
         let t0 = Instant::now();
