@@ -25,13 +25,18 @@ fn fused(x: Tensor<4>, g: Tensor<1>, b: Tensor<1>) -> Tensor<4> {
     scale_shift_silu(x, scale, shift)
 }
 
+/// What the model actually runs today: Burn's `BatchNorm` training path followed by SiLU.
+fn burn_bn(x: Tensor<4>, g: Tensor<1>, b: Tensor<1>) -> Tensor<4> {
+    silu(burn::tensor::module::batch_norm_train(x, g, b, 1e-5).output)
+}
+
 fn full(x: Tensor<4>, g: Tensor<1>, b: Tensor<1>) -> Tensor<4> {
     batch_norm_silu_train(x, g, b, 1e-5).0
 }
 
 fn main() {
     let dev = Device::vulkan(Default::default()).autodiff();
-    println!("ms per layer, batch 8, autodiff: composed | fused apply (composed stats) | fused + custom reduction");
+    println!("ms per layer, batch 8, autodiff: Burn BatchNorm+SiLU (model today) | hand-composed | fused apply | fused + custom reduction");
     println!("{:<14} {:>26} {:>26} {:>20}", "layer", "forward", "forward+backward", "speedup vs composed");
     for (c, hw) in [(16, 320), (32, 160), (64, 80), (128, 40), (256, 20)] {
         let x = Tensor::<4>::random([8, c, hw, hw], Distribution::Normal(0.0, 1.0), &dev).require_grad();
@@ -53,8 +58,8 @@ fn main() {
             for _ in 0..n { run(); }
             t.elapsed().as_secs_f64() * 1e3 / n as f64
         };
-        let (f0, f1, f2) = (time(&composed, false), time(&fused, false), time(&full, false));
-        let (b0, b1, b2) = (time(&composed, true), time(&fused, true), time(&full, true));
-        println!("{c:>4}ch {hw:>3}x{hw:<3} {f0:8.2} {f1:8.2} {f2:8.2}   {b0:8.2} {b1:8.2} {b2:8.2}    fwd {:.2}x  f+b {:.2}x", f0 / f2, b0 / b2);
+        let (fm, f0, f1, f2) = (time(&burn_bn, false), time(&composed, false), time(&fused, false), time(&full, false));
+        let (bm, b0, b1, b2) = (time(&burn_bn, true), time(&composed, true), time(&fused, true), time(&full, true));
+        println!("{c:>4}ch {hw:>3}x{hw:<3} {fm:7.2} {f0:7.2} {f1:7.2} {f2:7.2}   {bm:7.2} {b0:7.2} {b1:7.2} {b2:7.2}   vs model: fwd {:.2}x f+b {:.2}x", fm / f2, bm / b2);
     }
 }

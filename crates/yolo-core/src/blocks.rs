@@ -4,6 +4,15 @@ use burn::nn::{BatchNorm, BatchNormConfig, PaddingConfig2d};
 use burn::nn::conv::{Conv2d, Conv2dConfig};
 use burn::prelude::*;
 use burn::tensor::activation::{silu, softmax};
+use std::sync::atomic::{AtomicBool, Ordering};
+
+static FUSED_BN: AtomicBool = AtomicBool::new(true);
+
+/// Enable or disable the fused BatchNorm+SiLU training kernel (on by default). Only affects forward passes on
+/// an autodiff device; inference and the stock path are unchanged.
+pub fn set_fused_bn(enabled: bool) {
+    FUSED_BN.store(enabled, Ordering::Relaxed);
+}
 
 /// Conv2d (no bias) + BatchNorm + optional SiLU.
 #[derive(Module, Debug)]
@@ -28,8 +37,29 @@ impl ConvBlock {
     }
 
     pub fn forward(&self, x: Tensor<4>) -> Tensor<4> {
-        let y = self.bn.forward(self.conv.forward(x));
+        let y = self.conv.forward(x);
+        if self.act && FUSED_BN.load(Ordering::Relaxed) && y.device().is_autodiff() && self.bn.training.is_enabled() {
+            return self.fused_train(y);
+        }
+        let y = self.bn.forward(y);
         if self.act { silu(y) } else { y }
+    }
+
+    /// Training-mode BatchNorm + SiLU in two fused kernels, with the same running-statistics update as
+    /// `BatchNorm::forward`.
+    fn fused_train(&self, y: Tensor<4>) -> Tensor<4> {
+        let bn = &self.bn;
+        let [c] = bn.gamma.dims();
+        let (out, stats) = yolo_kernels::batch_norm_silu_train(y, bn.gamma.val(), bn.beta.val(), bn.epsilon as f32);
+        let device = out.device();
+        let mean = stats.clone().narrow(0, 0, 1).reshape([c]).detach();
+        let var = stats.narrow(0, 1, 1).reshape([c]).detach();
+        let m = bn.momentum as f32;
+        let running_mean = bn.running_mean.value_sync().to_device(&device).mul_scalar(1.0 - m) + mean.mul_scalar(m);
+        let running_var = bn.running_var.value_sync().to_device(&device).mul_scalar(1.0 - m) + var.mul_scalar(m);
+        bn.running_mean.update(running_mean.detach());
+        bn.running_var.update(running_var.detach());
+        out
     }
 }
 

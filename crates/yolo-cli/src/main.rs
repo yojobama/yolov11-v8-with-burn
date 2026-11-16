@@ -152,6 +152,10 @@ enum Cmd {
 }
 
 fn main() -> Result<()> {
+    // YOLO_NO_FUSED=1 falls back to Burn's stock BatchNorm + SiLU in training (for A/B comparison).
+    if std::env::var_os("YOLO_NO_FUSED").is_some() {
+        yolo_core::blocks::set_fused_bn(false);
+    }
     match Cli::parse().cmd {
         Cmd::Doctor => doctor(),
         Cmd::Synth { out, train, val, size, seed } => {

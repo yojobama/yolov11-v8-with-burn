@@ -59,7 +59,7 @@ sizes (attribute < 13, input ≥ 13), `Resize` `roi` input, IR version.
 | | yolo-burn (Vulkan) | PyTorch (ROCm) |
 |---|---|---|
 | forward | 318 img/s | 425 img/s |
-| train step | 40 img/s (199 ms; first step 129 s) | 62 img/s (129 ms) |
+| train step | 63 img/s (126 ms; first step ~110 s), 40 img/s (186 ms) with `YOLO_NO_FUSED=1` | 62 img/s (129 ms) |
 
 YOLO11n trained from scratch for 60 epochs on 512 synthetic 128 px images reaches mAP50 0.73 / mAP50-95 0.43 with no NaNs.
 
@@ -86,7 +86,7 @@ first layers (MIOpen has no tuned database for gfx1200 and takes 14–59 ms ther
 
 Training-step breakdown (`YOLO_PHASES=1 yolo-burn bench --train`, each phase forced to finish, so it sums to more than the
 real step): forward with autodiff 75 ms, loss + assigner 8 ms, backward 56 ms issue + 122 ms to finish with the optimiser.
-The training forward pass is ~3x slower than inference (26 ms), the largest single cost.
+The training forward pass was ~3x slower than inference (26 ms), the largest single cost; the fused BatchNorm+SiLU kernels below remove most of that.
 
 f16 (`bench --f16`): inference reaches 14.3 ms/iter (561 img/s, vs 25 ms in f32 and 18.8 ms for PyTorch fp32). Training with
 f16 as the default float type gives NaN from the first iteration (no loss scaling, f32 master weights or f32 loss), so it is not
@@ -118,7 +118,21 @@ Benchmark (`cargo run --release -p yolo-kernels --example bn_silu_bench`, batch 
 | 128 ch 40x40 | 0.63 / 0.50 / 0.31 | 1.53 / 1.11 / 0.82 | 2.02x, 1.87x |
 | 256 ch 20x20 | 0.50 / 0.43 / 0.24 | 1.11 / 0.98 / 0.59 | 2.14x, 1.87x |
 
-Not yet wired into the model (the end-to-end step time is unchanged); f32 and NCHW only.
+Against Burn's own `BatchNorm` + SiLU (what the model used before) the full op is 2.1-3.0x faster forward and 1.6-1.9x
+faster forward+backward per layer.
+
+**Wired into the model.** `ConvBlock` uses `batch_norm_silu_train` for SiLU blocks in training mode on the autodiff device
+(running statistics updated exactly as `BatchNorm` does); inference, export and non-SiLU blocks are unchanged. Set
+`YOLO_NO_FUSED=1` to fall back to the stock path. End-to-end training step, batch 8, 640 px:
+
+| model | stock | fused | speedup |
+|---|---|---|---|
+| v8n | 186.5 ms (42.9 img/s) | 126.2 ms (63.4 img/s) | 1.48x |
+| v11n | 229.7 ms (34.8 img/s) | 152.3 ms (52.5 img/s) | 1.51x |
+
+`cargo test -p yolo-core --test fused_bn` checks that the fused and stock paths give the same output, input / gamma / beta /
+conv-weight gradients and running statistics. A 15-epoch v8n run on the synthetic set follows the stock loss curve
+(final loss 9.02 vs 9.23); both are far from converged at that length. f32 and NCHW only.
 
 ## Known limitations
 
