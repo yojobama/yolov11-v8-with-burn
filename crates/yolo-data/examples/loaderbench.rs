@@ -10,8 +10,11 @@ fn main() -> anyhow::Result<()> {
     let data = DataConfig::load(std::path::Path::new(&args[1]))?;
     let imgsz: usize = args.get(2).map_or(Ok(640), |s| s.parse())?;
     let batches: usize = args.get(3).map_or(Ok(30), |s| s.parse())?;
-    let ds = Arc::new(YoloDataset::open(&data.train, data.names.len())?);
-    for augment in [true, false] {
+    // LOADER_CACHE=1: RAM cache of resized images; the second pass then shows the cached cost
+    let cache = std::env::var_os("LOADER_CACHE").is_some();
+    let ds = YoloDataset::open(&data.train, data.names.len())?;
+    let ds = Arc::new(if cache { ds.with_ram_cache(imgsz) } else { ds });
+    for augment in if cache { vec![true, true, false] } else { vec![true, false] } {
         let cfg = LoaderConfig {
             batch: 8, imgsz, shuffle: true, augment: augment.then(AugmentConfig::default), workers: 1, seed: 0, drop_last: true,
         };

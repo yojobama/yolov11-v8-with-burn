@@ -1,6 +1,6 @@
 // SPDX-License-Identifier: AGPL-3.0-or-later
 use anyhow::{Context, Result, bail};
-use image::{RgbImage, imageops::FilterType};
+use image::RgbImage;
 use serde::Deserialize;
 use std::path::{Path, PathBuf};
 
@@ -15,6 +15,7 @@ pub struct Label {
 }
 
 /// An image together with its labels.
+#[derive(Clone)]
 pub struct Sample {
     pub img: RgbImage,
     pub labels: Vec<Label>,
@@ -69,6 +70,8 @@ pub struct YoloDataset {
     images: Vec<PathBuf>,
     /// number of classes; labels referencing others are rejected
     pub nc: usize,
+    /// Optional RAM cache of resized samples (see [`YoloDataset::with_ram_cache`]), keyed by the long-side size.
+    cache: Option<(usize, Vec<std::sync::OnceLock<Sample>>)>,
 }
 
 fn label_path(img: &Path) -> PathBuf {
@@ -91,7 +94,7 @@ impl YoloDataset {
         if images.is_empty() {
             bail!("no images found in {}", dir.display());
         }
-        Ok(Self { images, nc })
+        Ok(Self { images, nc, cache: None })
     }
 
     pub fn len(&self) -> usize {
@@ -128,14 +131,34 @@ impl YoloDataset {
         Ok(out)
     }
 
+    /// Keep each image decoded and resized to `size` in memory after its first load (like Ultralytics'
+    /// `cache=ram`): about `3 * size^2 * 3/4` bytes per image. Removes JPEG decoding and resizing from later epochs.
+    pub fn with_ram_cache(mut self, size: usize) -> Self {
+        self.cache = Some((size, (0..self.images.len()).map(|_| std::sync::OnceLock::new()).collect()));
+        self
+    }
+
     /// Load an image resized so its long side is `size` (aspect kept), with labels scaled to match.
     pub fn load_resized(&self, i: usize, size: usize) -> Result<Sample> {
+        if let Some((cs, cells)) = &self.cache
+            && *cs == size
+        {
+            if let Some(s) = cells[i].get() {
+                return Ok(s.clone());
+            }
+            let s = self.load_resized_uncached(i, size)?;
+            return Ok(cells[i].get_or_init(|| s).clone());
+        }
+        self.load_resized_uncached(i, size)
+    }
+
+    fn load_resized_uncached(&self, i: usize, size: usize) -> Result<Sample> {
         let img = image::open(&self.images[i]).with_context(|| format!("opening {}", self.images[i].display()))?.to_rgb8();
         let (w, h) = (img.width() as f32, img.height() as f32);
         let mut labels = self.read_labels(i, w, h)?;
         let r = size as f32 / w.max(h);
         let img = if (r - 1.0).abs() > 1e-6 {
-            image::imageops::resize(&img, ((w * r).round() as u32).max(1), ((h * r).round() as u32).max(1), FilterType::Triangle)
+            resize_bilinear(&img, ((w * r).round() as u32).max(1), ((h * r).round() as u32).max(1))
         } else {
             img
         };
@@ -159,7 +182,7 @@ pub fn letterbox(s: Sample, size: usize) -> Sample {
     let mut canvas = RgbImage::from_pixel(size as u32, size as u32, image::Rgb([114, 114, 114]));
     let px = (size as u32 - s.img.width()) / 2;
     let py = (size as u32 - s.img.height()) / 2;
-    image::imageops::replace(&mut canvas, &s.img, px as i64, py as i64);
+    paste(&mut canvas, &s.img, px as i64, py as i64);
     let labels = s
         .labels
         .into_iter()
@@ -173,13 +196,13 @@ pub fn letterbox_image(img: &RgbImage, size: usize) -> (RgbImage, f32, (u32, u32
     let (w, h) = (img.width() as f32, img.height() as f32);
     let r = size as f32 / w.max(h);
     let resized = if (r - 1.0).abs() > 1e-6 {
-        image::imageops::resize(img, ((w * r).round() as u32).max(1), ((h * r).round() as u32).max(1), FilterType::Triangle)
+        resize_bilinear(img, ((w * r).round() as u32).max(1), ((h * r).round() as u32).max(1))
     } else {
         img.clone()
     };
     let pad = ((size as u32 - resized.width()) / 2, (size as u32 - resized.height()) / 2);
     let mut canvas = RgbImage::from_pixel(size as u32, size as u32, image::Rgb([114, 114, 114]));
-    image::imageops::replace(&mut canvas, &resized, pad.0 as i64, pad.1 as i64);
+    paste(&mut canvas, &resized, pad.0 as i64, pad.1 as i64);
     (canvas, r, pad)
 }
 
@@ -201,5 +224,51 @@ mod tests {
         assert_eq!((o.labels[0].y1, o.labels[0].y2), (25.0, 75.0));
         assert_eq!(o.img.get_pixel(0, 0).0, [114, 114, 114]);
         assert_eq!(o.img.get_pixel(50, 50).0, [0, 0, 0]);
+    }
+}
+
+/// Bilinear resize with antialiasing when shrinking (the same filter as `image`'s `FilterType::Triangle`), using
+/// `fast_image_resize`'s SIMD kernels: `image`'s generic resize was ~45 % of the training loader's CPU time.
+pub fn resize_bilinear(img: &RgbImage, w: u32, h: u32) -> RgbImage {
+    use fast_image_resize::{FilterType, PixelType, ResizeAlg, ResizeOptions, Resizer, images::{Image, ImageRef}};
+    let src = ImageRef::new(img.width(), img.height(), img.as_raw(), PixelType::U8x3).expect("RGB8 buffer");
+    let mut dst = Image::new(w, h, PixelType::U8x3);
+    Resizer::new()
+        .resize(&src, &mut dst, &ResizeOptions::new().resize_alg(ResizeAlg::Convolution(FilterType::Bilinear)))
+        .expect("resize");
+    RgbImage::from_raw(w, h, dst.into_vec()).expect("RGB8 buffer size")
+}
+
+/// Copy `src` into `dst` with its top-left corner at (`x`, `y`), clipped to `dst` (what `image::imageops::replace`
+/// does, with one `memcpy` per row instead of per-pixel access).
+pub fn paste(dst: &mut RgbImage, src: &RgbImage, x: i64, y: i64) {
+    let (dw, dh, sw, sh) = (dst.width() as i64, dst.height() as i64, src.width() as i64, src.height() as i64);
+    let (x0, y0, x1, y1) = (x.max(0), y.max(0), (x + sw).min(dw), (y + sh).min(dh));
+    if x0 >= x1 || y0 >= y1 {
+        return;
+    }
+    let n = ((x1 - x0) * 3) as usize;
+    let (sb, db): (&[u8], &mut [u8]) = (src.as_raw(), dst);
+    for yy in y0..y1 {
+        let so = (((yy - y) * sw + (x0 - x)) * 3) as usize;
+        let d = ((yy * dw + x0) * 3) as usize;
+        db[d..d + n].copy_from_slice(&sb[so..so + n]);
+    }
+}
+
+#[cfg(test)]
+mod paste_tests {
+    use super::*;
+
+    #[test]
+    fn paste_matches_image_replace_with_clipping() {
+        let src = RgbImage::from_fn(37, 23, |x, y| image::Rgb([(x * 5) as u8, (y * 9) as u8, (x * y) as u8]));
+        for (x, y) in [(0i64, 0i64), (10, 5), (-7, -3), (40, 30), (-40, 2), (63, 1), (5, -22), (60, 60)] {
+            let mut a = RgbImage::from_pixel(64, 48, image::Rgb([114; 3]));
+            let mut b = a.clone();
+            image::imageops::replace(&mut a, &src, x, y);
+            paste(&mut b, &src, x, y);
+            assert!(a == b, "offset ({x}, {y})");
+        }
     }
 }

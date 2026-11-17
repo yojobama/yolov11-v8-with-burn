@@ -54,7 +54,7 @@ enum Cmd {
         /// Start from these weights (SafeTensors made by this tool or convert_weights.py).
         #[arg(long)]
         weights: Option<PathBuf>,
-        /// Data-loader threads (default: CPU threads - 2, at most 8)
+        /// Data-loader threads (default: a third of the CPU threads, 2 to 4)
         #[arg(long, default_value_t = default_workers())]
         workers: usize,
         #[arg(long, default_value_t = 0)]
@@ -64,11 +64,20 @@ enum Cmd {
         no_augment: bool,
         #[arg(long)]
         no_ema: bool,
+        /// LR warmup: the longer of this many steps and `--warmup-epochs` epochs.
         #[arg(long, default_value_t = 100)]
         warmup_iters: usize,
+        #[arg(long, default_value_t = 3.0)]
+        warmup_epochs: f64,
+        /// Turn mosaic augmentation off for the last N epochs.
+        #[arg(long, default_value_t = 10)]
+        close_mosaic: usize,
         /// Validate every N epochs (0 = only never).
         #[arg(long, default_value_t = 1)]
         val_every: usize,
+        /// Keep decoded, resized images in RAM after their first use: `auto` does so when they fit in 4 GB.
+        #[arg(long, default_value = "auto", value_parser = ["auto", "ram", "none"])]
+        cache: String,
     },
     /// Convert an Ultralytics .pt checkpoint to this tool's SafeTensors (runs scripts/convert_weights.py).
     ConvertWeights {
@@ -88,7 +97,8 @@ enum Cmd {
         imgsz: usize,
         #[arg(long, default_value_t = 8)]
         batch: usize,
-        #[arg(long, default_value_t = 20)]
+        /// Timed steps (after warm-up). Shorter runs read a few ms high or low depending on GPU clock ramp-up.
+        #[arg(long, default_value_t = 100)]
         iters: usize,
         #[arg(long, default_value_t = 80)]
         classes: usize,
@@ -150,7 +160,7 @@ enum Cmd {
         imgsz: Option<usize>,
         #[arg(long, default_value_t = 16)]
         batch: usize,
-        /// Data-loader threads (default: CPU threads - 2, at most 8)
+        /// Data-loader threads (default: a third of the CPU threads, 2 to 4)
         #[arg(long, default_value_t = default_workers())]
         workers: usize,
         /// Run in f16 (about 1.8x faster forward; mAP checked against f32 in the README)
@@ -160,8 +170,10 @@ enum Cmd {
 }
 
 /// One augmenting worker produces ~55 images/s at 640 px, so 4 can starve a fast GPU step.
+/// A third of the CPU threads, 2 to 4: the loader shares the CPU with CubeCL's submission threads, and more workers
+/// slowed training down (6-core CPU: 8 workers 4.1 s/epoch, 4 workers 3.8 s).
 fn default_workers() -> usize {
-    std::thread::available_parallelism().map_or(4, |n| n.get().saturating_sub(2)).clamp(2, 8)
+    std::thread::available_parallelism().map_or(4, |n| n.get() / 3).clamp(2, 4)
 }
 
 fn main() -> Result<()> {
@@ -185,10 +197,11 @@ fn main() -> Result<()> {
             println!("wrote synthetic dataset to {}", out.join("data.yaml").display());
             Ok(())
         }
-        Cmd::Train { model, data, epochs, batch, imgsz, lr, out, weights, workers, seed, no_augment, no_ema, warmup_iters, val_every } => {
+        Cmd::Train { model, data, epochs, batch, imgsz, lr, out, weights, workers, seed, no_augment, no_ema, warmup_iters, warmup_epochs, close_mosaic, val_every, cache } => {
+            let cache = match cache.as_str() { "ram" => Some(true), "none" => Some(false), _ => None };
             let cfg = TrainConfig {
                 model, data, out_dir: out, epochs, batch, imgsz, lr0: lr, workers, seed, weights,
-                augment: !no_augment, ema: !no_ema, warmup_iters, val_every, ..Default::default()
+                augment: !no_augment, ema: !no_ema, warmup_iters, warmup_epochs, close_mosaic, val_every, cache, ..Default::default()
             };
             let s = train(&cfg)?;
             println!("done: final loss {:.4}, best mAP50-95 {:.4}, weights {}", s.final_loss, s.best_map50_95, s.best_weights.display());

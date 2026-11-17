@@ -94,3 +94,53 @@ fn every_cmma_tiling_variant_matches_the_direct_convolution() {
     }
     assert_eq!(checked, shapes.len() * names.len());
 }
+
+/// The stride-phase input gradient (local burn-cubecl patch: enabled on Vulkan with the cmma kernel) must match the
+/// direct kernel for strided convolutions, including odd sizes where the phases differ in size.
+#[test]
+fn stride_phase_input_gradient_matches_the_direct_kernel() {
+    let dev = CubeDevice::vulkan(Default::default()).expect("vulkan device");
+    let up = |v: Vec<f32>, shape: [usize; 4], dtype: DType| {
+        let t = CubeBackend::float_from_data(TensorData::new(v, shape), &dev);
+        burn_cubecl::kernel::cast(t, dtype)
+    };
+    // (batch, c_in, c_out, kernel, stride, size)
+    for (b, ci, co, k, s, hw) in [(2, 32, 64, 3, 2, 24), (2, 16, 32, 3, 2, 25), (1, 64, 128, 3, 2, 40)] {
+        let opt = ConvOptions::new([s, s], [k / 2, k / 2], [1, 1], 1);
+        let ho = (hw + 2 * (k / 2) - k) / s + 1;
+        let (xs, ws, gs) = ([b, ci, hw, hw], [co, ci, k, k], [b, co, ho, ho]);
+        let w = up(lcg(ws.iter().product(), 2, 0.2), ws, DType::F16);
+        let g = up(lcg(gs.iter().product(), 3, 1.0), gs, DType::F16);
+        let f32_of = |t: &CubeTensor| burn_cubecl::kernel::cast(t.clone(), DType::F32);
+        let want = to_vec(conv_data_backward(f32_of(&g), f32_of(&w), xs.into(), opt.clone(), ConvStrategy::Direct).unwrap());
+        let got = burn_cubecl::kernel::conv::conv_data_backward_stride_phases(g, w, xs.into(), opt)
+            .unwrap_or_else(|e| panic!("{ci}->{co} {k}x{k} s{s} {hw}px: stride phases rejected: {e:?}"));
+        let e = rel(&to_vec(got), &want);
+        assert!(e < 2e-3, "{ci}->{co} {k}x{k} s{s} {hw}px: rel error {e}");
+    }
+}
+
+/// The split-K weight gradient (local burn-cubecl patch: the cmma tile matmul on Vulkan) must match the direct
+/// kernel, including the early-layer shapes it is for: few channels and a long reduction over pixels.
+#[test]
+fn split_k_weight_gradient_matches_the_direct_kernel() {
+    let dev = CubeDevice::vulkan(Default::default()).expect("vulkan device");
+    let up = |v: Vec<f32>, shape: [usize; 4], dtype: DType| {
+        let t = CubeBackend::float_from_data(TensorData::new(v, shape), &dev);
+        burn_cubecl::kernel::cast(t, dtype)
+    };
+    // (batch, c_in, c_out, kernel, stride, size)
+    for (b, ci, co, k, s, hw) in [(4, 3, 16, 3, 2, 96), (4, 16, 32, 3, 2, 64), (4, 16, 16, 3, 1, 48), (2, 64, 64, 1, 1, 32)] {
+        let opt = ConvOptions::new([s, s], [k / 2, k / 2], [1, 1], 1);
+        let ho = (hw + 2 * (k / 2) - k) / s + 1;
+        let (xs, ws, gs) = ([b, ci, hw, hw], [co, ci, k, k], [b, co, ho, ho]);
+        let x = up(lcg(xs.iter().product(), 1, 1.0), xs, DType::F16);
+        let g = up(lcg(gs.iter().product(), 3, 1.0), gs, DType::F16);
+        let f32_of = |t: &CubeTensor| burn_cubecl::kernel::cast(t.clone(), DType::F32);
+        let want = to_vec(conv_weight_backward(f32_of(&x), f32_of(&g), ws.into(), opt.clone(), ConvStrategy::Direct).unwrap());
+        let got = burn_cubecl::kernel::conv::conv_weight_backward_split(x, g, ws.into(), opt)
+            .unwrap_or_else(|e| panic!("{ci}->{co} {k}x{k} s{s} {hw}px: split-K rejected: {e:?}"));
+        let e = rel(&to_vec(got), &want);
+        assert!(e < 2e-3, "{ci}->{co} {k}x{k} s{s} {hw}px: rel error {e}");
+    }
+}

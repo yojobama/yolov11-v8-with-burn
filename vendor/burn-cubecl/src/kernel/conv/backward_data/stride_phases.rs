@@ -56,7 +56,11 @@ pub(crate) fn dgrad_stride_phases<const N: usize>(
         .stride
         .iter()
         .try_fold(1usize, |count, stride| count.checked_mul(*stride));
-    if !matches!(out_grad.device, CubeDevice::Cuda(_))
+    // Local patch (burn-test): also on wgpu (Vulkan), with the cmma tile matmul there (see `launch_phases`)
+    // (`CUBEK_DGRAD_STRIDE_PHASES=0` turns it off on wgpu, as an A/B switch)
+    let wgpu_ok = matches!(out_grad.device, CubeDevice::Wgpu(_))
+        && std::env::var("CUBEK_DGRAD_STRIDE_PHASES").map_or(true, |v| v != "0");
+    if !(matches!(out_grad.device, CubeDevice::Cuda(_)) || wgpu_ok)
         || !matches!(phase_count, Some(2..=16))
         || options.dilation.iter().any(|dilation| *dilation != 1)
         || options
@@ -115,9 +119,30 @@ pub(crate) fn dgrad_stride_phases<const N: usize>(
         input_shape.clone(),
         out_grad.dtype,
     );
-    launch_phases(&out_grad, &weights, &input_grad, &options)
-        .map(|()| input_grad)
-        .or_else(|_| conv_data_backward_fallback(out_grad, weights, input_shape, options))
+    let strict = STRICT.with(|s| s.get());
+    match launch_phases(&out_grad, &weights, &input_grad, &options) {
+        Ok(()) => Ok(input_grad),
+        Err(e) if strict => Err(e),
+        Err(_) => conv_data_backward_fallback(out_grad, weights, input_shape, options),
+    }
+}
+
+thread_local! {
+    static STRICT: core::cell::Cell<bool> = const { core::cell::Cell::new(false) };
+}
+
+/// Local patch (burn-test): [`dgrad_stride_phases`] without its fallback to the transposed convolution when a
+/// phase launch fails, so tests see a failure instead of a silently correct fallback result.
+pub(crate) fn dgrad_stride_phases_strict<const N: usize>(
+    out_grad: CubeTensor,
+    weights: CubeTensor,
+    input_shape: Shape,
+    options: ConvOptions<N>,
+) -> Result<CubeTensor, ConvSetupError> {
+    STRICT.with(|s| s.set(true));
+    let r = dgrad_stride_phases(out_grad, weights, input_shape, options);
+    STRICT.with(|s| s.set(false));
+    r
 }
 
 /// Reads NHWC gradients and channel-last weights into disjoint views of the NHWC input gradient.
@@ -134,9 +159,11 @@ fn launch_phases<const N: usize>(
         rhs: dtype_to_storage_type(weights.dtype),
         out: dtype_to_storage_type(out_grad.dtype),
     });
-    let strategy = Strategy::Inferred {
-        algorithm: ConvAlgorithm::SimpleSyncStrided,
-        tile_kind: AcceleratedTileKind::Mma,
+    // Local patch (burn-test): PTX `mma` only exists on CUDA; elsewhere use the cooperative-matrix (cmma) kernel
+    let strategy = if matches!(out_grad.device, CubeDevice::Cuda(_)) {
+        Strategy::Inferred { algorithm: ConvAlgorithm::SimpleSyncStrided, tile_kind: AcceleratedTileKind::Mma }
+    } else {
+        Strategy::Inferred { algorithm: ConvAlgorithm::SimpleSyncCyclic, tile_kind: AcceleratedTileKind::Cmma }
     };
     for mut phase in 0..phase_count {
         let mut input_start = [0; N];

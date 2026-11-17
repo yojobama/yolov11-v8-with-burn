@@ -61,6 +61,7 @@ sizes (attribute < 13, input ≥ 13), `Resize` `roi` input, IR version.
 | forward | 318 img/s | 425 img/s |
 | train step | 70 img/s (114 ms; first step ~115 s), 43 img/s (186 ms) with `YOLO_NO_FUSED=1` | 62 img/s (129 ms) |
 | train step, round 8, `CUBEK_F32_STAGE=f16 YOLO_AMP=1` | 132 img/s (60.7 ms; first step ~58 s) | |
+| train step, round 9, `CUBEK_F32_STAGE=f16 YOLO_AMP=1` | 162 img/s (49.5 ms; first step ~58 s) | |
 
 YOLO11n trained from scratch for 60 epochs on 512 synthetic 128 px images reaches mAP50 0.73 / mAP50-95 0.43 with no NaNs.
 
@@ -484,3 +485,81 @@ Ruled out:
   size, so it was left as is.
 - **The convolution crate's own stage-size heuristic** (`cubek-convolution`, `convolution_matmul_selection`). It is
   not called by any of these kernels; they go through cubek-matmul's plane selector.
+
+### Round 9: profiling pass (GPU kernels, host, loader, GPU clocks) and the training recipe
+
+Tools: CubeCL's kernel profiler (`CUBECL_DEBUG_OPTION=profile`), the autotune log (`[autotune.logger]` in a
+`cubecl.toml`), `perf` on the host and the loader, a sysfs sampler for GPU busy/clock/power, `YOLO_TRAIN_TIMING`,
+`YOLO_PHASES`, and Ultralytics on the same data for accuracy.
+
+**Strided and early-layer convolution gradients (local burn-cubecl patches, see `vendor/README.md`).** Two existing
+CubeCL kernels were limited to CUDA and never ran on Vulkan:
+- The stride-phase input gradient: stride-2 input gradients fell back to a transposed convolution (YOLOv8n: 3.07 ->
+  1.00 ms per step).
+- The split-K weight gradient: the early layers have few channels and reduce over 10^5-10^6 pixels; their weight
+  gradients took 1.1-2.2 ms each (YOLOv8n: 6.9 -> 2.9 ms per step).
+
+`bench --train`, b8, 640 px, f16 stage, fresh autotune, 100 timed steps, both switches off / on:
+
+| | before | after |
+|---|---|---|
+| YOLOv8n, AMP | 61.8 / 62.8 ms | 50.9 / 49.5 ms |
+| YOLO11n, AMP | 61.9 / 61.2 ms | 54.2 / 50.0 ms |
+| YOLOv8n, f32 activations | 68.9 / 68.3 ms | 59.0 / 57.4 ms |
+
+**The training loop was ~20 ms per step slower than the bench**, with the same GPU work (profiled 78 vs 81 ms). The
+loader's augmentation used 4-5 of the 6 CPU cores and starved CubeCL's submission threads, leaving the GPU idle in
+between; per-step readbacks added a little more.
+- The loader went from 31.5 to 14.2 ms per augmented image: SIMD resize (`fast_image_resize`; `image`'s resize was
+  45 % of the loader), a scale/translate warp with per-column weights and integer blending, HSV without divisions,
+  and a row-wise paste into the mosaic canvas.
+- `--cache auto|ram|none` keeps resized images in RAM (`auto`: when they fit in 4 GB); 5.2 ms per image then.
+- Default loader workers: a third of the CPU threads, 2 to 4 (was threads - 2, up to 8; 8 workers were slower).
+- The loss and the AMP overflow count are read back every 16 steps after warmup (`YOLO_SYNC_EVERY`), not every
+  step. The overflow counter accumulates on the GPU, so loss scaling just reacts later; overflowing tensors still
+  skip their update in the kernel.
+- Each batch's augmentation is now seeded by batch, not by worker thread, so runs with the same seed are
+  reproducible.
+
+YOLOv8n AMP on the 512-image synthetic set, b8: 4.4-4.7 s per epoch -> 3.2-3.3 s (about 50 ms per step, as in the
+bench).
+
+**Accuracy against Ultralytics.** African Wildlife (Ultralytics' 4-class set, 1052 train / 225 val images,
+AGPL-3.0), YOLOv8n from scratch, 40 epochs, b16, 640 px, AMP; final mAP50-95:
+
+| recipe | seed 0 | seed 1 |
+|---|---|---|
+| Ultralytics 8.4 (PyTorch ROCm, default recipe) | 0.590 | |
+| this project, previous defaults | 0.648 | 0.646 |
+| + no decay on 1-D parameters, warmup max(3 epochs, 100 steps), close_mosaic 10 (**new defaults**) | 0.661 | 0.644 |
+| same, lr 0.00125 (Ultralytics' lr for 4 classes) | 0.659 | 0.654 |
+| same, lr 0.00125, without close_mosaic | 0.652 | 0.652 |
+| previous defaults + close_mosaic 10 only | 0.637 | |
+
+The gains are small (+0.005 to +0.01 on two seeds) but every Ultralytics-aligned variant beat the old defaults, so
+they are the defaults now (`--warmup-epochs`, `--close-mosaic`; BatchNorm parameters and biases are not decayed).
+For runs of 10 epochs or fewer, `--close-mosaic 10` means no mosaic at all, as in Ultralytics. Wall time for the
+40 epochs: Ultralytics 5.0 min; this tool 4.1 min of training plus 1-3 min of start-up (fresh autotune and, the first
+time, kernel compilation).
+
+**GPU clocks are bistable on this workload.** The same binary ran a YOLOv8n step in 49 ms at 3.2 GHz / 102 W or in
+85 ms at 1.6-1.8 GHz / 53 W, with the GPU 80-84 % busy in both. The driver's automatic clock management settled on
+one or the other; a run that starts with a minute of autotune ends up in the fast state, a run that reuses stored
+autotune results in the slow one. That is why stored results looked slower when the kernel cache was added (commit 7869a7a) and why some YOLO11n runs read
+70-76 ms instead of ~60 ms; the kernels chosen are not the cause (profiled per kernel, the stored ones were as fast).
+The `COMPUTE` power profile (`pp_power_profile_mode`) did not change it. Forcing the clock level
+(`power_dpm_force_performance_level=high`, root) was not tried here; it would make step times consistent and allow
+reusing stored autotune results (start-up in seconds), at the cost of higher idle power while it is set.
+
+Measurement notes:
+- `bench` now times 100 steps by default; 20 steps read a few ms high or low.
+- The kernel profiler changes autotune decisions (it chose the transposed-convolution fallback for stride-2 input
+  gradients that normal runs never use), so compare profiles only with each other.
+- The tile sweep at the start of round 8 ran with stored autotune results enabled and forced (bad) tilings; its
+  stored matmul choices stayed valid in `target/environment/default-f32stage-f16-amp.db` and were replayed by later
+  cached runs. That database was cleared.
+
+Still open:
+- The loss and the task-aligned assigner: ~300 small kernels, about 10 ms of a profiled 80 ms step.
+- The first layer's weight gradient (3 -> 16 channels at 640 px) is still 1.7 ms with split-K.
+- Start-up: 1-3 min of fresh autotune per `train` run (see the clock note above).

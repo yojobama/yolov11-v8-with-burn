@@ -38,6 +38,11 @@ impl Loader {
         Self { ds, cfg }
     }
 
+    /// Change the training augmentation from the next [`epoch`](Self::epoch) on (e.g. to turn mosaic off).
+    pub fn set_augment(&mut self, augment: Option<AugmentConfig>) {
+        self.cfg.augment = augment;
+    }
+
     pub fn num_batches(&self) -> usize {
         let n = self.ds.len();
         if self.cfg.drop_last { n / self.cfg.batch } else { n.div_ceil(self.cfg.batch) }
@@ -54,7 +59,7 @@ impl Loader {
         let next = Arc::new(AtomicUsize::new(0));
         let nb = self.num_batches();
         let (tx, rx) = sync_channel(self.cfg.workers.max(1) * 2);
-        for w in 0..self.cfg.workers.max(1) {
+        for _ in 0..self.cfg.workers.max(1) {
             let (ds, order, next, tx, cfg) = (self.ds.clone(), order.clone(), next.clone(), tx.clone(), self.cfg.clone());
             std::thread::spawn(move || {
                 loop {
@@ -63,7 +68,8 @@ impl Loader {
                         break;
                     }
                     let idxs = &order[b * cfg.batch..((b + 1) * cfg.batch).min(order.len())];
-                    let mut rng = Rng::new(cfg.seed ^ (epoch << 20) ^ ((b as u64) << 4) ^ w as u64);
+                    // seeded by batch, not by worker, so a run's augmentation does not depend on thread scheduling
+                    let mut rng = Rng::new(cfg.seed ^ (epoch << 20) ^ ((b as u64) << 4));
                     if tx.send(make_batch(&ds, idxs, &cfg, &mut rng)).is_err() {
                         break;
                     }

@@ -2,7 +2,7 @@ pub mod fallback;
 pub mod implicit_gemm;
 
 #[cfg(feature = "autotune")]
-mod stride_phases;
+pub(crate) mod stride_phases;
 
 #[cfg(feature = "autotune")]
 pub mod tune;

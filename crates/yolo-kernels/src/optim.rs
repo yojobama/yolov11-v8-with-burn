@@ -71,6 +71,8 @@ pub struct FusedAdamW {
     pub weight_decay: f32,
     /// Per-tensor L2-norm gradient clipping done inside the fused update (0 = off).
     pub max_norm: f32,
+    /// Apply weight decay to 1-D parameters too (BatchNorm scales/shifts and biases). Ultralytics does not.
+    pub decay_1d: bool,
     /// Gradients are divided by this scale (and checked for overflow) before clipping and the update; also holds the
     /// overflow counter chained through the update kernels.
     pub loss_scale: Arc<LossScale>,
@@ -79,13 +81,18 @@ pub struct FusedAdamW {
 impl Default for FusedAdamW {
     /// Burn's `AdamWConfig` defaults.
     fn default() -> Self {
-        Self { beta_1: 0.9, beta_2: 0.999, epsilon: 1e-5, weight_decay: 1e-4, max_norm: 0.0, loss_scale: LossScale::new(1.0) }
+        Self { beta_1: 0.9, beta_2: 0.999, epsilon: 1e-5, weight_decay: 1e-4, max_norm: 0.0, decay_1d: true, loss_scale: LossScale::new(1.0) }
     }
 }
 
 impl FusedAdamW {
     pub fn with_weight_decay(mut self, weight_decay: f32) -> Self {
         self.weight_decay = weight_decay;
+        self
+    }
+
+    pub fn with_decay_1d(mut self, decay_1d: bool) -> Self {
+        self.decay_1d = decay_1d;
         self
     }
 
@@ -124,7 +131,7 @@ impl Optimizer for FusedAdamW {
         let t = time as i32;
         let bc1 = 1f32 - self.beta_1.powi(t);
         let bc2 = 1f32 - self.beta_2.powi(t);
-        let decay = (lr * self.weight_decay as f64) as f32;
+        let decay = if D == 1 && !self.decay_1d { 0.0 } else { (lr * self.weight_decay as f64) as f32 };
         let grad_scale = 1.0 / self.loss_scale.scale();
         let mut slot = self.loss_scale.overflow.lock().unwrap();
         let flag = slot.take().unwrap_or_else(|| Tensor::zeros([1], &device));

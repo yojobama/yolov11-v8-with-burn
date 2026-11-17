@@ -63,7 +63,15 @@ pub(crate) fn wgrad_split_implicit<const N: usize>(
             dilation: options.dilation,
         },
         AcceleratedSplitStrategy {
-            tile_kind: AcceleratedTileKind::Mma,
+            // Local patch (burn-test): PTX `mma` only exists on CUDA; elsewhere use the cooperative-matrix (cmma)
+            // tile matmul (`CUBEK_WGRAD_SPLIT=0` turns the split-K kernel off there, as an A/B switch)
+            tile_kind: if matches!(input.device, crate::CubeDevice::Cuda(_)) {
+                AcceleratedTileKind::Mma
+            } else if std::env::var("CUBEK_WGRAD_SPLIT").is_ok_and(|v| v == "0") {
+                return Err(ConvSetupError::InvalidConfig(Box::new("split-K weight gradient disabled by CUBEK_WGRAD_SPLIT=0")));
+            } else {
+                AcceleratedTileKind::Cmma
+            },
             column_order,
         },
         dtypes,
@@ -72,10 +80,27 @@ pub(crate) fn wgrad_split_implicit<const N: usize>(
         Ok(()) => Ok(output),
         // CubeK reports workspace and size limits as Unknown for these dtypes.
         // A cached candidate must still serve shapes sharing an anchored key.
-        Err(ConvSetupError::Unknown) => {
+        Err(ConvSetupError::Unknown) if !STRICT.with(|s| s.get()) => {
             drop(output);
             conv_weight_backward_fallback(input, out_grad, weight_shape, options)
         }
         Err(error) => Err(error),
     }
+}
+
+thread_local! {
+    static STRICT: core::cell::Cell<bool> = const { core::cell::Cell::new(false) };
+}
+
+/// Local patch (burn-test): [`wgrad_split_implicit`] without its silent fallback, for tests.
+pub(crate) fn wgrad_split_implicit_strict<const N: usize>(
+    input: CubeTensor,
+    out_grad: CubeTensor,
+    weight_shape: Shape,
+    options: ConvOptions<N>,
+) -> Result<CubeTensor, ConvSetupError> {
+    STRICT.with(|s| s.set(true));
+    let r = wgrad_split_implicit(input, out_grad, weight_shape, options, PartialColumnOrder::ChannelsLast);
+    STRICT.with(|s| s.set(false));
+    r
 }

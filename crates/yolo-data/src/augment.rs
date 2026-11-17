@@ -31,7 +31,7 @@ pub fn train_sample(ds: &YoloDataset, idx: usize, size: usize, cfg: &AugmentConf
         let mut canvas = RgbImage::from_pixel(2 * size as u32, 2 * size as u32, Rgb([114; 3]));
         let ox = size as u32 + size as u32 / 2 - s.img.width() / 2 - size as u32 / 2;
         let oy = size as u32 + size as u32 / 2 - s.img.height() / 2 - size as u32 / 2;
-        image::imageops::replace(&mut canvas, &s.img, ox as i64, oy as i64);
+        crate::dataset::paste(&mut canvas, &s.img, ox as i64, oy as i64);
         let labels = s.labels.iter().map(|l| shift(l, ox as f32, oy as f32)).collect();
         Sample { img: canvas, labels }
     };
@@ -69,7 +69,7 @@ pub fn mosaic(ds: &YoloDataset, idx: usize, s: usize, rng: &mut Rng) -> Result<S
             _ => (xc, yc),
         };
         let _ = sz;
-        image::imageops::replace(&mut canvas, &im.img, px, py);
+        crate::dataset::paste(&mut canvas, &im.img, px, py);
         labels.extend(im.labels.iter().map(|l| shift(l, px as f32, py as f32)));
     }
     // clip labels to the canvas and drop empties
@@ -92,7 +92,20 @@ pub fn affine(src: Sample, s: usize, cfg: &AugmentConfig, rng: &mut Rng) -> Samp
     let mut out = RgbImage::from_pixel(s as u32, s as u32, Rgb([114; 3]));
     let (sw, sh) = (src.img.width() as usize, src.img.height() as usize);
     let inv = 1.0 / scale;
-    // Raw-buffer bilinear warp: no per-pixel bounds checks or libm calls (this loop is the loader's hot spot).
+    // Scale + translate only, so a source column (and its blend weight) depends on the output column alone:
+    // compute them once, then blend rows with 10-bit fixed-point weights (this loop is the loader's hot spot).
+    const ONE: u32 = 1 << 10;
+    let cols: Vec<(u32, u32)> = (0..s)
+        .map(|x| {
+            let sx = (x as f32 + 0.5 - tx) * inv + c;
+            if sx < 0.0 || sx >= (sw - 1) as f32 {
+                (u32::MAX, 0)
+            } else {
+                let x0 = sx as u32; // sx >= 0, so truncation is floor
+                (x0 * 3, ((sx - x0 as f32) * ONE as f32 + 0.5) as u32)
+            }
+        })
+        .collect();
     let sbuf: &[u8] = src.img.as_raw();
     let obuf: &mut [u8] = &mut out;
     let row = sw * 3;
@@ -101,23 +114,21 @@ pub fn affine(src: Sample, s: usize, cfg: &AugmentConfig, rng: &mut Rng) -> Samp
         if sy < 0.0 || sy >= (sh - 1) as f32 {
             continue;
         }
-        let y0 = sy as usize; // sy >= 0, so truncation is floor
-        let fy = sy - y0 as f32;
+        let y0 = sy as usize;
+        let wy = ((sy - y0 as f32) * ONE as f32 + 0.5) as u32;
         let (r0, r1) = (&sbuf[y0 * row..(y0 + 1) * row], &sbuf[(y0 + 1) * row..(y0 + 2) * row]);
         let orow = &mut obuf[y * s * 3..(y + 1) * s * 3];
-        for x in 0..s {
-            let sx = (x as f32 + 0.5 - tx) * inv + c;
-            if sx < 0.0 || sx >= (sw - 1) as f32 {
+        for (o, &(i0, wx)) in orow.as_chunks_mut::<3>().0.iter_mut().zip(&cols) {
+            if i0 == u32::MAX {
                 continue;
             }
-            let x0 = sx as usize;
-            let fx = sx - x0 as f32;
-            let (i0, i1) = (x0 * 3, x0 * 3 + 3);
+            let i0 = i0 as usize;
             for k in 0..3 {
-                let top = r0[i0 + k] as f32 + (r0[i1 + k] as f32 - r0[i0 + k] as f32) * fx;
-                let bot = r1[i0 + k] as f32 + (r1[i1 + k] as f32 - r1[i0 + k] as f32) * fx;
-                // values are in [0, 255]: +0.5 and truncate rounds half up
-                orow[x * 3 + k] = (top + (bot - top) * fy + 0.5) as u8;
+                let (a, b) = (r0[i0 + k] as u32, r0[i0 + 3 + k] as u32);
+                let (cc, d) = (r1[i0 + k] as u32, r1[i0 + 3 + k] as u32);
+                let top = a * (ONE - wx) + b * wx;
+                let bot = cc * (ONE - wx) + d * wx;
+                o[k] = ((top * (ONE - wy) + bot * wy + ONE * ONE / 2) >> 20) as u8;
             }
         }
     }
@@ -159,8 +170,13 @@ pub fn hsv_jitter(img: &mut RgbImage, cfg: &AugmentConfig, rng: &mut Rng) {
     let gh = rng.range(-1.0, 1.0) * cfg.hsv_h;
     let gs = 1.0 + rng.range(-1.0, 1.0) * cfg.hsv_s;
     let gv = 1.0 + rng.range(-1.0, 1.0) * cfg.hsv_v;
+    // reciprocals of 0..=255 replace the per-pixel divisions of the RGB -> HSV conversion
+    let mut recip = [0f32; 256];
+    for (i, r) in recip.iter_mut().enumerate().skip(1) {
+        *r = 1.0 / i as f32;
+    }
     for px in img.as_mut().as_chunks_mut::<3>().0 {
-        let (h, s, v) = rgb_to_hsv([px[0], px[1], px[2]]);
+        let (h, s, v) = rgb_to_hsv_lut([px[0], px[1], px[2]], &recip);
         // h in [0, 1) and |gh| < 1, so one wrap is enough (cheaper than rem_euclid)
         let mut h = h + gh;
         if h < 0.0 {
@@ -172,6 +188,27 @@ pub fn hsv_jitter(img: &mut RgbImage, cfg: &AugmentConfig, rng: &mut Rng) {
     }
 }
 
+/// [`rgb_to_hsv`] with divisions by integer channel values replaced by `recip` lookups.
+fn rgb_to_hsv_lut(c: [u8; 3], recip: &[f32; 256]) -> (f32, f32, f32) {
+    let (r, g, b) = (c[0] as i32, c[1] as i32, c[2] as i32);
+    let mx = r.max(g).max(b);
+    let mn = r.min(g).min(b);
+    let d = mx - mn;
+    let rd = recip[d as usize];
+    let h = if d == 0 {
+        0.0
+    } else if mx == r {
+        let x = (g - b) as f32 * rd; // in [-1, 1]
+        (if x < 0.0 { x + 6.0 } else { x }) * (1.0 / 6.0)
+    } else if mx == g {
+        ((b - r) as f32 * rd + 2.0) * (1.0 / 6.0)
+    } else {
+        ((r - g) as f32 * rd + 4.0) * (1.0 / 6.0)
+    };
+    (h, d as f32 * recip[mx as usize], mx as f32 * (1.0 / 255.0))
+}
+
+#[cfg_attr(not(test), allow(dead_code))]
 fn rgb_to_hsv(c: [u8; 3]) -> (f32, f32, f32) {
     let (r, g, b) = (c[0] as f32 / 255.0, c[1] as f32 / 255.0, c[2] as f32 / 255.0);
     let mx = r.max(g).max(b);
@@ -271,6 +308,20 @@ mod tests {
             for (a, b) in o.img.as_raw().iter().zip(r.as_raw()) {
                 assert!((*a as i32 - *b as i32).abs() <= 1, "fast {a} vs reference {b}");
             }
+        }
+    }
+
+    #[test]
+    fn hsv_lut_matches_division_form() {
+        let mut recip = [0f32; 256];
+        for (i, r) in recip.iter_mut().enumerate().skip(1) {
+            *r = 1.0 / i as f32;
+        }
+        let mut rng = Rng::new(3);
+        for _ in 0..20000 {
+            let c = [rng.below(256) as u8, rng.below(256) as u8, rng.below(256) as u8];
+            let (a, b) = (rgb_to_hsv(c), rgb_to_hsv_lut(c, &recip));
+            assert!((a.0 - b.0).abs() < 1e-5 && (a.1 - b.1).abs() < 1e-5 && (a.2 - b.2).abs() < 1e-5, "{c:?}: {a:?} vs {b:?}");
         }
     }
 
