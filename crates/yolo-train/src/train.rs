@@ -118,6 +118,12 @@ pub fn train(cfg: &TrainConfig) -> Result<TrainSummary> {
         AdamWConfig::new().with_weight_decay(cfg.weight_decay as f32).with_grad_clipping(clip).init()
     };
     let mut ema = cfg.ema.then(|| Ema::new(&yolo.net, &inner, 0.9999, 2000.0));
+    if amp {
+        // f16 conv weights in the model; the optimiser keeps the f32 masters
+        yolo.net = yolo_core::blocks::amp_weights(yolo.net, true);
+    }
+    // an f32 inference copy of the live network (for evaluation/saving without EMA)
+    let f32_net = |net: &yolo_core::model::Net| yolo_core::blocks::amp_weights(net.valid(), false);
     let lcfg = LossConfig::new(nc);
 
     let loader = Loader::new(
@@ -227,7 +233,7 @@ pub fn train(cfg: &TrainConfig) -> Result<TrainSummary> {
         if cfg.val_every > 0 && ((epoch + 1) % cfg.val_every == 0 || epoch + 1 == cfg.epochs) {
             let eval_net = match &ema {
                 Some(e) => yolo.with_net(e.net.clone()),
-                None => yolo.with_net(yolo.net.valid().to_device(&inner)),
+                None => yolo.with_net(f32_net(&yolo.net).to_device(&inner)),
             };
             metrics = Some(evaluate(&eval_net, val_ds.clone(), cfg.imgsz, cfg.batch, cfg.workers, &inner)?);
         }
@@ -241,7 +247,7 @@ pub fn train(cfg: &TrainConfig) -> Result<TrainSummary> {
 
         let save_net = match &ema {
             Some(e) => yolo.with_net(e.net.clone()),
-            None => yolo.clone(),
+            None => yolo.with_net(f32_net(&yolo.net)),
         };
         save_weights(&save_net, &last, &meta(epoch + 1))?;
         if metrics.is_some() && m5095 >= best_map {

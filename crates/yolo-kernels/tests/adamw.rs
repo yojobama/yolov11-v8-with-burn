@@ -102,3 +102,32 @@ fn non_finite_gradients_skip_the_tensor_and_are_counted() {
     let (_, _) = opt.step(0.01, Tensor::<1>::zeros([4], &dev), Tensor::<1>::ones([4], &dev), None);
     assert_eq!(opt.loss_scale.take_overflow().unwrap().into_scalar::<f32>(), 2.0);
 }
+
+/// Mixed precision: an f16 parameter with f16 gradients follows the f32 reference through its f32 master weight
+/// (kept in the optimiser state); the returned f16 parameter is the master rounded to f16.
+#[test]
+fn f16_parameter_with_f32_master_matches_f32_reference() {
+    use burn::tensor::{DType, FloatDType};
+    let dev = Device::vulkan(Default::default());
+    for shape in [[7usize, 5], [300, 200]] {
+        let opt = FusedAdamW { max_norm: 10.0, ..FusedAdamW::default().with_weight_decay(5e-4) };
+        let init = Tensor::<2>::random(shape, Distribution::Normal(0.0, 0.5), &dev).cast(FloatDType::F16).cast(FloatDType::F32);
+        let (mut p32, mut s32) = (init.clone(), None);
+        let (mut p16, mut s16) = (init.cast(FloatDType::F16), None);
+        for step in 0..5 {
+            let grad = Tensor::<2>::random(shape, Distribution::Normal(0.0, 1.0), &dev).cast(FloatDType::F16);
+            let lr = 0.01 / (1.0 + step as f64);
+            (p32, s32) = opt.step(lr, p32, grad.clone().cast(FloatDType::F32), s32);
+            (p16, s16) = opt.step(lr, p16, grad, s16);
+            assert_eq!(p16.dtype(), DType::F16);
+            let master = s16.as_ref().unwrap().master.clone().expect("f32 master weight");
+            assert_eq!(master.dtype(), DType::F32);
+            let d = rel_diff(master.clone(), p32.clone());
+            assert!(d < 1e-5, "{shape:?} step {step}: master vs f32 {d}");
+            let dc = rel_diff(p16.clone().cast(FloatDType::F32), master.cast(FloatDType::F16).cast(FloatDType::F32));
+            // within one f16 ulp (2^-11 relative): the in-kernel conversion and Burn's cast kernel may round differently
+            assert!(dc < 5e-4, "{shape:?} step {step}: f16 copy vs rounded master {dc}");
+        }
+        assert!(s32.unwrap().master.is_none());
+    }
+}

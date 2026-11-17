@@ -630,8 +630,6 @@ dependencies = [
 [[package]]
 name = "burn-autodiff"
 version = "0.23.0-pre.2"
-source = "registry+https://github.com/rust-lang/crates.io-index"
-checksum = "33af61bbc67555c1654a7598249c9dec57b04a53ddc2643c6338d642c2aa9cd8"
 dependencies = [
  "burn-backend",
  "burn-std",

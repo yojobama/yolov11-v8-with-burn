@@ -250,3 +250,28 @@ fn bn_f16_activations_with_and_without_silu() {
         }
     }
 }
+
+/// The activation feeds two (or three) consumers, so its gradient arrives in parts that the fused backward adds
+/// itself (local burn-autodiff patch); one part has an NHWC buffer, one NCHW. Also covers a gradient registered for a
+/// leaf twice (summed as usual).
+#[test]
+fn bn_backward_with_gradient_in_several_parts() {
+    let dev = Device::vulkan(Default::default()).autodiff();
+    for (shape, consumers) in [([2, 5, 7, 6], 2), ([8, 64, 40, 40], 2), ([3, 16, 9, 11], 3)] {
+        let (x, g, b) = inputs(&dev, shape);
+        let (x, g, b) = (x.require_grad(), g.require_grad(), b.require_grad());
+        let ws: Vec<Tensor<4>> = (0..consumers)
+            .map(|k| if k % 2 == 0 { nhwc_view(&dev, shape, 0.0, 1.0) } else { Tensor::<4>::random(shape, Distribution::Normal(0.0, 1.0), &dev) })
+            .collect();
+        let loss = |y: Tensor<4>| ws.iter().map(|w| (y.clone() * w.clone()).sum()).reduce(|a, c| a + c).unwrap();
+        let (y, _) = batch_norm_silu_train(x.clone(), g.clone(), b.clone(), 1e-5);
+        let g1 = (loss(y) + x.clone().sum()).backward();
+        let g2 = (loss(bn_reference(x.clone(), g.clone(), b.clone(), 1e-5)) + x.clone().sum()).backward();
+        let rel = |a: Tensor<4>, r: Tensor<4>| max_diff(a, r.clone()) / r.abs().max().into_scalar::<f32>().max(1.0);
+        let rel1 = |a: Tensor<1>, r: Tensor<1>| max_diff(a, r.clone()) / r.abs().max().into_scalar::<f32>().max(1.0);
+        let dx = rel(x.grad(&g1).unwrap(), x.grad(&g2).unwrap());
+        let dg = rel1(g.grad(&g1).unwrap(), g.grad(&g2).unwrap());
+        let db = rel1(b.grad(&g1).unwrap(), b.grad(&g2).unwrap());
+        assert!(dx < 1e-3 && dg < 1e-3 && db < 1e-3, "{shape:?} x{consumers}: dx {dx} dgamma {dg} dbeta {db}");
+    }
+}

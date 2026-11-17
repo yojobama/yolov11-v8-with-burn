@@ -371,8 +371,60 @@ With them, `bench --train` (f16 stage, fresh autotune) runs at 69.7 ms for YOLOv
 (round 4: 78.3 / 82.5 ms). Runs that reuse stored autotune results vary by about ±5 ms, so how much each change
 contributed is not separated.
 
-Not fixed this round:
-- **Gradient accumulation adds** (about 136 launches, 3-4 ms per profiled step) come from Burn's autodiff when one
-  activation feeds two consumers. Fusing them into the BatchNorm backward would mean patching `burn-autodiff`.
-- **Weight casts under AMP** (about 106-170 launches per step, under 1 ms of GPU time) could only go if the optimiser
-  wrote an f16 copy of each weight directly.
+Not fixed in round 6 (both done in round 7 below): gradient accumulation adds from Burn's autodiff, and the per-step
+weight casts under AMP.
+
+### Round 7: no weight casts under AMP, gradient adds folded into BatchNorm
+
+**f16 weights with f32 masters in the optimiser.** Under AMP the model now holds the dense conv weights in f16
+(`yolo_core::blocks::amp_weights`). Depthwise conv weights, BatchNorm parameters and biases stay f32.
+- `FusedAdamW` keeps each f16 weight's f32 master copy in its state (`FusedAdamWState::master`, created on the first
+  step).
+- The update kernel reads the f16 gradient, updates the master and writes the new f16 weight in the same pass. Before,
+  each step cast every weight to f16 in the forward pass and its gradient back to f32 in the backward pass.
+- The EMA, evaluation and saved weights use an f32 copy.
+- Tests: `tests/adamw.rs::f16_parameter_with_f32_master_matches_f32_reference` and
+  `crates/yolo-core/tests/amp.rs`.
+
+**Gradient accumulation (local `burn-autodiff` patch, see `vendor/README.md`).** When an activation feeds two ops,
+Burn adds the two gradients in a separate kernel as soon as the second arrives. The patch keeps the parts apart until
+they are read. The fused BatchNorm backward takes them unsummed and adds two parts inside its own kernels. Most
+multiply-used activations here are BatchNorm outputs: C2f `cv1`, the neck's skip connections and the detection-head
+inputs. Every other reader still gets the summed gradient. Burn's backward also installed a gradient-sync hook that
+does nothing without distributed parameters, but whose presence forced the immediate adds; it is now skipped in
+that case.
+
+Kernel profile, YOLOv8n under AMP, one step:
+
+| | before | after |
+|---|---|---|
+| launches | 1578 | 1406 |
+| weight casts | 106 | 16 |
+| standalone gradient adds | 69 (1.8 ms) | 37 (0.7 ms) |
+| GPU time (serialised) | 102.6 ms | 100.5 ms |
+
+Some of the removed add work reappears inside fused element-wise kernels. Deferral by itself is neutral: YOLO11n base
+measured 76.6 / 76.1 ms with deferral against 82.3 / 76.1 ms with Burn's immediate adds.
+
+`bench --train`, b8, 640 px, f16 stage, fresh autotune, two runs each:
+
+| | f32 activations | `YOLO_AMP=1` |
+|---|---|---|
+| YOLOv8n | 78.0 / 72.4 ms | 65.6 / 67.7 ms |
+| YOLO11n | 77.1 / 77.5 ms | 67.0 / 66.4 ms |
+
+YOLO11n now gains from AMP as well; it was 85.4 ms in round 6, when each step still cast its weights. The f32 baseline
+reads a few ms above round 6 (69.7 / 73.9). The deferral A/B above shows the patch is not the cause, so this is the
+usual run-to-run spread.
+
+15 epochs, 512-image synthetic set, 640 px, batch 8:
+
+| Run | mAP50-95 @5 | @10 | @15 | s/epoch (steady) |
+|---|---|---|---|---|
+| YOLOv8n, f32 activations | 0.713 | 0.849 | 0.908 | 5.5 |
+| YOLOv8n, AMP | 0.760 | 0.894 | 0.916 | 5.2 |
+| YOLO11n, f32 activations | 0.678 | 0.878 | 0.919 | 6.3 |
+| YOLO11n, AMP | 0.427 | 0.865 | 0.918 | 5.5-6.3 |
+
+The loss scale settled at 4096 (YOLOv8n) and 2048 (YOLO11n) after 4-5 overflow steps in the first epoch. Each row is a
+single seed. YOLO11n under AMP started slower but ended level with f32.

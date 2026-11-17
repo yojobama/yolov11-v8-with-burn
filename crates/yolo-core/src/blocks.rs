@@ -364,3 +364,28 @@ impl C2psa {
         self.cv2.forward(Tensor::cat(vec![a, b], 1))
     }
 }
+
+/// Mixed precision: `half = true` casts the weights of the dense convolutions (rank 4 with more than one input channel
+/// per group, i.e. all but the depthwise ones, which run in f32) to f16, so training needs no per-step weight casts; the
+/// f32 master copies live in the optimiser state (`yolo_kernels::optim::FusedAdamW`). `half = false` casts every
+/// float parameter back to f32 (for evaluation, saving and the EMA). Parameter ids and `require_grad` are kept.
+pub fn amp_weights<M: burn::module::Module>(module: M, half: bool) -> M {
+    use burn::module::{ModuleMapper, Param};
+    use burn::tensor::{DType, FloatDType};
+    struct Cast(bool);
+    impl ModuleMapper for Cast {
+        fn map_float<const D: usize>(&mut self, param: Param<Tensor<D>>) -> Param<Tensor<D>> {
+            let half = self.0;
+            param.map(move |t| {
+                let to = if half && D == 4 && t.dims()[1] > 1 { FloatDType::F16 } else { FloatDType::F32 };
+                if t.dtype() == DType::from(to) {
+                    return t;
+                }
+                let rg = t.is_require_grad();
+                let t = t.cast(to).detach();
+                if rg { t.require_grad() } else { t }
+            })
+        }
+    }
+    module.map(&mut Cast(half))
+}

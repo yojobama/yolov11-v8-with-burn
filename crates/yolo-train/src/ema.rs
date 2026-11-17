@@ -29,6 +29,8 @@ struct Blend {
 impl ModuleMapper for Blend {
     fn map_float<const D: usize>(&mut self, param: Param<Tensor<D>>) -> Param<Tensor<D>> {
         let cur = self.cur[self.i].downcast_ref::<Tensor<D>>().expect("parameter order/rank mismatch").clone();
+        // mixed precision: the live conv weights are f16, the EMA stays f32
+        let cur = if cur.dtype() != param.val().dtype() { cur.cast(param.val().dtype()) } else { cur };
         self.i += 1;
         let d = self.d;
         param.map(move |ema| (ema.mul_scalar(d) + cur.mul_scalar(1.0 - d)).detach())
@@ -38,7 +40,7 @@ impl ModuleMapper for Blend {
 impl Ema {
     /// `net` is the live (autodiff) network; the EMA lives on `inner_device` without gradients.
     pub fn new(net: &Net, inner_device: &Device, decay: f64, tau: f64) -> Self {
-        Self { net: net.valid().to_device(inner_device), updates: 0, decay, tau }
+        Self { net: yolo_core::blocks::amp_weights(net.valid(), false).to_device(inner_device), updates: 0, decay, tau }
     }
 
     pub fn update(&mut self, live: &Net) {

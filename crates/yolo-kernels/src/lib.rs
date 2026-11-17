@@ -5,6 +5,9 @@
 //! Together with batch statistics computed by ordinary (differentiable) Burn ops this is a fused
 //! BatchNorm + SiLU: the scale/shift are `gamma * invstd` and `beta - mean * gamma * invstd`.
 
+// the backend-extension ops return tuples of up to five tensors
+#![allow(clippy::type_complexity)]
+
 use burn::backend::{
     TensorMetadata, Autodiff, Backend, Dispatch, backend_extension,
     autodiff::{
@@ -64,6 +67,21 @@ pub trait YoloKernels: Backend {
         act: bool,
     ) -> (FloatTensor<Self>, FloatTensor<Self>);
 
+    /// [`batch_norm_act_backward`](Self::batch_norm_act_backward) for an upstream gradient that arrived in two parts
+    /// (`grad + grad2`, added inside the kernels).
+    #[fusion(meta = |x, gamma, _beta, _stats, _grad, _grad2, _eps, _act| (x.clone(), TensorSpec::new(Shape::new([2, x.shape[1]]), gamma.dtype)))]
+    #[allow(clippy::too_many_arguments)]
+    fn batch_norm_act_backward2(
+        x: FloatTensor<Self>,
+        gamma: FloatTensor<Self>,
+        beta: FloatTensor<Self>,
+        stats: FloatTensor<Self>,
+        grad: FloatTensor<Self>,
+        grad2: FloatTensor<Self>,
+        eps: f32,
+        act: bool,
+    ) -> (FloatTensor<Self>, FloatTensor<Self>);
+
     /// One AdamW step on a whole tensor. The gradient is first multiplied by `grad_scale` (1 / loss scale), then
     /// clipped to L2 norm `max_norm` if `max_norm > 0` (per tensor, like Burn's `GradientClippingConfig::Norm`).
     /// If the gradient is not finite (only checked when its norm is computed: `max_norm > 0` or `grad_scale != 1`),
@@ -88,6 +106,28 @@ pub trait YoloKernels: Backend {
         max_norm: f32,
         grad_scale: f32,
     ) -> (FloatTensor<Self>, FloatTensor<Self>, FloatTensor<Self>, FloatTensor<Self>);
+
+    /// [`adamw_step`](Self::adamw_step) for an f32 master weight `p` whose model copy (and so its gradient `g`) is
+    /// f16: the gradient is read as f16 and the updated weight is also returned as f16, so the model needs no cast
+    /// kernels. Returns `(master, moment_1, moment_2, flag_out, copy)`.
+    #[fusion(meta = |p, g, m, v, flag, _lr, _b1, _b2, _eps, _decay, _bc1, _bc2, _max_norm, _gs| (p.clone(), m.clone(), v.clone(), flag.clone(), TensorSpec::new(p.shape.clone(), g.dtype)))]
+    #[allow(clippy::too_many_arguments)]
+    fn adamw_step_master(
+        p: FloatTensor<Self>,
+        g: FloatTensor<Self>,
+        m: FloatTensor<Self>,
+        v: FloatTensor<Self>,
+        flag: FloatTensor<Self>,
+        lr: f32,
+        beta1: f32,
+        beta2: f32,
+        eps: f32,
+        decay: f32,
+        bc1: f32,
+        bc2: f32,
+        max_norm: f32,
+        grad_scale: f32,
+    ) -> (FloatTensor<Self>, FloatTensor<Self>, FloatTensor<Self>, FloatTensor<Self>, FloatTensor<Self>);
 }
 
 impl YoloKernels for burn_cubecl::CubeBackend {
@@ -106,14 +146,31 @@ impl YoloKernels for burn_cubecl::CubeBackend {
         p: FloatTensor<Self>, g: FloatTensor<Self>, m: FloatTensor<Self>, v: FloatTensor<Self>, flag: FloatTensor<Self>,
         lr: f32, beta1: f32, beta2: f32, eps: f32, decay: f32, bc1: f32, bc2: f32, max_norm: f32, grad_scale: f32,
     ) -> (FloatTensor<Self>, FloatTensor<Self>, FloatTensor<Self>, FloatTensor<Self>) {
-        kernel::adamw_step(p, g, m, v, flag, lr, beta1, beta2, eps, decay, bc1, bc2, max_norm, grad_scale)
+        let (p, m, v, f, _) = kernel::adamw_step(p, g, m, v, flag, lr, beta1, beta2, eps, decay, bc1, bc2, max_norm, grad_scale, false);
+        (p, m, v, f)
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    fn adamw_step_master(
+        p: FloatTensor<Self>, g: FloatTensor<Self>, m: FloatTensor<Self>, v: FloatTensor<Self>, flag: FloatTensor<Self>,
+        lr: f32, beta1: f32, beta2: f32, eps: f32, decay: f32, bc1: f32, bc2: f32, max_norm: f32, grad_scale: f32,
+    ) -> (FloatTensor<Self>, FloatTensor<Self>, FloatTensor<Self>, FloatTensor<Self>, FloatTensor<Self>) {
+        kernel::adamw_step(p, g, m, v, flag, lr, beta1, beta2, eps, decay, bc1, bc2, max_norm, grad_scale, true)
     }
 
     fn batch_norm_act_backward(
         x: FloatTensor<Self>, gamma: FloatTensor<Self>, beta: FloatTensor<Self>, stats: FloatTensor<Self>, grad: FloatTensor<Self>,
         eps: f32, act: bool,
     ) -> (FloatTensor<Self>, FloatTensor<Self>) {
-        kernel::batch_norm_act_backward(x, gamma, beta, stats, grad, eps, act)
+        kernel::batch_norm_act_backward(x, gamma, beta, stats, grad, None, eps, act)
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    fn batch_norm_act_backward2(
+        x: FloatTensor<Self>, gamma: FloatTensor<Self>, beta: FloatTensor<Self>, stats: FloatTensor<Self>, grad: FloatTensor<Self>,
+        grad2: FloatTensor<Self>, eps: f32, act: bool,
+    ) -> (FloatTensor<Self>, FloatTensor<Self>) {
+        kernel::batch_norm_act_backward(x, gamma, beta, stats, grad, Some(grad2), eps, act)
     }
 
     #[allow(clippy::too_many_arguments)]
@@ -170,6 +227,19 @@ impl<B: Backend + YoloKernels, C: CheckpointStrategy> YoloKernels for Autodiff<B
         (FloatTensor::<Self>::new(p), FloatTensor::<Self>::new(m), FloatTensor::<Self>::new(v), FloatTensor::<Self>::new(f))
     }
 
+    #[allow(clippy::too_many_arguments)]
+    fn adamw_step_master(
+        p: FloatTensor<Self>, g: FloatTensor<Self>, m: FloatTensor<Self>, v: FloatTensor<Self>, flag: FloatTensor<Self>,
+        lr: f32, beta1: f32, beta2: f32, eps: f32, decay: f32, bc1: f32, bc2: f32, max_norm: f32, grad_scale: f32,
+    ) -> (FloatTensor<Self>, FloatTensor<Self>, FloatTensor<Self>, FloatTensor<Self>, FloatTensor<Self>) {
+        let (p, m, v, f, c) = B::adamw_step_master(
+            p.into_primitive(), g.into_primitive(), m.into_primitive(), v.into_primitive(), flag.into_primitive(),
+            lr, beta1, beta2, eps, decay, bc1, bc2, max_norm, grad_scale,
+        );
+        let w = FloatTensor::<Self>::new;
+        (w(p), w(m), w(v), w(f), w(c))
+    }
+
     fn batch_norm_act_backward(
         x: FloatTensor<Self>, gamma: FloatTensor<Self>, beta: FloatTensor<Self>, stats: FloatTensor<Self>, grad: FloatTensor<Self>,
         eps: f32, act: bool,
@@ -177,6 +247,18 @@ impl<B: Backend + YoloKernels, C: CheckpointStrategy> YoloKernels for Autodiff<B
         // Only called from backward passes, which are not differentiated again: run on the primitives, untracked.
         let (dx, red) = B::batch_norm_act_backward(
             x.into_primitive(), gamma.into_primitive(), beta.into_primitive(), stats.into_primitive(), grad.into_primitive(), eps, act,
+        );
+        (FloatTensor::<Self>::new(dx), FloatTensor::<Self>::new(red))
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    fn batch_norm_act_backward2(
+        x: FloatTensor<Self>, gamma: FloatTensor<Self>, beta: FloatTensor<Self>, stats: FloatTensor<Self>, grad: FloatTensor<Self>,
+        grad2: FloatTensor<Self>, eps: f32, act: bool,
+    ) -> (FloatTensor<Self>, FloatTensor<Self>) {
+        let (dx, red) = B::batch_norm_act_backward2(
+            x.into_primitive(), gamma.into_primitive(), beta.into_primitive(), stats.into_primitive(), grad.into_primitive(),
+            grad2.into_primitive(), eps, act,
         );
         (FloatTensor::<Self>::new(dx), FloatTensor::<Self>::new(red))
     }
@@ -198,10 +280,17 @@ impl<B: Backend + YoloKernels, C: CheckpointStrategy> YoloKernels for Autodiff<B
 
             fn backward(self, ops: Ops<Self::State, 3>, grads: &mut Gradients, _checkpointer: &mut Checkpointer) {
                 let [node_x, node_g, node_b] = ops.parents;
-                let g = grads.consume::<B>(&ops.node);
+                // The activation may feed several ops (e.g. a concat and the next block): the gradient parts come
+                // unsummed (local burn-autodiff patch) and the first two are added inside the kernels.
+                let mut parts = grads.consume_parts::<B>(&ops.node).into_iter();
+                let g = parts.next().expect("at least one gradient");
+                let g2 = parts.reduce(|a, b| B::float_add(a, b));
                 let (x, gamma, beta, stats) = ops.state;
                 let c = x.shape()[1];
-                let (dx, red) = B::batch_norm_act_backward(x, gamma, beta, stats, g, self.eps, self.act);
+                let (dx, red) = match g2 {
+                    Some(g2) => B::batch_norm_act_backward2(x, gamma, beta, stats, g, g2, self.eps, self.act),
+                    None => B::batch_norm_act_backward(x, gamma, beta, stats, g, self.eps, self.act),
+                };
 
                 if let Some(node) = node_x {
                     grads.register::<B>(node.id, dx);

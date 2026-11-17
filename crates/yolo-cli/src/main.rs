@@ -339,6 +339,10 @@ fn bench(model: &str, imgsz: usize, batch: usize, iters: usize, classes: usize, 
     if train {
         let device = Device::vulkan(Default::default()).autodiff();
         let mut yolo = Yolo::new(cfg, &device);
+        if yolo_core::blocks::amp_enabled() {
+            // f16 conv weights; the optimiser keeps the f32 masters
+            yolo.net = yolo_core::blocks::amp_weights(yolo.net, true);
+        }
         // mixed precision: a fixed loss scale (training uses a dynamic one)
         let scale = if yolo_core::blocks::amp_enabled() { 1024.0 } else { 1.0 };
         let mut optim = if yolo_kernels::optim::fused_optimizer_enabled() {

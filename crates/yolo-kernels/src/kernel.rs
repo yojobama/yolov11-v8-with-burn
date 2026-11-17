@@ -345,11 +345,23 @@ fn act_grad<F: Float>(g: F, z: F, #[comptime] act: bool) -> F {
     }
 }
 
+/// The upstream gradient at `i`: `grad[i]`, plus `grad2[i]` when the gradient arrived in two parts (two consumers
+/// of the activation), which saves the separate accumulation kernel.
+#[cube]
+fn read_grad<A: Float, F: Float>(grad: &LinearView<'_, A>, grad2: &LinearView<'_, A>, i: usize, #[comptime] two: bool) -> F {
+    let mut g = F::cast_from(grad.read(i));
+    if two {
+        g += F::cast_from(grad2.read(i));
+    }
+    g
+}
+
 /// Stage 1 of the backward reductions: per channel partial sums of `dz` and `dz * xhat`, into `[2, C, P]`.
 #[cube(launch_unchecked, address_type = "dynamic")]
 fn bn_silu_bwd_partial<A: Float, F: Float>(
     x: LinearView<'_, A>,
     grad: LinearView<'_, A>,
+    grad2: LinearView<'_, A>,
     gamma: LinearView<'_, F>,
     beta: LinearView<'_, F>,
     stats: LinearView<'_, F>,
@@ -362,6 +374,7 @@ fn bn_silu_bwd_partial<A: Float, F: Float>(
     p: u32,
     eps: f32,
     #[comptime] act: bool,
+    #[comptime] two: bool,
     #[define(A, F)] _dtypes: [ElemType; 2],
 ) {
     let t = ABSOLUTE_POS;
@@ -390,8 +403,9 @@ fn bn_silu_bwd_partial<A: Float, F: Float>(
         let base = ((ni * channels * hw) as usize) + c * (sc as usize);
         let mut k = u;
         while k < hw_u {
-            let xhat = (F::cast_from(x.read(base + k * (sk as usize))) - mean) * invstd;
-            let dz = act_grad::<F>(F::cast_from(grad.read(base + k * (sk as usize))), xhat * g_c + b_c, act);
+            let i = base + k * (sk as usize);
+            let xhat = (F::cast_from(x.read(i)) - mean) * invstd;
+            let dz = act_grad::<F>(read_grad::<A, F>(&grad, &grad2, i, two), xhat * g_c + b_c, act);
             sum_dz += dz;
             sum_dz_xhat += dz * xhat;
             k += p as usize;
@@ -437,6 +451,7 @@ fn bn_silu_bwd_final<F: Float>(
 fn bn_silu_bwd_dx<A: Float, F: Float>(
     x: LinearView<'_, A>,
     grad: LinearView<'_, A>,
+    grad2: LinearView<'_, A>,
     gamma: LinearView<'_, F>,
     beta: LinearView<'_, F>,
     stats: LinearView<'_, F>,
@@ -447,6 +462,7 @@ fn bn_silu_bwd_dx<A: Float, F: Float>(
     m: u32,
     eps: f32,
     #[comptime] act: bool,
+    #[comptime] two: bool,
     #[define(A, F)] _dtypes: [ElemType; 2],
 ) {
     if !dx.is_in_bounds(ABSOLUTE_POS) {
@@ -457,7 +473,7 @@ fn bn_silu_bwd_dx<A: Float, F: Float>(
     let invstd = F::new(1.0) / F::sqrt(stats.read(channels as usize + c) + F::cast_from(eps));
     let g_c = gamma.read(c);
     let xhat = (F::cast_from(x.read(ABSOLUTE_POS)) - mean) * invstd;
-    let dz = act_grad::<F>(F::cast_from(grad.read(ABSOLUTE_POS)), xhat * g_c + beta.read(c), act);
+    let dz = act_grad::<F>(read_grad::<A, F>(&grad, &grad2, ABSOLUTE_POS, two), xhat * g_c + beta.read(c), act);
     let mf = F::cast_from(m);
     let dgamma = red.read(c);
     let dbeta = red.read(channels as usize + c);
@@ -465,18 +481,22 @@ fn bn_silu_bwd_dx<A: Float, F: Float>(
 }
 
 /// Returns `(dx, red)` with `red` of shape `[2, C]` = `[dgamma; dbeta]` (parameter dtype); `dx` has the dtype of `x`.
+#[allow(clippy::too_many_arguments)]
 pub(crate) fn batch_norm_act_backward(
     x: CubeTensor,
     gamma: CubeTensor,
     beta: CubeTensor,
     stats: CubeTensor,
     grad: CubeTensor,
+    grad2: Option<CubeTensor>,
     eps: f32,
     act: bool,
 ) -> (CubeTensor, CubeTensor) {
     let (x, nhwc) = plain_layout(x);
-    let grad = if grad.dtype != x.dtype { burn_cubecl::kernel::cast(grad, x.dtype) } else { grad };
-    let grad = in_layout(grad, nhwc);
+    let prep = |g: CubeTensor| in_layout(if g.dtype != x.dtype { burn_cubecl::kernel::cast(g, x.dtype) } else { g }, nhwc);
+    let grad = prep(grad);
+    let two = grad2.is_some();
+    let grad2 = grad2.map(prep).unwrap_or_else(|| grad.clone());
     let (gamma, beta, stats) = (into_contiguous(gamma), into_contiguous(beta), into_contiguous(stats));
     let shape = if nhwc { burn_cubecl::ops::permute_nhwc_to_nchw_shape(x.shape()) } else { x.shape() };
     let (n, channels, hw) = (shape[0], shape[1], shape[2] * shape[3]);
@@ -504,14 +524,15 @@ pub(crate) fn batch_norm_act_backward(
     unsafe {
         bn_silu_bwd_partial::launch_unchecked(
             &client, cc1, cd1,
-            addr(&[&x, &grad, &partial]),
+            addr(&[&x, &grad, &grad2, &partial]),
             x.clone().into_linear_view(),
             grad.clone().into_linear_view(),
+            grad2.clone().into_linear_view(),
             gamma.clone().into_linear_view(),
             beta.clone().into_linear_view(),
             stats.clone().into_linear_view(),
             partial.clone().into_linear_view(),
-            n as u32, channels as u32, hw as u32, sc, sk, p as u32, eps, act,
+            n as u32, channels as u32, hw as u32, sc, sk, p as u32, eps, act, two,
             dts,
         );
         bn_silu_bwd_final::launch_unchecked(
@@ -524,15 +545,16 @@ pub(crate) fn batch_norm_act_backward(
         );
         bn_silu_bwd_dx::launch_unchecked(
             &client, cc3, cd3,
-            addr(&[&x, &grad, &dx_buf]),
+            addr(&[&x, &grad, &grad2, &dx_buf]),
             x.into_linear_view(),
             grad.into_linear_view(),
+            grad2.into_linear_view(),
             gamma.into_linear_view(),
             beta.into_linear_view(),
             stats.into_linear_view(),
             red.clone().into_linear_view(),
             dx_buf.into_linear_view(),
-            hw_e, channels as u32, (n * hw) as u32, eps, act,
+            hw_e, channels as u32, (n * hw) as u32, eps, act, two,
             dts,
         );
     }
@@ -544,24 +566,28 @@ pub(crate) fn batch_norm_act_backward(
 // ---------------------------------------------------------------------------------------------
 
 /// Update of element `i`: `m = b1*m + (1-b1)*g`, `v = b2*v + (1-b2)*g^2`, `p = p*(1-decay) - lr * (m/bc1) / (sqrt(v/bc2) + eps)`
-/// with `g = grad[i] * coef`; if `!ok` (non-finite gradient norm) the state is copied through unchanged.
+/// with `g = grad[i] * coef`; if `!ok` (non-finite gradient norm) the state is copied through unchanged. With `copy`,
+/// the new parameter is also written to `p_copy` in the gradient dtype (the f16 working copy of an f32 master weight).
 #[cube]
 #[allow(clippy::too_many_arguments)]
-fn adamw_apply<F: Float>(
+fn adamw_apply<F: Float, G: Float>(
     i: usize,
     p: &LinearView<'_, F>,
-    g: &LinearView<'_, F>,
+    g: &LinearView<'_, G>,
     m: &LinearView<'_, F>,
     v: &LinearView<'_, F>,
     p_out: &mut LinearViewMut<'_, F>,
     m_out: &mut LinearViewMut<'_, F>,
     v_out: &mut LinearViewMut<'_, F>,
+    p_copy: &mut LinearViewMut<'_, G>,
     coef: F,
     ok: bool,
     h: &AdamwHyper,
+    #[comptime] copy: bool,
 ) {
+    let mut p_new = p.read(i);
     if ok {
-        let grad = g.read(i) * coef;
+        let grad = F::cast_from(g.read(i)) * coef;
         let b1 = F::cast_from(h.beta1);
         let b2 = F::cast_from(h.beta2);
         let m_new = m.read(i) * b1 + grad * (F::new(1.0) - b1);
@@ -569,13 +595,16 @@ fn adamw_apply<F: Float>(
         let m_hat = m_new / F::cast_from(h.bc1);
         let v_hat = v_new / F::cast_from(h.bc2);
         let delta = m_hat / (F::sqrt(v_hat) + F::cast_from(h.eps));
-        p_out.write(i, p.read(i) * (F::new(1.0) - F::cast_from(h.decay)) - delta * F::cast_from(h.lr));
+        p_new = p_new * (F::new(1.0) - F::cast_from(h.decay)) - delta * F::cast_from(h.lr);
         m_out.write(i, m_new);
         v_out.write(i, v_new);
     } else {
-        p_out.write(i, p.read(i));
         m_out.write(i, m.read(i));
         v_out.write(i, v.read(i));
+    }
+    p_out.write(i, p_new);
+    if copy {
+        p_copy.write(i, G::cast_from(p_new));
     }
 }
 
@@ -613,21 +642,23 @@ fn adamw_coef<F: Float>(ss_raw: F, grad_scale: f32, max_norm: f32) -> F {
 /// One AdamW step for a whole parameter tensor (matching Burn's `AdamW`), after the per-cube sums of squares in
 /// `norm_partial` (when `use_norm`). Thread 0 writes `flag_out = flag_in + (gradient non-finite)`.
 #[cube(launch_unchecked, address_type = "dynamic")]
-fn adamw_kernel<F: Float>(
+fn adamw_kernel<F: Float, G: Float>(
     p: LinearView<'_, F>,
-    g: LinearView<'_, F>,
+    g: LinearView<'_, G>,
     m: LinearView<'_, F>,
     v: LinearView<'_, F>,
     mut p_out: LinearViewMut<'_, F>,
     mut m_out: LinearViewMut<'_, F>,
     mut v_out: LinearViewMut<'_, F>,
+    mut p_copy: LinearViewMut<'_, G>,
     norm_partial: LinearView<'_, F>,
     n_partial: u32,
     flag_in: LinearView<'_, F>,
     mut flag_out: LinearViewMut<'_, F>,
     h: AdamwHyper,
     #[comptime] use_norm: bool,
-    #[define(F)] _dtype: ElemType,
+    #[comptime] copy: bool,
+    #[define(F, G)] _dtypes: [ElemType; 2],
 ) {
     if !p_out.is_in_bounds(ABSOLUTE_POS) {
         terminate!();
@@ -650,25 +681,27 @@ fn adamw_kernel<F: Float>(
         }
         flag_out.write(0, f);
     }
-    adamw_apply::<F>(ABSOLUTE_POS, &p, &g, &m, &v, &mut p_out, &mut m_out, &mut v_out, coef, ok, &h);
+    adamw_apply::<F, G>(ABSOLUTE_POS, &p, &g, &m, &v, &mut p_out, &mut m_out, &mut v_out, &mut p_copy, coef, ok, &h, copy);
 }
 
 /// Small tensors (at most `SMALL_ADAMW` elements): sum of squares and update in one workgroup, one launch.
 #[cube(launch_unchecked, address_type = "dynamic")]
-fn adamw_small_kernel<F: Float>(
+fn adamw_small_kernel<F: Float, G: Float>(
     p: LinearView<'_, F>,
-    g: LinearView<'_, F>,
+    g: LinearView<'_, G>,
     m: LinearView<'_, F>,
     v: LinearView<'_, F>,
     mut p_out: LinearViewMut<'_, F>,
     mut m_out: LinearViewMut<'_, F>,
     mut v_out: LinearViewMut<'_, F>,
+    mut p_copy: LinearViewMut<'_, G>,
     n: u32,
     flag_in: LinearView<'_, F>,
     mut flag_out: LinearViewMut<'_, F>,
     h: AdamwHyper,
     #[comptime] use_norm: bool,
-    #[define(F)] _dtype: ElemType,
+    #[comptime] copy: bool,
+    #[define(F, G)] _dtypes: [ElemType; 2],
 ) {
     let mut ss = F::new(0.0);
     if use_norm {
@@ -676,7 +709,7 @@ fn adamw_small_kernel<F: Float>(
         let mut s = F::new(0.0);
         let mut i = UNIT_POS as usize;
         while i < n as usize {
-            let x = g.read(i);
+            let x = F::cast_from(g.read(i));
             s += x * x;
             i += SUMSQ_CUBE;
         }
@@ -704,7 +737,7 @@ fn adamw_small_kernel<F: Float>(
     }
     let mut i = UNIT_POS as usize;
     while i < n as usize {
-        adamw_apply::<F>(i, &p, &g, &m, &v, &mut p_out, &mut m_out, &mut v_out, coef, ok, &h);
+        adamw_apply::<F, G>(i, &p, &g, &m, &v, &mut p_out, &mut m_out, &mut v_out, &mut p_copy, coef, ok, &h, copy);
         i += SUMSQ_CUBE;
     }
 }
@@ -712,7 +745,9 @@ fn adamw_small_kernel<F: Float>(
 /// Tensors up to this many elements are updated by a single workgroup in one launch.
 const SMALL_ADAMW: usize = 16384;
 
-/// Returns `(param, m, v, flag)`; see [`adamw_kernel`].
+/// Returns `(param, m, v, flag, copy)`; see [`adamw_kernel`]. `p`, `m`, `v` and `flag` share one dtype (f32); `g`
+/// may differ (f16 gradient of an f16 working copy). With `copy`, the last output is the updated parameter in the
+/// gradient dtype; otherwise it is the updated parameter itself.
 #[allow(clippy::too_many_arguments)]
 pub(crate) fn adamw_step(
     p: CubeTensor,
@@ -729,35 +764,41 @@ pub(crate) fn adamw_step(
     bc2: f32,
     max_norm: f32,
     grad_scale: f32,
-) -> (CubeTensor, CubeTensor, CubeTensor, CubeTensor) {
+    copy: bool,
+) -> (CubeTensor, CubeTensor, CubeTensor, CubeTensor, CubeTensor) {
     let (p, g, m, v, flag) = (into_contiguous(p), into_contiguous(g), into_contiguous(m), into_contiguous(v), into_contiguous(flag));
     let shape = p.shape();
     let client = p.client.clone();
-    let dtype = p.dtype;
+    let (dtype, gdt) = (p.dtype, g.dtype);
     let alloc = |s: burn::tensor::Shape| empty_device_dtype(client.clone(), p.device.clone(), s, dtype);
     let (p_out, m_out, v_out) = (alloc(shape.clone()), alloc(shape.clone()), alloc(shape.clone()));
+    // without `copy` the copy output is a never-written one-element placeholder
+    let p_copy = empty_device_dtype(client.clone(), p.device.clone(), if copy { shape.clone() } else { burn::tensor::Shape::new([1]) }, gdt);
     let n = shape.num_elements();
+    let ret = |p_out: CubeTensor, m, v, f, p_copy: CubeTensor| if copy { (p_out, m, v, f, p_copy) } else { (p_out.clone(), m, v, f, p_out) };
     if n == 0 {
-        return (p_out, m_out, v_out, flag);
+        return ret(p_out, m_out, v_out, flag, p_copy);
     }
     let flag_out = alloc(burn::tensor::Shape::new([1]));
     let h = AdamwHyperLaunch::new(lr, beta1, beta2, eps, decay, bc1, bc2, grad_scale, max_norm);
     // the gradient norm is needed for clipping and for the overflow check of a scaled loss
     let use_norm = max_norm > 0.0 || grad_scale != 1.0;
     let address = [&p, &g, &m, &v, &p_out].iter().map(|t| t.required_address_type()).max().unwrap_or_default();
+    let dts = [dtype_to_storage_type(dtype), dtype_to_storage_type(gdt)];
     if n <= SMALL_ADAMW {
         unsafe {
             adamw_small_kernel::launch_unchecked(
                 &client, CubeCount::Static(1, 1, 1), CubeDim::new_1d(SUMSQ_CUBE as u32), address,
                 p.into_linear_view(), g.into_linear_view(), m.into_linear_view(), v.into_linear_view(),
                 p_out.clone().into_linear_view(), m_out.clone().into_linear_view(), v_out.clone().into_linear_view(),
+                p_copy.clone().into_linear_view(),
                 n as u32,
                 flag.into_linear_view(), flag_out.clone().into_linear_view(),
-                h, use_norm,
-                dtype_to_storage_type(dtype),
+                h, use_norm, copy,
+                dts,
             );
         }
-        return (p_out, m_out, v_out, flag_out);
+        return ret(p_out, m_out, v_out, flag_out, p_copy);
     }
     let cd = CubeDim::new(&client, n);
     let cc = calculate_cube_count_elemwise(&client, n, cd);
@@ -773,7 +814,7 @@ pub(crate) fn adamw_step(
                 g.clone().into_linear_view(),
                 partial.clone().into_linear_view(),
                 n as u32, (n_partial * SUMSQ_CUBE) as u32,
-                dtype_to_storage_type(dtype),
+                [dtype_to_storage_type(gdt), dtype_to_storage_type(dtype)],
             );
         }
     }
@@ -782,15 +823,15 @@ pub(crate) fn adamw_step(
             &client, cc, cd, address,
             p.into_linear_view(), g.into_linear_view(), m.into_linear_view(), v.into_linear_view(),
             p_out.clone().into_linear_view(), m_out.clone().into_linear_view(), v_out.clone().into_linear_view(),
+            p_copy.clone().into_linear_view(),
             partial.into_linear_view(), n_partial as u32,
             flag.into_linear_view(), flag_out.clone().into_linear_view(),
-            h, use_norm,
-            dtype_to_storage_type(dtype),
+            h, use_norm, copy,
+            dts,
         );
     }
-    (p_out, m_out, v_out, flag_out)
+    ret(p_out, m_out, v_out, flag_out, p_copy)
 }
-
 
 /// Stage 1 of a per-channel sum over N, H, W of an NCHW tensor: thread (channel, split) writes a partial sum.
 #[cube(launch_unchecked, address_type = "dynamic")]
@@ -900,18 +941,18 @@ const SUMSQ_CUBE: usize = 256;
 
 /// Per-cube sum of squares of `g` (grid-stride loop, then a shared-memory tree within the cube) into `partial[cube]`.
 #[cube(launch_unchecked, address_type = "dynamic")]
-fn sumsq_partial<F: Float>(
-    g: LinearView<'_, F>,
+fn sumsq_partial<G: Float, F: Float>(
+    g: LinearView<'_, G>,
     mut partial: LinearViewMut<'_, F>,
     n: u32,
     total_threads: u32,
-    #[define(F)] _dtype: ElemType,
+    #[define(G, F)] _dtypes: [ElemType; 2],
 ) {
     let mut sm = Shared::<[F]>::new_slice(SUMSQ_CUBE);
     let mut s = F::new(0.0);
     let mut i = ABSOLUTE_POS;
     while i < n as usize {
-        let v = g.read(i);
+        let v = F::cast_from(g.read(i));
         s += v * v;
         i += total_threads as usize;
     }

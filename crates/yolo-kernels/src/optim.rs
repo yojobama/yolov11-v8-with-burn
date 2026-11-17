@@ -4,7 +4,7 @@
 
 use burn::backend::Dispatch;
 use burn::grad_clipping::GradientClippingConfig;
-use burn::optim::{AdamWState, AdaptiveMomentumState, ModuleOptimizer, Optimizer};
+use burn::optim::{AdaptiveMomentumState, ModuleOptimizer, Optimizer, RecordState, StateSink, StateSource, join_path};
 use burn::tensor::{Device, Tensor};
 use std::sync::{Arc, Mutex};
 use std::sync::atomic::{AtomicU32, Ordering};
@@ -36,6 +36,30 @@ impl LossScale {
     /// those steps to finish.
     pub fn take_overflow(&self) -> Option<Tensor<1>> {
         self.overflow.lock().unwrap().take()
+    }
+}
+
+/// [`FusedAdamW`] state of one parameter: Burn's AdamW moments, plus the f32 master weight when the model holds the
+/// parameter in f16 (mixed precision); the model's f16 copy is then rewritten from the master after every step.
+#[derive(Clone)]
+pub struct FusedAdamWState<const D: usize> {
+    pub momentum: AdaptiveMomentumState<D>,
+    pub master: Option<Tensor<D>>,
+}
+
+// (Burn's `RecordState` derive only works inside burn-optim.) Same layout as `AdamWState`, plus `master`.
+impl<const D: usize> RecordState for FusedAdamWState<D> {
+    fn state_flatten(&self, prefix: &str, out: &mut StateSink) {
+        self.momentum.state_flatten(&join_path(prefix, "momentum"), out);
+        if let Some(m) = &self.master {
+            out.push_tensor(prefix, "master", m.to_data());
+        }
+    }
+
+    fn state_unflatten(prefix: &str, src: &mut StateSource, device: &Device) -> Option<Self> {
+        let momentum = AdaptiveMomentumState::state_unflatten(&join_path(prefix, "momentum"), src, device)?;
+        let master = src.take_tensor(prefix, "master").map(|d| Tensor::from_data(d, device));
+        Some(Self { momentum, master })
     }
 }
 
@@ -89,13 +113,13 @@ impl FusedAdamW {
 }
 
 impl Optimizer for FusedAdamW {
-    type State<const D: usize> = AdamWState<D>;
+    type State<const D: usize> = FusedAdamWState<D>;
 
     fn step<const D: usize>(&self, lr: f64, tensor: Tensor<D>, grad: Tensor<D>, state: Option<Self::State<D>>) -> (Tensor<D>, Option<Self::State<D>>) {
         let device = grad.device();
-        let (m, v, time) = match state {
-            Some(s) => (s.momentum.moment_1, s.momentum.moment_2, s.momentum.time + 1),
-            None => (Tensor::zeros(grad.shape(), &device), Tensor::zeros(grad.shape(), &device), 1),
+        let (m, v, time, master) = match state {
+            Some(s) => (s.momentum.moment_1, s.momentum.moment_2, s.momentum.time + 1, s.master),
+            None => (Tensor::zeros(grad.shape(), &device), Tensor::zeros(grad.shape(), &device), 1, None),
         };
         let t = time as i32;
         let bc1 = 1f32 - self.beta_1.powi(t);
@@ -104,17 +128,31 @@ impl Optimizer for FusedAdamW {
         let grad_scale = 1.0 / self.loss_scale.scale();
         let mut slot = self.loss_scale.overflow.lock().unwrap();
         let flag = slot.take().unwrap_or_else(|| Tensor::zeros([1], &device));
-        let (p, m, v, flag) = <Dispatch as YoloKernels>::adamw_step(
-            tensor.into_dispatch(), grad.into_dispatch(), m.into_dispatch(), v.into_dispatch(), flag.into_dispatch(),
-            lr as f32, self.beta_1, self.beta_2, self.epsilon, decay, bc1, bc2, self.max_norm, grad_scale,
-        );
+        let half = tensor.dtype() != burn::tensor::DType::F32;
+        let (p, m, v, flag, master) = if half {
+            // f16 model weight: update the f32 master (created from the weight on the first step) and rewrite the copy
+            let master = master.unwrap_or_else(|| tensor.cast(burn::tensor::FloatDType::F32));
+            let (master, m, v, flag, copy) = <Dispatch as YoloKernels>::adamw_step_master(
+                master.into_dispatch(), grad.into_dispatch(), m.into_dispatch(), v.into_dispatch(), flag.into_dispatch(),
+                lr as f32, self.beta_1, self.beta_2, self.epsilon, decay, bc1, bc2, self.max_norm, grad_scale,
+            );
+            (copy, m, v, flag, Some(Tensor::from_dispatch(master)))
+        } else {
+            let (p, m, v, flag) = <Dispatch as YoloKernels>::adamw_step(
+                tensor.into_dispatch(), grad.into_dispatch(), m.into_dispatch(), v.into_dispatch(), flag.into_dispatch(),
+                lr as f32, self.beta_1, self.beta_2, self.epsilon, decay, bc1, bc2, self.max_norm, grad_scale,
+            );
+            (p, m, v, flag, None)
+        };
         *slot = Some(Tensor::from_dispatch(flag));
         let (p, m, v) = (Tensor::from_dispatch(p), Tensor::from_dispatch(m), Tensor::from_dispatch(v));
-        (p, Some(AdamWState { momentum: AdaptiveMomentumState { time, moment_1: m, moment_2: v, max_moment_2: None } }))
+        let momentum = AdaptiveMomentumState { time, moment_1: m, moment_2: v, max_moment_2: None };
+        (p, Some(FusedAdamWState { momentum, master }))
     }
 
     fn to_device<const D: usize>(mut state: Self::State<D>, device: &Device) -> Self::State<D> {
         state.momentum = state.momentum.to_device(device);
+        state.master = state.master.map(|t| t.to_device(device));
         state
     }
 }
