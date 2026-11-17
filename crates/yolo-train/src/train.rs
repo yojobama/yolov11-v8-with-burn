@@ -105,8 +105,15 @@ pub fn train(cfg: &TrainConfig) -> Result<TrainSummary> {
         load_weights(&mut yolo, w)?;
     }
     let clip = Some(GradientClippingConfig::Norm(10.0));
+    // Mixed precision (YOLO_AMP): dynamic loss scaling like PyTorch's GradScaler (halve on overflow, double after
+    // `growth_interval` clean steps). Overflowing tensors are left unchanged by the fused AdamW.
+    let amp = yolo_core::blocks::amp_enabled();
+    let env_f = |k: &str, d: f64| std::env::var(k).ok().and_then(|v| v.parse().ok()).unwrap_or(d);
+    let scaler = yolo_kernels::optim::LossScale::new(if amp { env_f("YOLO_LOSS_SCALE", 65536.0) as f32 } else { 1.0 });
+    let growth_interval = env_f("YOLO_LOSS_SCALE_GROWTH", 2000.0) as usize;
+    let (mut clean_steps, mut overflow_steps) = (0usize, 0usize);
     let mut optim = if yolo_kernels::optim::fused_optimizer_enabled() {
-        yolo_kernels::optim::FusedAdamW::default().with_weight_decay(cfg.weight_decay as f32).init(clip)
+        yolo_kernels::optim::FusedAdamW::default().with_weight_decay(cfg.weight_decay as f32).with_loss_scale(scaler.clone()).init(clip)
     } else {
         AdamWConfig::new().with_weight_decay(cfg.weight_decay as f32).with_grad_clipping(clip).init()
     };
@@ -176,7 +183,23 @@ pub fn train(cfg: &TrainConfig) -> Result<TrainSummary> {
                 sums[k] += vals[k];
             }
             n += 1;
+            if amp {
+                // the previous step's overflow count; it finished before this forward pass could (its weights)
+                if let Some(f) = scaler.take_overflow() {
+                    if f.into_scalar::<f32>() > 0.0 {
+                        scaler.set_scale((scaler.scale() * 0.5).max(1.0));
+                        (clean_steps, overflow_steps) = (0, overflow_steps + 1);
+                    } else {
+                        clean_steps += 1;
+                        if clean_steps >= growth_interval {
+                            scaler.set_scale((scaler.scale() * 2.0).min(16_777_216.0));
+                            clean_steps = 0;
+                        }
+                    }
+                }
+            }
             lap(2, &mut tacc, &mut cacc);
+            let loss = if amp { loss.mul_scalar(scaler.scale()) } else { loss };
             let grads = GradientsParams::from_grads(loss.backward(), &yolo.net);
             yolo.net = optim.step(lr_now, yolo.net, grads);
             lap(3, &mut tacc, &mut cacc);
@@ -209,8 +232,9 @@ pub fn train(cfg: &TrainConfig) -> Result<TrainSummary> {
             metrics = Some(evaluate(&eval_net, val_ds.clone(), cfg.imgsz, cfg.batch, cfg.workers, &inner)?);
         }
         let (m50, m5095) = metrics.as_ref().map(|m| (m.map50, m.map50_95)).unwrap_or((f64::NAN, f64::NAN));
+        let amp_note = if amp { format!(" [loss scale {}, {} overflow steps]", scaler.scale(), overflow_steps) } else { String::new() };
         println!(
-            "epoch {:>3}/{} box {:.3} cls {:.3} dfl {:.3} lr {:.2e} mAP50 {:.3} mAP50-95 {:.3} ({:.1}s)",
+            "epoch {:>3}/{} box {:.3} cls {:.3} dfl {:.3} lr {:.2e} mAP50 {:.3} mAP50-95 {:.3} ({:.1}s){amp_note}",
             epoch + 1, cfg.epochs, avg[0], avg[1], avg[2], lr, m50, m5095, t0.elapsed().as_secs_f32()
         );
         writeln!(log, "{},{},{},{},{},{},{}", epoch + 1, avg[0], avg[1], avg[2], lr, m50, m5095)?;

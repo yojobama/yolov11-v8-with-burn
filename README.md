@@ -163,7 +163,7 @@ Winograd) would have to beat CubeCL's tuned kernels on every shape and is not at
 `cargo clippy -D warnings`, `cargo nextest`, `cargo llvm-cov`, `cargo deny` (`deny.toml`), criterion
 (`cargo bench -p yolo-eval`), valgrind/callgrind, Miri and the AddressSanitizer/ThreadSanitizer (nightly).
 
-### Experiment: f16 convolutions with built-in loss scaling (`YOLO_MIXED_CONV=1`, off by default)
+### Experiment: f16 convolutions with built-in loss scaling (`YOLO_MIXED_CONV=1`; removed in round 6, replaced by `YOLO_AMP`)
 
 Training-time convolutions can run in f16 while everything else (BatchNorm, SiLU, loss, optimiser, master weights)
 stays f32. `ConvBlock::mixed_conv` divides the activation and the weight by 32 each, casts both to f16, convolves,
@@ -313,3 +313,66 @@ the CubeCL kernel profile, matmul/conv kernels are 61 % of GPU time; 938 of 1430
 Kept: `YOLO_BENCH_SYNC_EVERY`, and a separate CubeCL environment (`target/environment/default-f32stage-f16.db`) when
 `CUBEK_F32_STAGE` is set. The persisted autotune keys do not record the stage precision, so a shared database made
 non-`train` commands reuse kernel choices tuned for f32 (f16 bench with stored results: 90.8 -> 81.5 ms).
+
+### Round 6: f16 activations (`YOLO_AMP=1`), and fewer small kernels
+
+**Mixed precision (`YOLO_AMP=1`, opt-in).** Under AMP, training stores and convolves activations in f16. The image is
+cast once at the input. Conv weights are cast per step from the f32 master copy, and the GEMMs accumulate in f32.
+
+What stays f32:
+- BatchNorm statistics and parameters, read and written by the fused kernels;
+- grouped (depthwise) convolutions, because Burn's direct f16 kernels for them are several times slower;
+- the attention softmax;
+- the head outputs, the loss and the optimiser.
+
+The loss is scaled dynamically, like PyTorch's `GradScaler`:
+- Start at 65536 (`YOLO_LOSS_SCALE`). Halve the scale on overflow; double it after 2000 clean steps
+  (`YOLO_LOSS_SCALE_GROWTH`).
+- The fused AdamW multiplies gradients by 1/scale before clipping, and leaves a tensor unchanged if its gradient
+  norm is not finite.
+- AdamW also chains a device-side overflow count through a step's update kernels. The training loop reads it one step
+  late, after the next loss readback, so detection adds no extra sync.
+- Unlike `GradScaler`, an overflowing step is skipped per tensor rather than as a whole step.
+
+AMP runs use their own autotune database.
+
+Tests: `tests/fused.rs::bn_f16_activations_with_and_without_silu` and `tests/adamw.rs`, which cover unscaling with and
+without clipping, non-finite gradients and the overflow count.
+
+| `bench --train`, b8, 640 px, `CUBEK_F32_STAGE=f16`, fresh autotune | f32 activations | `YOLO_AMP=1` |
+|---|---|---|
+| YOLOv8n | 69.7 ms | 63.9 ms (-8 %) |
+| YOLO11n | 73.9 ms | 85.4 ms (+16 %) |
+
+AMP helps YOLOv8n but not YOLO11n, whose narrow layers get slower f16 GEMM choices from autotune (matmul time
+36.5 -> 42.9 ms in the kernel profile). Before depthwise convs were kept in f32, YOLO11n under AMP took 116 ms.
+
+Training quality, YOLOv8n, 512-image synthetic set, 640 px, batch 8, 15 epochs:
+
+| Build | mAP50-95 @5 | @10 | @15 | s/epoch |
+|---|---|---|---|---|
+| `CUBEK_F32_STAGE=f16`, this round's kernels | 0.760 | 0.857 | 0.913 | ~5.1 |
+| + `YOLO_AMP=1` | 0.741 | 0.888 | 0.920 | ~4.8 |
+
+The loss scale settled at 4096 after 4 overflow steps in the first epoch. A 5-epoch YOLO11n AMP run also trained
+normally: scale 2048, mAP50-95 0.627.
+
+**Fewer small kernels (all modes).**
+- **BatchNorm running statistics.** The momentum update now happens in the stage-2 statistics kernel. The non-SiLU
+  ConvBlocks (SPPF `cv1`, attention, PSA FFN) also use the fused kernels now, through a compile-time activation flag.
+  Each BatchNorm drops two element-wise launches and about 8 host-side ops.
+- **AdamW.** Tensors of up to 16384 elements get the sum of squares and the update in a single launch from one
+  workgroup. With clipping, sum-of-squares launches go from 183 to 40 per step.
+- **C2f.** Instead of `chunk` followed by `cat([a, b, m1, ...])`, the block concatenates `[y, m1, ...]` and slices only
+  the half its bottlenecks need. This is the same arithmetic (parity tests pass) with one zero-filled gradient
+  buffer, one copy and one add fewer per block.
+
+With them, `bench --train` (f16 stage, fresh autotune) runs at 69.7 ms for YOLOv8n and 73.9 ms for YOLO11n
+(round 4: 78.3 / 82.5 ms). Runs that reuse stored autotune results vary by about ±5 ms, so how much each change
+contributed is not separated.
+
+Not fixed this round:
+- **Gradient accumulation adds** (about 136 launches, 3-4 ms per profiled step) come from Burn's autodiff when one
+  activation feeds two consumers. Fusing them into the BatchNorm backward would mean patching `burn-autodiff`.
+- **Weight casts under AMP** (about 106-170 launches per step, under 1 ms of GPU time) could only go if the optimiser
+  wrote an f16 copy of each weight directly.

@@ -14,23 +14,27 @@ pub fn set_fused_bn(enabled: bool) {
     FUSED_BN.store(enabled, Ordering::Relaxed);
 }
 
-static MIXED_CONV: AtomicBool = AtomicBool::new(false);
+static AMP: AtomicBool = AtomicBool::new(false);
 
-/// Experimental: run training-time convolutions in f16 (weights and activations cast down, result cast back to f32).
-/// Static loss scaling is built into the graph: the input and weight are each divided by `MIX_S` before the f16
-/// conv and the output multiplied by `MIX_S^2` after, so backward gradients are `MIX_S^2` times larger inside f16
-/// (avoiding underflow) and come out exactly unscaled. Only affects autodiff forward passes.
-pub fn set_mixed_conv(enabled: bool) {
-    MIXED_CONV.store(enabled, Ordering::Relaxed);
+/// Mixed-precision training (`YOLO_AMP=1`): activations are stored and convolved in f16 (convolutions accumulate in
+/// f32; BatchNorm statistics, parameters, the loss and the optimiser stay f32). Requires the fused BatchNorm kernels
+/// and a scaled loss (see `yolo_kernels::optim::LossScale`). Only affects forward passes on an autodiff device.
+pub fn set_amp(enabled: bool) {
+    AMP.store(enabled, Ordering::Relaxed);
 }
 
-const MIX_S: f32 = 32.0;
+pub fn amp_enabled() -> bool {
+    AMP.load(Ordering::Relaxed) && FUSED_BN.load(Ordering::Relaxed)
+}
 
-/// Convolutions with fewer input or output channels than this stay in f32 (default 32, set with `YOLO_MIXED_MIN_C`): f16 only
-/// pays off where the matrix units can be fed.
-fn mixed_min_channels() -> usize {
-    static V: std::sync::OnceLock<usize> = std::sync::OnceLock::new();
-    *V.get_or_init(|| std::env::var("YOLO_MIXED_MIN_C").ok().and_then(|v| v.parse().ok()).unwrap_or(32))
+/// Whether a training forward pass starting from `x` runs in mixed precision.
+pub fn amp_active(x: &Tensor<4>) -> bool {
+    amp_enabled() && x.device().is_autodiff()
+}
+
+/// `w` in the dtype of the activation `x` (f16 weights for mixed-precision activations; differentiable cast).
+pub fn match_dtype<const D: usize>(w: Tensor<D>, x: &Tensor<4>) -> Tensor<D> {
+    if x.dtype() != w.dtype() { w.cast(x.dtype()) } else { w }
 }
 
 /// Conv2d (no bias) + BatchNorm + optional SiLU.
@@ -56,42 +60,49 @@ impl ConvBlock {
     }
 
     pub fn forward(&self, x: Tensor<4>) -> Tensor<4> {
-        let y = if MIXED_CONV.load(Ordering::Relaxed) && self.conv.weight.dims()[0].min(self.conv.weight.dims()[1] * self.conv.groups) >= mixed_min_channels() && x.device().is_autodiff() && self.bn.training.is_enabled() {
-            self.mixed_conv(x)
-        } else {
-            self.conv.forward(x)
-        };
-        if self.act && FUSED_BN.load(Ordering::Relaxed) && y.device().is_autodiff() && self.bn.training.is_enabled() {
+        if FUSED_BN.load(Ordering::Relaxed) && x.device().is_autodiff() && self.bn.training.is_enabled() {
+            let y = if x.dtype() == self.conv.weight.dtype() { self.conv.forward(x) } else { self.half_conv(x) };
             return self.fused_train(y);
         }
+        let y = self.conv.forward(x);
         let y = self.bn.forward(y);
         if self.act { silu(y) } else { y }
     }
 
-    fn mixed_conv(&self, x: Tensor<4>) -> Tensor<4> {
+    /// The convolution with the weight cast to the activation dtype (f16 under mixed precision). Grouped
+    /// (depthwise) convolutions have no matrix-unit path and Burn's direct f16 kernels for them are several times
+    /// slower than f32 (YOLO11n step 74 -> 116 ms), so those run in f32 and only their output is f16.
+    fn half_conv(&self, x: Tensor<4>) -> Tensor<4> {
         use burn::tensor::FloatDType;
         use burn::tensor::ops::ConvOptions;
         let c = &self.conv;
-        let PaddingConfig2d::Explicit(pt, pl, _, _) = &c.padding else { return c.forward(x) };
+        let PaddingConfig2d::Explicit(pt, pl, pb, pr) = &c.padding else { panic!("ConvBlock uses explicit padding") };
+        assert!(pt == pb && pl == pr, "asymmetric padding");
         let opts = ConvOptions::new(c.stride, [*pt, *pl], c.dilation, c.groups);
-        let xs = x.mul_scalar(1.0 / MIX_S).cast(FloatDType::F16);
-        let ws = c.weight.val().mul_scalar(1.0 / MIX_S).cast(FloatDType::F16);
-        let z = burn::tensor::module::conv2d(xs, ws, None, opts);
-        z.cast(FloatDType::F32).mul_scalar(MIX_S * MIX_S)
+        if c.groups > 1 {
+            let dt = x.dtype();
+            let y = burn::tensor::module::conv2d(x.cast(FloatDType::F32), c.weight.val(), None, opts);
+            return y.cast(dt);
+        }
+        let w = match_dtype(c.weight.val(), &x);
+        burn::tensor::module::conv2d(x, w, None, opts)
     }
 
-    /// Training-mode BatchNorm + SiLU in two fused kernels, with the same running-statistics update as
-    /// `BatchNorm::forward`.
+    /// Training-mode BatchNorm (+ SiLU) in fused kernels, including the running-statistics update of
+    /// `BatchNorm::forward`. The output keeps the dtype of `y`.
     fn fused_train(&self, y: Tensor<4>) -> Tensor<4> {
         let bn = &self.bn;
-        let [c] = bn.gamma.dims();
-        let (out, stats) = yolo_kernels::batch_norm_silu_train(y, bn.gamma.val(), bn.beta.val(), bn.epsilon as f32);
-        let device = out.device();
-        let mean = stats.clone().narrow(0, 0, 1).reshape([c]).detach();
-        let var = stats.narrow(0, 1, 1).reshape([c]).detach();
-        let m = bn.momentum as f32;
-        let running_mean = bn.running_mean.value_sync().to_device(&device).mul_scalar(1.0 - m) + mean.mul_scalar(m);
-        let running_var = bn.running_var.value_sync().to_device(&device).mul_scalar(1.0 - m) + var.mul_scalar(m);
+        let device = y.device();
+        let (out, _stats, running_mean, running_var) = yolo_kernels::batch_norm_act_train(
+            y,
+            bn.gamma.val(),
+            bn.beta.val(),
+            bn.running_mean.value_sync().to_device(&device),
+            bn.running_var.value_sync().to_device(&device),
+            bn.epsilon as f32,
+            bn.momentum as f32,
+            self.act,
+        );
         bn.running_mean.update(running_mean.detach());
         bn.running_var.update(running_var.detach());
         out
@@ -209,10 +220,14 @@ impl C2f {
     }
 
     pub fn forward(&self, x: Tensor<4>) -> Tensor<4> {
-        let mut parts = self.cv1.forward(x).chunk(2, 1);
+        // cat(chunk(y, 2) ++ [m1, m2, ...]) == cat([y, m1, m2, ...]): only the second half is sliced out, which saves
+        // a zero-filled gradient buffer, a copy and an add per block in the backward pass (and a copy forward)
+        let y = self.cv1.forward(x);
+        let mut last = y.clone().narrow(1, self.c, self.c);
+        let mut parts = vec![y];
         for b in &self.m {
-            let last = parts.last().unwrap().clone();
-            parts.push(b.forward(last));
+            last = b.forward(last);
+            parts.push(last.clone());
         }
         self.cv2.forward(Tensor::cat(parts, 1))
     }
@@ -283,7 +298,13 @@ impl Attention {
         let parts = qkv.split_with_sizes(vec![self.key_dim, self.key_dim, self.head_dim], 2);
         let (q, k, v) = (parts[0].clone(), parts[1].clone(), parts[2].clone());
         let scale = (self.key_dim as f64).powf(-0.5);
-        let attn = softmax(q.mul_scalar(scale).swap_dims(2, 3).matmul(k), 3);
+        let logits = q.mul_scalar(scale).swap_dims(2, 3).matmul(k);
+        // mixed precision: softmax in f32
+        let attn = if logits.dtype() == burn::tensor::DType::F16 {
+            softmax(logits.cast(burn::tensor::FloatDType::F32), 3).cast(burn::tensor::FloatDType::F16)
+        } else {
+            softmax(logits, 3)
+        };
         let out = v.clone().matmul(attn.swap_dims(2, 3)).reshape([b, c, h, w]);
         let pe = self.pe.forward(v.reshape([b, c, h, w]));
         self.proj.forward(out + pe)

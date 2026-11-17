@@ -101,9 +101,10 @@ pub(crate) fn scale_shift_silu(x: CubeTensor, scale: CubeTensor, shift: CubeTens
 /// Stage 1. Thread `t` handles channel `t / p`, striding over its share of the `N*H*W` elements and writing
 /// the sum and sum of squares of `x - K` (K = the channel's first element, which keeps the variance
 /// numerically stable when the mean is large) plus K itself, into a `[3, C, P]` buffer.
+/// `A` is the activation type (f32 or f16), `F` the statistics/parameter type (f32): sums are taken in `F`.
 #[cube(launch_unchecked, address_type = "dynamic")]
-fn channel_stats_partial<F: Float>(
-    x: LinearView<'_, F>,
+fn channel_stats_partial<A: Float, F: Float>(
+    x: LinearView<'_, A>,
     mut partial: LinearViewMut<'_, F>,
     n: u32,
     channels: u32,
@@ -111,7 +112,7 @@ fn channel_stats_partial<F: Float>(
     sc: u32,
     sk: u32,
     p: u32,
-    #[define(F)] _dtype: ElemType,
+    #[define(A, F)] _dtypes: [ElemType; 2],
 ) {
     let t = ABSOLUTE_POS;
     let cp = (channels * p) as usize;
@@ -129,14 +130,14 @@ fn channel_stats_partial<F: Float>(
     }
     let slot = c * (p as usize) + u;
     let hw_u = hw as usize;
-    let k0 = x.read(c * (sc as usize));
+    let k0 = F::cast_from(x.read(c * (sc as usize)));
     let mut s1 = F::new(0.0);
     let mut s2 = F::new(0.0);
     for ni in 0..n {
         let base = ((ni * channels * hw) as usize) + c * (sc as usize);
         let mut k = u;
         while k < hw_u {
-            let d = x.read(base + k * (sk as usize)) - k0;
+            let d = F::cast_from(x.read(base + k * (sk as usize))) - k0;
             s1 += d;
             s2 += d * d;
             k += p as usize;
@@ -166,14 +167,20 @@ fn tree_sum<F: Float>(sm: &mut Shared<[F]>) {
 }
 
 /// Stage 2. One workgroup per channel (strided loads + shared-memory tree, instead of one thread looping over all
-/// partials): combine the partials into `stats = [mean (C), biased variance (C)]`.
+/// partials): combine the partials into `stats = [mean (C), biased variance (C)]`, and update the running statistics
+/// (`running = (1 - momentum) * running + momentum * batch`, as Burn's `BatchNorm`).
 #[cube(launch_unchecked, address_type = "dynamic")]
 fn channel_stats_final<F: Float>(
     partial: LinearView<'_, F>,
+    running_mean: LinearView<'_, F>,
+    running_var: LinearView<'_, F>,
     mut stats: LinearViewMut<'_, F>,
+    mut new_mean: LinearViewMut<'_, F>,
+    mut new_var: LinearViewMut<'_, F>,
     channels: u32,
     p: u32,
     m: u32,
+    momentum: f32,
     #[define(F)] _dtype: ElemType,
 ) {
     let c = CUBE_POS;
@@ -201,23 +208,28 @@ fn channel_stats_final<F: Float>(
         if var < F::new(0.0) {
             var = F::new(0.0);
         }
-        stats.write(c, k0 + mean_shifted);
+        let mean = k0 + mean_shifted;
+        stats.write(c, mean);
         stats.write(channels as usize + c, var);
+        let mo = F::cast_from(momentum);
+        new_mean.write(c, running_mean.read(c) * (F::new(1.0) - mo) + mean * mo);
+        new_var.write(c, running_var.read(c) * (F::new(1.0) - mo) + var * mo);
     }
 }
 
-/// `y = silu((x - mean[c]) * rsqrt(var[c] + eps) * gamma[c] + beta[c])`.
+/// `y = act((x - mean[c]) * rsqrt(var[c] + eps) * gamma[c] + beta[c])`, `act` = SiLU or identity.
 #[cube(launch_unchecked, address_type = "dynamic")]
-fn bn_silu_apply<F: Float>(
-    x: LinearView<'_, F>,
+fn bn_silu_apply<A: Float, F: Float>(
+    x: LinearView<'_, A>,
     gamma: LinearView<'_, F>,
     beta: LinearView<'_, F>,
     stats: LinearView<'_, F>,
-    mut output: LinearViewMut<'_, F>,
+    mut output: LinearViewMut<'_, A>,
     hw: u32,
     channels: u32,
     eps: f32,
-    #[define(F)] _dtype: ElemType,
+    #[comptime] act: bool,
+    #[define(A, F)] _dtypes: [ElemType; 2],
 ) {
     if !output.is_in_bounds(ABSOLUTE_POS) {
         terminate!();
@@ -226,8 +238,12 @@ fn bn_silu_apply<F: Float>(
     let mean = stats.read(c);
     let var = stats.read(channels as usize + c);
     let scale = gamma.read(c) / F::sqrt(var + F::cast_from(eps));
-    let z = (x.read(ABSOLUTE_POS) - mean) * scale + beta.read(c);
-    output.write(ABSOLUTE_POS, z / (F::new(1.0) + F::exp(-z)));
+    let z = (F::cast_from(x.read(ABSOLUTE_POS)) - mean) * scale + beta.read(c);
+    if act {
+        output.write(ABSOLUTE_POS, A::cast_from(z / (F::new(1.0) + F::exp(-z))));
+    } else {
+        output.write(ABSOLUTE_POS, A::cast_from(z));
+    }
 }
 
 /// Number of threads per channel in stage 1: enough total threads to fill the GPU, bounded by the work per channel.
@@ -235,21 +251,35 @@ fn threads_per_channel(channels: usize, per_channel_elems: usize) -> usize {
     (32768 / channels).clamp(32, 512).min(per_channel_elems.max(1))
 }
 
-/// Returns `(y, stats)` with `stats` of shape `[2, C]` = `[mean; biased variance]`.
-pub(crate) fn batch_norm_silu_train(x: CubeTensor, gamma: CubeTensor, beta: CubeTensor, eps: f32) -> (CubeTensor, CubeTensor) {
+/// Returns `(y, stats, new_running_mean, new_running_var)` with `stats` of shape `[2, C]` = `[mean; biased variance]`
+/// in the parameter dtype; `y` has the dtype of `x`.
+#[allow(clippy::too_many_arguments)]
+pub(crate) fn batch_norm_act_train(
+    x: CubeTensor,
+    gamma: CubeTensor,
+    beta: CubeTensor,
+    running_mean: CubeTensor,
+    running_var: CubeTensor,
+    eps: f32,
+    momentum: f32,
+    act: bool,
+) -> (CubeTensor, CubeTensor, CubeTensor, CubeTensor) {
     let (x, nhwc) = plain_layout(x);
     let gamma = into_contiguous(gamma);
     let beta = into_contiguous(beta);
+    let (running_mean, running_var) = (into_contiguous(running_mean), into_contiguous(running_var));
     let shape = if nhwc { burn_cubecl::ops::permute_nhwc_to_nchw_shape(x.shape()) } else { x.shape() };
-    assert_eq!(shape.num_dims(), 4, "batch_norm_silu_train expects NCHW input");
+    assert_eq!(shape.num_dims(), 4, "batch_norm_act_train expects NCHW input");
     let (n, channels, hw) = (shape[0], shape[1], shape[2] * shape[3]);
     let p = threads_per_channel(channels, n * hw);
     let client = x.client.clone();
-    let dtype = x.dtype;
-    let addr = |t: &CubeTensor| t.required_address_type();
+    let (adt, pdt) = (x.dtype, gamma.dtype);
+    let addr = |ts: &[&CubeTensor]| ts.iter().map(|t| t.required_address_type()).max().unwrap_or_default();
+    let alloc = |s: burn::tensor::Shape| empty_device_dtype(client.clone(), x.device.clone(), s, pdt);
 
-    let partial = empty_device_dtype(client.clone(), x.device.clone(), burn::tensor::Shape::new([3, channels, p]), dtype);
-    let stats = empty_device_dtype(client.clone(), x.device.clone(), burn::tensor::Shape::new([2, channels]), dtype);
+    let partial = alloc(burn::tensor::Shape::new([3, channels, p]));
+    let stats = alloc(burn::tensor::Shape::new([2, channels]));
+    let (new_mean, new_var) = (alloc(burn::tensor::Shape::new([channels])), alloc(burn::tensor::Shape::new([channels])));
     let (out_buf, output) = alloc_like(&x, &shape, nhwc);
     let (sc, sk) = reduce_strides(channels, hw, nhwc);
     let hw_e = if nhwc { 1 } else { hw as u32 };
@@ -262,55 +292,64 @@ pub(crate) fn batch_norm_silu_train(x: CubeTensor, gamma: CubeTensor, beta: Cube
     let total = shape.num_elements();
     let cd3 = CubeDim::new(&client, total);
     let cc3 = calculate_cube_count_elemwise(&client, total, cd3);
+    let dts = [dtype_to_storage_type(adt), dtype_to_storage_type(pdt)];
 
     unsafe {
         channel_stats_partial::launch_unchecked(
             &client, cc1, cd1,
-            [addr(&x), addr(&partial)].into_iter().max().unwrap_or_default(),
+            addr(&[&x, &partial]),
             x.clone().into_linear_view(),
             partial.clone().into_linear_view(),
             n as u32, channels as u32, hw as u32, sc, sk, p as u32,
-            dtype_to_storage_type(dtype),
+            dts,
         );
         channel_stats_final::launch_unchecked(
             &client, cc2, cd2,
-            [addr(&partial), addr(&stats)].into_iter().max().unwrap_or_default(),
+            addr(&[&partial, &stats]),
             partial.into_linear_view(),
+            running_mean.into_linear_view(),
+            running_var.into_linear_view(),
             stats.clone().into_linear_view(),
-            channels as u32, p as u32, (n * hw) as u32,
-            dtype_to_storage_type(dtype),
+            new_mean.clone().into_linear_view(),
+            new_var.clone().into_linear_view(),
+            channels as u32, p as u32, (n * hw) as u32, momentum,
+            dtype_to_storage_type(pdt),
         );
         bn_silu_apply::launch_unchecked(
             &client, cc3, cd3,
-            [addr(&x), addr(&out_buf)].into_iter().max().unwrap_or_default(),
+            addr(&[&x, &out_buf]),
             x.into_linear_view(),
             gamma.into_linear_view(),
             beta.into_linear_view(),
             stats.clone().into_linear_view(),
             out_buf.into_linear_view(),
-            hw_e, channels as u32, eps,
-            dtype_to_storage_type(dtype),
+            hw_e, channels as u32, eps, act,
+            dts,
         );
     }
-    (output, stats)
+    (output, stats, new_mean, new_var)
 }
 
 // ---------------------------------------------------------------------------------------------
-// Batch-norm + SiLU backward.
+// Batch-norm (+ SiLU) backward.
 // ---------------------------------------------------------------------------------------------
 
-/// `dz = grad * sig(z) * (1 + z * (1 - sig(z)))` where `z = xhat * gamma + beta` (SiLU backward).
+/// `dz = grad * act'(z)`: SiLU backward `grad * sig(z) * (1 + z * (1 - sig(z)))`, or `grad` without activation.
 #[cube]
-fn silu_grad<F: Float>(g: F, z: F) -> F {
-    let sig = F::new(1.0) / (F::new(1.0) + F::exp(-z));
-    g * sig * (F::new(1.0) + z * (F::new(1.0) - sig))
+fn act_grad<F: Float>(g: F, z: F, #[comptime] act: bool) -> F {
+    if act {
+        let sig = F::new(1.0) / (F::new(1.0) + F::exp(-z));
+        g * sig * (F::new(1.0) + z * (F::new(1.0) - sig))
+    } else {
+        g
+    }
 }
 
 /// Stage 1 of the backward reductions: per channel partial sums of `dz` and `dz * xhat`, into `[2, C, P]`.
 #[cube(launch_unchecked, address_type = "dynamic")]
-fn bn_silu_bwd_partial<F: Float>(
-    x: LinearView<'_, F>,
-    grad: LinearView<'_, F>,
+fn bn_silu_bwd_partial<A: Float, F: Float>(
+    x: LinearView<'_, A>,
+    grad: LinearView<'_, A>,
     gamma: LinearView<'_, F>,
     beta: LinearView<'_, F>,
     stats: LinearView<'_, F>,
@@ -322,7 +361,8 @@ fn bn_silu_bwd_partial<F: Float>(
     sk: u32,
     p: u32,
     eps: f32,
-    #[define(F)] _dtype: ElemType,
+    #[comptime] act: bool,
+    #[define(A, F)] _dtypes: [ElemType; 2],
 ) {
     let t = ABSOLUTE_POS;
     let cp = (channels * p) as usize;
@@ -350,8 +390,8 @@ fn bn_silu_bwd_partial<F: Float>(
         let base = ((ni * channels * hw) as usize) + c * (sc as usize);
         let mut k = u;
         while k < hw_u {
-            let xhat = (x.read(base + k * (sk as usize)) - mean) * invstd;
-            let dz = silu_grad::<F>(grad.read(base + k * (sk as usize)), xhat * g_c + b_c);
+            let xhat = (F::cast_from(x.read(base + k * (sk as usize))) - mean) * invstd;
+            let dz = act_grad::<F>(F::cast_from(grad.read(base + k * (sk as usize))), xhat * g_c + b_c, act);
             sum_dz += dz;
             sum_dz_xhat += dz * xhat;
             k += p as usize;
@@ -394,19 +434,20 @@ fn bn_silu_bwd_final<F: Float>(
 }
 
 #[cube(launch_unchecked, address_type = "dynamic")]
-fn bn_silu_bwd_dx<F: Float>(
-    x: LinearView<'_, F>,
-    grad: LinearView<'_, F>,
+fn bn_silu_bwd_dx<A: Float, F: Float>(
+    x: LinearView<'_, A>,
+    grad: LinearView<'_, A>,
     gamma: LinearView<'_, F>,
     beta: LinearView<'_, F>,
     stats: LinearView<'_, F>,
     red: LinearView<'_, F>,
-    mut dx: LinearViewMut<'_, F>,
+    mut dx: LinearViewMut<'_, A>,
     hw: u32,
     channels: u32,
     m: u32,
     eps: f32,
-    #[define(F)] _dtype: ElemType,
+    #[comptime] act: bool,
+    #[define(A, F)] _dtypes: [ElemType; 2],
 ) {
     if !dx.is_in_bounds(ABSOLUTE_POS) {
         terminate!();
@@ -415,37 +456,39 @@ fn bn_silu_bwd_dx<F: Float>(
     let mean = stats.read(c);
     let invstd = F::new(1.0) / F::sqrt(stats.read(channels as usize + c) + F::cast_from(eps));
     let g_c = gamma.read(c);
-    let xhat = (x.read(ABSOLUTE_POS) - mean) * invstd;
-    let dz = silu_grad::<F>(grad.read(ABSOLUTE_POS), xhat * g_c + beta.read(c));
+    let xhat = (F::cast_from(x.read(ABSOLUTE_POS)) - mean) * invstd;
+    let dz = act_grad::<F>(F::cast_from(grad.read(ABSOLUTE_POS)), xhat * g_c + beta.read(c), act);
     let mf = F::cast_from(m);
     let dgamma = red.read(c);
     let dbeta = red.read(channels as usize + c);
-    dx.write(ABSOLUTE_POS, g_c * invstd / mf * (mf * dz - dbeta - xhat * dgamma));
+    dx.write(ABSOLUTE_POS, A::cast_from(g_c * invstd / mf * (mf * dz - dbeta - xhat * dgamma)));
 }
 
-/// Returns `(dx, red)` with `red` of shape `[2, C]` = `[dgamma; dbeta]`.
-pub(crate) fn batch_norm_silu_backward(
+/// Returns `(dx, red)` with `red` of shape `[2, C]` = `[dgamma; dbeta]` (parameter dtype); `dx` has the dtype of `x`.
+pub(crate) fn batch_norm_act_backward(
     x: CubeTensor,
     gamma: CubeTensor,
     beta: CubeTensor,
     stats: CubeTensor,
     grad: CubeTensor,
     eps: f32,
+    act: bool,
 ) -> (CubeTensor, CubeTensor) {
     let (x, nhwc) = plain_layout(x);
+    let grad = if grad.dtype != x.dtype { burn_cubecl::kernel::cast(grad, x.dtype) } else { grad };
     let grad = in_layout(grad, nhwc);
     let (gamma, beta, stats) = (into_contiguous(gamma), into_contiguous(beta), into_contiguous(stats));
     let shape = if nhwc { burn_cubecl::ops::permute_nhwc_to_nchw_shape(x.shape()) } else { x.shape() };
     let (n, channels, hw) = (shape[0], shape[1], shape[2] * shape[3]);
     let p = threads_per_channel(channels, n * hw);
     let client = x.client.clone();
-    let dtype = x.dtype;
+    let (adt, pdt) = (x.dtype, gamma.dtype);
     let (sc, sk) = reduce_strides(channels, hw, nhwc);
     let hw_e = if nhwc { 1 } else { hw as u32 };
     let addr = |ts: &[&CubeTensor]| ts.iter().map(|t| t.required_address_type()).max().unwrap_or_default();
 
-    let partial = empty_device_dtype(client.clone(), x.device.clone(), burn::tensor::Shape::new([2, channels, p]), dtype);
-    let red = empty_device_dtype(client.clone(), x.device.clone(), burn::tensor::Shape::new([2, channels]), dtype);
+    let partial = empty_device_dtype(client.clone(), x.device.clone(), burn::tensor::Shape::new([2, channels, p]), pdt);
+    let red = empty_device_dtype(client.clone(), x.device.clone(), burn::tensor::Shape::new([2, channels]), pdt);
     let (dx_buf, dx) = alloc_like(&x, &shape, nhwc);
 
     let work1 = channels * p;
@@ -456,6 +499,7 @@ pub(crate) fn batch_norm_silu_backward(
     let total = shape.num_elements();
     let cd3 = CubeDim::new(&client, total);
     let cc3 = calculate_cube_count_elemwise(&client, total, cd3);
+    let dts = [dtype_to_storage_type(adt), dtype_to_storage_type(pdt)];
 
     unsafe {
         bn_silu_bwd_partial::launch_unchecked(
@@ -467,8 +511,8 @@ pub(crate) fn batch_norm_silu_backward(
             beta.clone().into_linear_view(),
             stats.clone().into_linear_view(),
             partial.clone().into_linear_view(),
-            n as u32, channels as u32, hw as u32, sc, sk, p as u32, eps,
-            dtype_to_storage_type(dtype),
+            n as u32, channels as u32, hw as u32, sc, sk, p as u32, eps, act,
+            dts,
         );
         bn_silu_bwd_final::launch_unchecked(
             &client, cc2, cd2,
@@ -476,7 +520,7 @@ pub(crate) fn batch_norm_silu_backward(
             partial.into_linear_view(),
             red.clone().into_linear_view(),
             channels as u32, p as u32,
-            dtype_to_storage_type(dtype),
+            dtype_to_storage_type(pdt),
         );
         bn_silu_bwd_dx::launch_unchecked(
             &client, cc3, cd3,
@@ -488,8 +532,8 @@ pub(crate) fn batch_norm_silu_backward(
             stats.into_linear_view(),
             red.clone().into_linear_view(),
             dx_buf.into_linear_view(),
-            hw_e, channels as u32, (n * hw) as u32, eps,
-            dtype_to_storage_type(dtype),
+            hw_e, channels as u32, (n * hw) as u32, eps, act,
+            dts,
         );
     }
     (dx, red)
@@ -499,8 +543,75 @@ pub(crate) fn batch_norm_silu_backward(
 // Fused AdamW step.
 // ---------------------------------------------------------------------------------------------
 
-/// One AdamW step for a whole parameter tensor, matching Burn's `AdamW` exactly:
-/// `m = b1*m + (1-b1)*g`, `v = b2*v + (1-b2)*g^2`, `p = p*(1-decay) - lr * (m/bc1) / (sqrt(v/bc2) + eps)`.
+/// Update of element `i`: `m = b1*m + (1-b1)*g`, `v = b2*v + (1-b2)*g^2`, `p = p*(1-decay) - lr * (m/bc1) / (sqrt(v/bc2) + eps)`
+/// with `g = grad[i] * coef`; if `!ok` (non-finite gradient norm) the state is copied through unchanged.
+#[cube]
+#[allow(clippy::too_many_arguments)]
+fn adamw_apply<F: Float>(
+    i: usize,
+    p: &LinearView<'_, F>,
+    g: &LinearView<'_, F>,
+    m: &LinearView<'_, F>,
+    v: &LinearView<'_, F>,
+    p_out: &mut LinearViewMut<'_, F>,
+    m_out: &mut LinearViewMut<'_, F>,
+    v_out: &mut LinearViewMut<'_, F>,
+    coef: F,
+    ok: bool,
+    h: &AdamwHyper,
+) {
+    if ok {
+        let grad = g.read(i) * coef;
+        let b1 = F::cast_from(h.beta1);
+        let b2 = F::cast_from(h.beta2);
+        let m_new = m.read(i) * b1 + grad * (F::new(1.0) - b1);
+        let v_new = v.read(i) * b2 + grad * grad * (F::new(1.0) - b2);
+        let m_hat = m_new / F::cast_from(h.bc1);
+        let v_hat = v_new / F::cast_from(h.bc2);
+        let delta = m_hat / (F::sqrt(v_hat) + F::cast_from(h.eps));
+        p_out.write(i, p.read(i) * (F::new(1.0) - F::cast_from(h.decay)) - delta * F::cast_from(h.lr));
+        m_out.write(i, m_new);
+        v_out.write(i, v_new);
+    } else {
+        p_out.write(i, p.read(i));
+        m_out.write(i, m.read(i));
+        v_out.write(i, v.read(i));
+    }
+}
+
+#[derive(CubeLaunch, CubeType, Clone, Copy)]
+pub(crate) struct AdamwHyper {
+    lr: f32,
+    beta1: f32,
+    beta2: f32,
+    eps: f32,
+    decay: f32,
+    bc1: f32,
+    bc2: f32,
+    /// Multiplier applied to the gradient first (1 / loss scale).
+    grad_scale: f32,
+    /// L2-norm clipping threshold of the unscaled gradient (0 = off).
+    max_norm: f32,
+}
+
+/// Gradient multiplier from the sum of squares `ss_raw` of the raw (loss-scaled) gradient: unscales, then clips like
+/// Burn (`min(1, max_norm / (norm + f32::MIN_POSITIVE))` on the unscaled norm).
+#[cube]
+fn adamw_coef<F: Float>(ss_raw: F, grad_scale: f32, max_norm: f32) -> F {
+    let gs = F::cast_from(grad_scale);
+    let ss = ss_raw * gs * gs;
+    let mut coef = gs;
+    if max_norm > 0.0 {
+        let c = F::cast_from(max_norm) / (F::sqrt(ss) + F::cast_from(1.1754944e-38f32));
+        if c < F::new(1.0) {
+            coef = gs * c;
+        }
+    }
+    coef
+}
+
+/// One AdamW step for a whole parameter tensor (matching Burn's `AdamW`), after the per-cube sums of squares in
+/// `norm_partial` (when `use_norm`). Thread 0 writes `flag_out = flag_in + (gradient non-finite)`.
 #[cube(launch_unchecked, address_type = "dynamic")]
 fn adamw_kernel<F: Float>(
     p: LinearView<'_, F>,
@@ -510,52 +621,105 @@ fn adamw_kernel<F: Float>(
     mut p_out: LinearViewMut<'_, F>,
     mut m_out: LinearViewMut<'_, F>,
     mut v_out: LinearViewMut<'_, F>,
-    lr: f32,
-    beta1: f32,
-    beta2: f32,
-    eps: f32,
-    decay: f32,
-    bc1: f32,
-    bc2: f32,
     norm_partial: LinearView<'_, F>,
     n_partial: u32,
-    max_norm: f32,
+    flag_in: LinearView<'_, F>,
+    mut flag_out: LinearViewMut<'_, F>,
+    h: AdamwHyper,
+    #[comptime] use_norm: bool,
     #[define(F)] _dtype: ElemType,
 ) {
     if !p_out.is_in_bounds(ABSOLUTE_POS) {
         terminate!();
     }
-    let mut grad = g.read(ABSOLUTE_POS);
-    if max_norm > 0.0 {
+    let mut ss = F::new(0.0);
+    if use_norm {
         // every thread reads the same few partials (broadcast loads), so this is nearly free
-        let mut ss = F::new(0.0);
         for i in 0..n_partial {
             ss += norm_partial.read(i as usize);
         }
-        // Burn: coef = min(1, max_norm / (norm + f32::MIN_POSITIVE))
-        let coef = F::cast_from(max_norm) / (F::sqrt(ss) + F::cast_from(1.1754944e-38f32));
-        if coef < F::new(1.0) {
-            grad *= coef;
-        }
     }
-    let b1 = F::cast_from(beta1);
-    let b2 = F::cast_from(beta2);
-    let m_new = m.read(ABSOLUTE_POS) * b1 + grad * (F::new(1.0) - b1);
-    let v_new = v.read(ABSOLUTE_POS) * b2 + grad * grad * (F::new(1.0) - b2);
-    let m_hat = m_new / F::cast_from(bc1);
-    let v_hat = v_new / F::cast_from(bc2);
-    let delta = m_hat / (F::sqrt(v_hat) + F::cast_from(eps));
-    p_out.write(ABSOLUTE_POS, p.read(ABSOLUTE_POS) * (F::new(1.0) - F::cast_from(decay)) - delta * F::cast_from(lr));
-    m_out.write(ABSOLUTE_POS, m_new);
-    v_out.write(ABSOLUTE_POS, v_new);
+    // (without `use_norm`: ss = 0, max_norm = 0 and grad_scale = 1, so coef = 1 and ok)
+    let coef = adamw_coef::<F>(ss, h.grad_scale, h.max_norm);
+    // false for NaN and +inf (comparisons with NaN are false)
+    let ok = ss < F::new(3.0e38);
+    if ABSOLUTE_POS == 0 {
+        let mut f = flag_in.read(0);
+        if !ok {
+            f += F::new(1.0);
+        }
+        flag_out.write(0, f);
+    }
+    adamw_apply::<F>(ABSOLUTE_POS, &p, &g, &m, &v, &mut p_out, &mut m_out, &mut v_out, coef, ok, &h);
 }
 
+/// Small tensors (at most `SMALL_ADAMW` elements): sum of squares and update in one workgroup, one launch.
+#[cube(launch_unchecked, address_type = "dynamic")]
+fn adamw_small_kernel<F: Float>(
+    p: LinearView<'_, F>,
+    g: LinearView<'_, F>,
+    m: LinearView<'_, F>,
+    v: LinearView<'_, F>,
+    mut p_out: LinearViewMut<'_, F>,
+    mut m_out: LinearViewMut<'_, F>,
+    mut v_out: LinearViewMut<'_, F>,
+    n: u32,
+    flag_in: LinearView<'_, F>,
+    mut flag_out: LinearViewMut<'_, F>,
+    h: AdamwHyper,
+    #[comptime] use_norm: bool,
+    #[define(F)] _dtype: ElemType,
+) {
+    let mut ss = F::new(0.0);
+    if use_norm {
+        let mut sm = Shared::<[F]>::new_slice(SUMSQ_CUBE);
+        let mut s = F::new(0.0);
+        let mut i = UNIT_POS as usize;
+        while i < n as usize {
+            let x = g.read(i);
+            s += x * x;
+            i += SUMSQ_CUBE;
+        }
+        sm[UNIT_POS as usize] = s;
+        sync_cube();
+        let mut active = CUBE_DIM / 2;
+        while active > 0 {
+            if UNIT_POS < active {
+                let other = sm[(UNIT_POS + active) as usize];
+                sm[UNIT_POS as usize] += other;
+            }
+            sync_cube();
+            active /= 2;
+        }
+        ss = sm[0];
+    }
+    let coef = adamw_coef::<F>(ss, h.grad_scale, h.max_norm);
+    let ok = ss < F::new(3.0e38);
+    if UNIT_POS == 0 {
+        let mut f = flag_in.read(0);
+        if !ok {
+            f += F::new(1.0);
+        }
+        flag_out.write(0, f);
+    }
+    let mut i = UNIT_POS as usize;
+    while i < n as usize {
+        adamw_apply::<F>(i, &p, &g, &m, &v, &mut p_out, &mut m_out, &mut v_out, coef, ok, &h);
+        i += SUMSQ_CUBE;
+    }
+}
+
+/// Tensors up to this many elements are updated by a single workgroup in one launch.
+const SMALL_ADAMW: usize = 16384;
+
+/// Returns `(param, m, v, flag)`; see [`adamw_kernel`].
 #[allow(clippy::too_many_arguments)]
 pub(crate) fn adamw_step(
     p: CubeTensor,
     g: CubeTensor,
     m: CubeTensor,
     v: CubeTensor,
+    flag: CubeTensor,
     lr: f32,
     beta1: f32,
     beta2: f32,
@@ -564,23 +728,43 @@ pub(crate) fn adamw_step(
     bc1: f32,
     bc2: f32,
     max_norm: f32,
-) -> (CubeTensor, CubeTensor, CubeTensor) {
-    let (p, g, m, v) = (into_contiguous(p), into_contiguous(g), into_contiguous(m), into_contiguous(v));
+    grad_scale: f32,
+) -> (CubeTensor, CubeTensor, CubeTensor, CubeTensor) {
+    let (p, g, m, v, flag) = (into_contiguous(p), into_contiguous(g), into_contiguous(m), into_contiguous(v), into_contiguous(flag));
     let shape = p.shape();
     let client = p.client.clone();
     let dtype = p.dtype;
-    let alloc = || empty_device_dtype(client.clone(), p.device.clone(), shape.clone(), dtype);
-    let (p_out, m_out, v_out) = (alloc(), alloc(), alloc());
+    let alloc = |s: burn::tensor::Shape| empty_device_dtype(client.clone(), p.device.clone(), s, dtype);
+    let (p_out, m_out, v_out) = (alloc(shape.clone()), alloc(shape.clone()), alloc(shape.clone()));
     let n = shape.num_elements();
     if n == 0 {
-        return (p_out, m_out, v_out);
+        return (p_out, m_out, v_out, flag);
+    }
+    let flag_out = alloc(burn::tensor::Shape::new([1]));
+    let h = AdamwHyperLaunch::new(lr, beta1, beta2, eps, decay, bc1, bc2, grad_scale, max_norm);
+    // the gradient norm is needed for clipping and for the overflow check of a scaled loss
+    let use_norm = max_norm > 0.0 || grad_scale != 1.0;
+    let address = [&p, &g, &m, &v, &p_out].iter().map(|t| t.required_address_type()).max().unwrap_or_default();
+    if n <= SMALL_ADAMW {
+        unsafe {
+            adamw_small_kernel::launch_unchecked(
+                &client, CubeCount::Static(1, 1, 1), CubeDim::new_1d(SUMSQ_CUBE as u32), address,
+                p.into_linear_view(), g.into_linear_view(), m.into_linear_view(), v.into_linear_view(),
+                p_out.clone().into_linear_view(), m_out.clone().into_linear_view(), v_out.clone().into_linear_view(),
+                n as u32,
+                flag.into_linear_view(), flag_out.clone().into_linear_view(),
+                h, use_norm,
+                dtype_to_storage_type(dtype),
+            );
+        }
+        return (p_out, m_out, v_out, flag_out);
     }
     let cd = CubeDim::new(&client, n);
     let cc = calculate_cube_count_elemwise(&client, n, cd);
-    // Clipping: one reduction kernel writes per-cube sums of squares, which the update kernel adds up.
-    let n_partial = if max_norm > 0.0 { n.div_ceil(SUMSQ_CUBE * 16).clamp(1, 64) } else { 1 };
-    let partial = empty_device_dtype(client.clone(), p.device.clone(), burn::tensor::Shape::new([n_partial]), dtype);
-    if max_norm > 0.0 {
+    // Norm: one reduction kernel writes per-cube sums of squares, which the update kernel adds up.
+    let n_partial = if use_norm { n.div_ceil(SUMSQ_CUBE * 16).clamp(1, 64) } else { 1 };
+    let partial = alloc(burn::tensor::Shape::new([n_partial]));
+    if use_norm {
         let cd = CubeDim::new_1d(SUMSQ_CUBE as u32);
         unsafe {
             sumsq_partial::launch_unchecked(
@@ -593,24 +777,18 @@ pub(crate) fn adamw_step(
             );
         }
     }
-    let address = [&p, &g, &m, &v, &p_out].iter().map(|t| t.required_address_type()).max().unwrap_or_default();
     unsafe {
         adamw_kernel::launch_unchecked(
             &client, cc, cd, address,
-            p.into_linear_view(),
-            g.into_linear_view(),
-            m.into_linear_view(),
-            v.into_linear_view(),
-            p_out.clone().into_linear_view(),
-            m_out.clone().into_linear_view(),
-            v_out.clone().into_linear_view(),
-            lr, beta1, beta2, eps, decay, bc1, bc2,
-            partial.into_linear_view(),
-            n_partial as u32, max_norm,
+            p.into_linear_view(), g.into_linear_view(), m.into_linear_view(), v.into_linear_view(),
+            p_out.clone().into_linear_view(), m_out.clone().into_linear_view(), v_out.clone().into_linear_view(),
+            partial.into_linear_view(), n_partial as u32,
+            flag.into_linear_view(), flag_out.clone().into_linear_view(),
+            h, use_norm,
             dtype_to_storage_type(dtype),
         );
     }
-    (p_out, m_out, v_out)
+    (p_out, m_out, v_out, flag_out)
 }
 
 
@@ -729,7 +907,7 @@ fn sumsq_partial<F: Float>(
     total_threads: u32,
     #[define(F)] _dtype: ElemType,
 ) {
-    let mut sm = Shared::<[F]>::new_slice(256usize);
+    let mut sm = Shared::<[F]>::new_slice(SUMSQ_CUBE);
     let mut s = F::new(0.0);
     let mut i = ABSOLUTE_POS;
     while i < n as usize {

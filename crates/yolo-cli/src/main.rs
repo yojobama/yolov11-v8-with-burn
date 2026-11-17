@@ -173,9 +173,10 @@ fn main() -> Result<()> {
     if std::env::var_os("YOLO_NO_FUSED").is_some() {
         yolo_core::blocks::set_fused_bn(false);
     }
-    // YOLO_MIXED_CONV=1: experimental f16 convolutions with built-in loss scaling in training.
-    if std::env::var_os("YOLO_MIXED_CONV").is_some() {
-        yolo_core::blocks::set_mixed_conv(true);
+    // YOLO_AMP=1: mixed-precision training (f16 activations and convolutions, f32 statistics/loss/optimiser).
+    if std::env::var_os("YOLO_AMP").is_some_and(|v| v != "0") {
+        anyhow::ensure!(yolo_kernels::optim::fused_optimizer_enabled(), "YOLO_AMP needs the fused kernels (unset YOLO_NO_FUSED)");
+        yolo_core::blocks::set_amp(true);
     }
     match cli.cmd {
         Cmd::Doctor => doctor(),
@@ -338,8 +339,10 @@ fn bench(model: &str, imgsz: usize, batch: usize, iters: usize, classes: usize, 
     if train {
         let device = Device::vulkan(Default::default()).autodiff();
         let mut yolo = Yolo::new(cfg, &device);
+        // mixed precision: a fixed loss scale (training uses a dynamic one)
+        let scale = if yolo_core::blocks::amp_enabled() { 1024.0 } else { 1.0 };
         let mut optim = if yolo_kernels::optim::fused_optimizer_enabled() {
-            yolo_kernels::optim::FusedAdamW::default().init(None)
+            yolo_kernels::optim::FusedAdamW::default().with_loss_scale(yolo_kernels::optim::LossScale::new(scale)).init(None)
         } else {
             burn::optim::AdamWConfig::new().init()
         };
@@ -356,6 +359,7 @@ fn bench(model: &str, imgsz: usize, batch: usize, iters: usize, classes: usize, 
             let raw = yolo.forward(x);
             let (loss, _) = detection_loss(&lcfg, &raw, &yolo.strides, &t);
             let v = loss.clone().detach();
+            let loss = if scale != 1.0 { loss.mul_scalar(scale) } else { loss };
             let grads = burn::optim::GradientsParams::from_grads(loss.backward(), &yolo.net);
             yolo.net = optim.step(1e-4, yolo.net.clone(), grads);
             v
@@ -405,6 +409,7 @@ fn bench(model: &str, imgsz: usize, batch: usize, iters: usize, classes: usize, 
                 let t1 = Instant::now();
                 let (loss, _) = detection_loss(&lcfg, &raw, &yolo.strides, &tg);
                 let _ = loss.clone().detach().into_scalar::<f32>();
+                let loss = if scale != 1.0 { loss.mul_scalar(scale) } else { loss };
                 let t2 = Instant::now();
                 let grads = burn::optim::GradientsParams::from_grads(loss.backward(), &yolo.net);
                 sync();

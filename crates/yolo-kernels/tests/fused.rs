@@ -204,3 +204,49 @@ fn bn_accepts_nhwc_buffers_for_input_and_gradient() {
         }
     }
 }
+
+/// Mixed precision: f16 activations (NCHW and NHWC buffers) with f32 parameters, with and without SiLU, against the
+/// composed f32 BatchNorm on the same (f16-representable) values; also the fused running-statistics update.
+#[test]
+fn bn_f16_activations_with_and_without_silu() {
+    use burn::tensor::{DType, FloatDType};
+    use yolo_kernels::batch_norm_act_train;
+    let dev = Device::vulkan(Default::default()).autodiff();
+    for act in [true, false] {
+        for (shape, nhwc) in [([2, 5, 7, 6], false), ([8, 64, 40, 40], false), ([3, 16, 9, 11], true), ([8, 64, 40, 40], true)] {
+            let c = shape[1];
+            let x16 = if nhwc { nhwc_view(&dev, shape, 0.5, 2.0) } else { inputs(&dev, shape).0 }.cast(FloatDType::F16);
+            let x32 = x16.clone().cast(FloatDType::F32).detach().require_grad();
+            let x16 = x16.detach().require_grad();
+            let (_, g, b) = inputs(&dev, shape);
+            let (g, b) = (g.require_grad(), b.require_grad());
+            // gradients of order 1, as under loss scaling (unscaled ~1e-3 gradients would be f16 subnormals)
+            let w = Tensor::<4>::random(shape, Distribution::Normal(0.0, 1.0), &dev);
+            let (rm, rv) = (Tensor::<1>::random([c], Distribution::Normal(0.0, 1.0), &dev), Tensor::<1>::random([c], Distribution::Uniform(0.5, 2.0), &dev));
+
+            let (y, _, rm1, rv1) = batch_norm_act_train(x16.clone(), g.clone(), b.clone(), rm.clone(), rv.clone(), 1e-3, 0.1, act);
+            assert_eq!(y.dtype(), DType::F16);
+            let y = y.cast(FloatDType::F32);
+            let g1 = (y.clone() * w.clone()).sum().backward();
+            let (mean_t, var_t) = bn_stats(&x32); // tracked: the reference dx includes the statistics' dependence on x
+            let (mean, var) = (mean_t.clone().detach(), var_t.clone().detach());
+            let z = (x32.clone() - mean_t) / (var_t + 1e-3).sqrt() * g.clone().reshape([1, c, 1, 1]) + b.clone().reshape([1, c, 1, 1]);
+            let reference = if act { silu(z) } else { z };
+            let g2 = (reference.clone() * w).sum().backward();
+
+            let rel = |a: Tensor<4>, r: Tensor<4>| max_diff(a, r.clone()) / r.abs().max().into_scalar::<f32>().max(1e-12);
+            let rel1 = |a: Tensor<1>, r: Tensor<1>| max_diff(a, r.clone()) / r.abs().max().into_scalar::<f32>().max(1e-12);
+            let dy = rel(y.detach(), reference.detach());
+            let dx16 = x16.grad(&g1).unwrap();
+            let dx = rel(dx16.cast(FloatDType::F32), x32.grad(&g2).unwrap());
+            let dg = rel1(g.grad(&g1).unwrap(), g.grad(&g2).unwrap());
+            let db = rel1(b.grad(&g1).unwrap(), b.grad(&g2).unwrap());
+            let drm = max_diff(rm1, rm.mul_scalar(0.9) + mean.reshape([c]).mul_scalar(0.1));
+            let drv = max_diff(rv1, rv.mul_scalar(0.9) + var.reshape([c]).mul_scalar(0.1));
+            let tag = format!("{shape:?} nhwc {nhwc} act {act}");
+            assert!(dy < 2e-3, "{tag}: y {dy}");
+            assert!(dx < 1e-2 && dg < 1e-3 && db < 1e-3, "{tag}: dx {dx} dgamma {dg} dbeta {db}");
+            assert!(drm < 1e-4 && drv < 1e-4, "{tag}: running mean {drm} var {drv}");
+        }
+    }
+}

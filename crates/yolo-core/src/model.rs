@@ -108,7 +108,10 @@ impl Branch {
         match (&self.out.bias, x.device().is_autodiff()) {
             (Some(bias), true) => {
                 let opts = burn::tensor::ops::ConvOptions::new([1, 1], [0, 0], [1, 1], 1);
-                let y = burn::tensor::module::conv2d(x, self.out.weight.val(), None, opts);
+                let w = crate::blocks::match_dtype(self.out.weight.val(), &x);
+                let y = burn::tensor::module::conv2d(x, w, None, opts);
+                // mixed precision: the head output (and everything after it) is f32
+                let y = if y.dtype() != bias.dtype() { y.cast(burn::tensor::FloatDType::F32) } else { y };
                 yolo_kernels::channel_bias_add(y, bias.val())
             }
             _ => self.out.forward(x),
@@ -220,7 +223,7 @@ impl Yolo {
     /// Forward through an explicit `net` (same structure as `self.net`); used by the ONNX exporter.
     pub fn forward_with(&self, net: &Net, x: Tensor<4>) -> RawOutput {
         let mut outs: Vec<Tensor<4>> = Vec::with_capacity(net.layers.len());
-        let mut cur = x;
+        let mut cur = if crate::blocks::amp_active(&x) { x.cast(burn::tensor::FloatDType::F16) } else { x };
         for (i, layer) in net.layers.iter().enumerate() {
             let from = &self.froms[i];
             let get = |f: isize, cur: &Tensor<4>, outs: &Vec<Tensor<4>>| -> Tensor<4> {

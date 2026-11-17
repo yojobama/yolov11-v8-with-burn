@@ -34,34 +34,50 @@ pub trait YoloKernels: Backend {
     #[fusion(meta = |x| TensorSpec::new(Shape::new([x.shape[1]]), x.dtype))]
     fn channel_sum(x: FloatTensor<Self>) -> FloatTensor<Self>;
 
-    /// Training-mode BatchNorm + SiLU. `x`: `[N, C, H, W]`; `gamma`/`beta`: `[C]`.
-    /// Returns `(y, stats)` where `stats` is `[2, C]` = batch mean and biased batch variance (not differentiable;
-    /// the backward of `y` already accounts for the dependence of the statistics on `x`).
-    #[fusion(meta = |x, _gamma, _beta, _eps| (x.clone(), TensorSpec::new(Shape::new([2, x.shape[1]]), x.dtype)))]
-    fn batch_norm_silu_train(x: FloatTensor<Self>, gamma: FloatTensor<Self>, beta: FloatTensor<Self>, eps: f32) -> (FloatTensor<Self>, FloatTensor<Self>);
+    /// Training-mode BatchNorm with optional SiLU (`act`). `x`: `[N, C, H, W]` (f32 or f16); `gamma`/`beta` and the
+    /// running statistics: `[C]` (f32). Returns `(y, stats, running_mean, running_var)`: `y` in the dtype of `x`, `stats`
+    /// `[2, C]` = batch mean and biased batch variance, and the running statistics after the momentum update. Only `y`
+    /// is differentiable (its backward already accounts for the dependence of the statistics on `x`).
+    #[fusion(meta = |x, gamma, _beta, rm, rv, _eps, _momentum, _act| (x.clone(), TensorSpec::new(Shape::new([2, x.shape[1]]), gamma.dtype), rm.clone(), rv.clone()))]
+    #[allow(clippy::too_many_arguments)]
+    fn batch_norm_act_train(
+        x: FloatTensor<Self>,
+        gamma: FloatTensor<Self>,
+        beta: FloatTensor<Self>,
+        running_mean: FloatTensor<Self>,
+        running_var: FloatTensor<Self>,
+        eps: f32,
+        momentum: f32,
+        act: bool,
+    ) -> (FloatTensor<Self>, FloatTensor<Self>, FloatTensor<Self>, FloatTensor<Self>);
 
-    /// Backward of [`batch_norm_silu_train`](Self::batch_norm_silu_train) given the forward's `stats`.
+    /// Backward of [`batch_norm_act_train`](Self::batch_norm_act_train) given the forward's `stats`.
     /// Returns `(dx, red)` with `red` `[2, C]` = `[dgamma; dbeta]`. Not itself differentiable.
-    #[fusion(meta = |x, _gamma, _beta, _stats, _grad, _eps| (x.clone(), TensorSpec::new(Shape::new([2, x.shape[1]]), x.dtype)))]
-    fn batch_norm_silu_backward(
+    #[fusion(meta = |x, gamma, _beta, _stats, _grad, _eps, _act| (x.clone(), TensorSpec::new(Shape::new([2, x.shape[1]]), gamma.dtype)))]
+    fn batch_norm_act_backward(
         x: FloatTensor<Self>,
         gamma: FloatTensor<Self>,
         beta: FloatTensor<Self>,
         stats: FloatTensor<Self>,
         grad: FloatTensor<Self>,
         eps: f32,
+        act: bool,
     ) -> (FloatTensor<Self>, FloatTensor<Self>);
 
-    /// One AdamW step on a whole tensor, with the gradient first clipped to L2 norm `max_norm` if `max_norm > 0`
-    /// (per tensor, like Burn's `GradientClipping::Norm`): returns `(param, moment_1, moment_2)` after the update. `decay` is
-    /// `lr * weight_decay`; `bc1`/`bc2` are the bias corrections `1 - beta^t`.
-    #[fusion(meta = |p, _g, m, v, _lr, _b1, _b2, _eps, _decay, _bc1, _bc2, _max_norm| (p.clone(), m.clone(), v.clone()))]
+    /// One AdamW step on a whole tensor. The gradient is first multiplied by `grad_scale` (1 / loss scale), then
+    /// clipped to L2 norm `max_norm` if `max_norm > 0` (per tensor, like Burn's `GradientClippingConfig::Norm`).
+    /// If the gradient is not finite (only checked when its norm is computed: `max_norm > 0` or `grad_scale != 1`),
+    /// the tensor is left unchanged. Returns `(param, moment_1, moment_2, flag_out)`, where `flag` `[1]` is a running
+    /// count of tensors with non-finite gradients (`flag_out = flag + 0 or 1`). `decay` is `lr * weight_decay`;
+    /// `bc1`/`bc2` are the bias corrections `1 - beta^t`.
+    #[fusion(meta = |p, _g, m, v, flag, _lr, _b1, _b2, _eps, _decay, _bc1, _bc2, _max_norm, _gs| (p.clone(), m.clone(), v.clone(), flag.clone()))]
     #[allow(clippy::too_many_arguments)]
     fn adamw_step(
         p: FloatTensor<Self>,
         g: FloatTensor<Self>,
         m: FloatTensor<Self>,
         v: FloatTensor<Self>,
+        flag: FloatTensor<Self>,
         lr: f32,
         beta1: f32,
         beta2: f32,
@@ -70,11 +86,11 @@ pub trait YoloKernels: Backend {
         bc1: f32,
         bc2: f32,
         max_norm: f32,
-    ) -> (FloatTensor<Self>, FloatTensor<Self>, FloatTensor<Self>);
+        grad_scale: f32,
+    ) -> (FloatTensor<Self>, FloatTensor<Self>, FloatTensor<Self>, FloatTensor<Self>);
 }
 
 impl YoloKernels for burn_cubecl::CubeBackend {
-
     fn channel_bias_add(x: FloatTensor<Self>, bias: FloatTensor<Self>) -> FloatTensor<Self> {
         use burn::backend::ops::FloatTensorOps;
         let c = x.shape()[1];
@@ -87,25 +103,25 @@ impl YoloKernels for burn_cubecl::CubeBackend {
 
     #[allow(clippy::too_many_arguments)]
     fn adamw_step(
-        p: FloatTensor<Self>, g: FloatTensor<Self>, m: FloatTensor<Self>, v: FloatTensor<Self>,
-        lr: f32, beta1: f32, beta2: f32, eps: f32, decay: f32, bc1: f32, bc2: f32, max_norm: f32,
-    ) -> (FloatTensor<Self>, FloatTensor<Self>, FloatTensor<Self>) {
-        kernel::adamw_step(p, g, m, v, lr, beta1, beta2, eps, decay, bc1, bc2, max_norm)
+        p: FloatTensor<Self>, g: FloatTensor<Self>, m: FloatTensor<Self>, v: FloatTensor<Self>, flag: FloatTensor<Self>,
+        lr: f32, beta1: f32, beta2: f32, eps: f32, decay: f32, bc1: f32, bc2: f32, max_norm: f32, grad_scale: f32,
+    ) -> (FloatTensor<Self>, FloatTensor<Self>, FloatTensor<Self>, FloatTensor<Self>) {
+        kernel::adamw_step(p, g, m, v, flag, lr, beta1, beta2, eps, decay, bc1, bc2, max_norm, grad_scale)
     }
 
-    fn batch_norm_silu_backward(
-        x: FloatTensor<Self>,
-        gamma: FloatTensor<Self>,
-        beta: FloatTensor<Self>,
-        stats: FloatTensor<Self>,
-        grad: FloatTensor<Self>,
-        eps: f32,
+    fn batch_norm_act_backward(
+        x: FloatTensor<Self>, gamma: FloatTensor<Self>, beta: FloatTensor<Self>, stats: FloatTensor<Self>, grad: FloatTensor<Self>,
+        eps: f32, act: bool,
     ) -> (FloatTensor<Self>, FloatTensor<Self>) {
-        kernel::batch_norm_silu_backward(x, gamma, beta, stats, grad, eps)
+        kernel::batch_norm_act_backward(x, gamma, beta, stats, grad, eps, act)
     }
 
-    fn batch_norm_silu_train(x: FloatTensor<Self>, gamma: FloatTensor<Self>, beta: FloatTensor<Self>, eps: f32) -> (FloatTensor<Self>, FloatTensor<Self>) {
-        kernel::batch_norm_silu_train(x, gamma, beta, eps)
+    #[allow(clippy::too_many_arguments)]
+    fn batch_norm_act_train(
+        x: FloatTensor<Self>, gamma: FloatTensor<Self>, beta: FloatTensor<Self>, running_mean: FloatTensor<Self>,
+        running_var: FloatTensor<Self>, eps: f32, momentum: f32, act: bool,
+    ) -> (FloatTensor<Self>, FloatTensor<Self>, FloatTensor<Self>, FloatTensor<Self>) {
+        kernel::batch_norm_act_train(x, gamma, beta, running_mean, running_var, eps, momentum, act)
     }
 
     fn scale_shift_silu(x: FloatTensor<Self>, scale: FloatTensor<Self>, shift: FloatTensor<Self>) -> FloatTensor<Self> {
@@ -114,7 +130,6 @@ impl YoloKernels for burn_cubecl::CubeBackend {
 }
 
 impl<B: Backend + YoloKernels, C: CheckpointStrategy> YoloKernels for Autodiff<B, C> {
-
     fn channel_sum(x: FloatTensor<Self>) -> FloatTensor<Self> {
         FloatTensor::<Self>::new(B::channel_sum(x.into_primitive()))
     }
@@ -144,36 +159,37 @@ impl<B: Backend + YoloKernels, C: CheckpointStrategy> YoloKernels for Autodiff<B
 
     #[allow(clippy::too_many_arguments)]
     fn adamw_step(
-        p: FloatTensor<Self>, g: FloatTensor<Self>, m: FloatTensor<Self>, v: FloatTensor<Self>,
-        lr: f32, beta1: f32, beta2: f32, eps: f32, decay: f32, bc1: f32, bc2: f32, max_norm: f32,
-    ) -> (FloatTensor<Self>, FloatTensor<Self>, FloatTensor<Self>) {
+        p: FloatTensor<Self>, g: FloatTensor<Self>, m: FloatTensor<Self>, v: FloatTensor<Self>, flag: FloatTensor<Self>,
+        lr: f32, beta1: f32, beta2: f32, eps: f32, decay: f32, bc1: f32, bc2: f32, max_norm: f32, grad_scale: f32,
+    ) -> (FloatTensor<Self>, FloatTensor<Self>, FloatTensor<Self>, FloatTensor<Self>) {
         // Optimiser updates are never differentiated: run on the primitives, untracked.
-        let (p, m, v) = B::adamw_step(
-            p.into_primitive(), g.into_primitive(), m.into_primitive(), v.into_primitive(),
-            lr, beta1, beta2, eps, decay, bc1, bc2, max_norm,
+        let (p, m, v, f) = B::adamw_step(
+            p.into_primitive(), g.into_primitive(), m.into_primitive(), v.into_primitive(), flag.into_primitive(),
+            lr, beta1, beta2, eps, decay, bc1, bc2, max_norm, grad_scale,
         );
-        (FloatTensor::<Self>::new(p), FloatTensor::<Self>::new(m), FloatTensor::<Self>::new(v))
+        (FloatTensor::<Self>::new(p), FloatTensor::<Self>::new(m), FloatTensor::<Self>::new(v), FloatTensor::<Self>::new(f))
     }
 
-    fn batch_norm_silu_backward(
-        x: FloatTensor<Self>,
-        gamma: FloatTensor<Self>,
-        beta: FloatTensor<Self>,
-        stats: FloatTensor<Self>,
-        grad: FloatTensor<Self>,
-        eps: f32,
+    fn batch_norm_act_backward(
+        x: FloatTensor<Self>, gamma: FloatTensor<Self>, beta: FloatTensor<Self>, stats: FloatTensor<Self>, grad: FloatTensor<Self>,
+        eps: f32, act: bool,
     ) -> (FloatTensor<Self>, FloatTensor<Self>) {
         // Only called from backward passes, which are not differentiated again: run on the primitives, untracked.
-        let (dx, red) = B::batch_norm_silu_backward(
-            x.into_primitive(), gamma.into_primitive(), beta.into_primitive(), stats.into_primitive(), grad.into_primitive(), eps,
+        let (dx, red) = B::batch_norm_act_backward(
+            x.into_primitive(), gamma.into_primitive(), beta.into_primitive(), stats.into_primitive(), grad.into_primitive(), eps, act,
         );
         (FloatTensor::<Self>::new(dx), FloatTensor::<Self>::new(red))
     }
 
-    fn batch_norm_silu_train(x: FloatTensor<Self>, gamma: FloatTensor<Self>, beta: FloatTensor<Self>, eps: f32) -> (FloatTensor<Self>, FloatTensor<Self>) {
+    #[allow(clippy::too_many_arguments)]
+    fn batch_norm_act_train(
+        x: FloatTensor<Self>, gamma: FloatTensor<Self>, beta: FloatTensor<Self>, running_mean: FloatTensor<Self>,
+        running_var: FloatTensor<Self>, eps: f32, momentum: f32, act: bool,
+    ) -> (FloatTensor<Self>, FloatTensor<Self>, FloatTensor<Self>, FloatTensor<Self>) {
         #[derive(Debug)]
         struct BnBackward {
             eps: f32,
+            act: bool,
         }
 
         impl<B: Backend + YoloKernels> Backward<B, 3> for BnBackward {
@@ -185,7 +201,7 @@ impl<B: Backend + YoloKernels, C: CheckpointStrategy> YoloKernels for Autodiff<B
                 let g = grads.consume::<B>(&ops.node);
                 let (x, gamma, beta, stats) = ops.state;
                 let c = x.shape()[1];
-                let (dx, red) = B::batch_norm_silu_backward(x, gamma, beta, stats, g, self.eps);
+                let (dx, red) = B::batch_norm_act_backward(x, gamma, beta, stats, g, self.eps, self.act);
 
                 if let Some(node) = node_x {
                     grads.register::<B>(node.id, dx);
@@ -202,14 +218,18 @@ impl<B: Backend + YoloKernels, C: CheckpointStrategy> YoloKernels for Autodiff<B
         }
 
         let (xp, gp, bp) = (x.primitive().clone(), gamma.primitive().clone(), beta.primitive().clone());
-        let prep = BnBackward { eps }.prepare::<C>([x.node(), gamma.node(), beta.node()]).compute_bound().stateful();
-        let (y, stats) = B::batch_norm_silu_train(x.into_primitive(), gamma.into_primitive(), beta.into_primitive(), eps);
+        let prep = BnBackward { eps, act }.prepare::<C>([x.node(), gamma.node(), beta.node()]).compute_bound().stateful();
+        let (y, stats, rm, rv) = B::batch_norm_act_train(
+            x.into_primitive(), gamma.into_primitive(), beta.into_primitive(), running_mean.into_primitive(), running_var.into_primitive(),
+            eps, momentum, act,
+        );
+        let (rm, rv) = (FloatTensor::<Self>::new(rm), FloatTensor::<Self>::new(rv));
         match prep {
             OpsKind::Tracked(prep) => {
                 let y = prep.finish((xp, gp, bp, stats.clone()), y);
-                (y, FloatTensor::<Self>::new(stats))
+                (y, FloatTensor::<Self>::new(stats), rm, rv)
             }
-            OpsKind::UnTracked(prep) => (prep.finish(y), FloatTensor::<Self>::new(stats)),
+            OpsKind::UnTracked(prep) => (prep.finish(y), FloatTensor::<Self>::new(stats), rm, rv),
         }
     }
 
@@ -271,18 +291,40 @@ pub fn scale_shift_silu(x: Tensor<4>, scale: Tensor<1>, shift: Tensor<1>) -> Ten
     Tensor::from_dispatch(<Dispatch as YoloKernels>::scale_shift_silu(x.into_dispatch(), scale.into_dispatch(), shift.into_dispatch()))
 }
 
-/// Fused training-mode BatchNorm + SiLU. Returns the activation and `[2, C]` batch statistics (mean, biased variance);
-/// the caller updates running statistics from them.
+/// Fused training-mode BatchNorm with optional SiLU (`act`), including the running-statistics update
+/// (`running = (1 - momentum) * running + momentum * batch`, biased batch variance, as Burn's `BatchNorm`).
+/// `x` may be f16 (the statistics and parameters stay f32; the output has the dtype of `x`).
+/// Returns `(y, stats [2, C] = [mean; variance], new running mean, new running var)`.
+#[allow(clippy::too_many_arguments)]
+pub fn batch_norm_act_train(
+    x: Tensor<4>,
+    gamma: Tensor<1>,
+    beta: Tensor<1>,
+    running_mean: Tensor<1>,
+    running_var: Tensor<1>,
+    eps: f32,
+    momentum: f32,
+    act: bool,
+) -> (Tensor<4>, Tensor<2>, Tensor<1>, Tensor<1>) {
+    let (y, stats, rm, rv) = <Dispatch as YoloKernels>::batch_norm_act_train(
+        x.into_dispatch(), gamma.into_dispatch(), beta.into_dispatch(), running_mean.into_dispatch(), running_var.into_dispatch(),
+        eps, momentum, act,
+    );
+    (Tensor::from_dispatch(y), Tensor::from_dispatch(stats), Tensor::from_dispatch(rm), Tensor::from_dispatch(rv))
+}
+
+/// Fused training-mode BatchNorm + SiLU without running statistics. Returns the activation and `[2, C]` batch statistics
+/// (mean, biased variance).
 pub fn batch_norm_silu_train(x: Tensor<4>, gamma: Tensor<1>, beta: Tensor<1>, eps: f32) -> (Tensor<4>, Tensor<2>) {
-    let (y, stats) = <Dispatch as YoloKernels>::batch_norm_silu_train(x.into_dispatch(), gamma.into_dispatch(), beta.into_dispatch(), eps);
-    (Tensor::from_dispatch(y), Tensor::from_dispatch(stats))
+    let (c, dev) = (gamma.dims()[0], gamma.device());
+    let (y, stats, _, _) = batch_norm_act_train(x, gamma, beta, Tensor::zeros([c], &dev), Tensor::ones([c], &dev), eps, 0.0, true);
+    (y, stats)
 }
 
 /// `x + bias[c]` (`x`: `[N, C, H, W]`, `bias`: `[C]`) whose bias gradient uses a fast custom channel reduction.
 pub fn channel_bias_add(x: Tensor<4>, bias: Tensor<1>) -> Tensor<4> {
     Tensor::from_dispatch(<Dispatch as YoloKernels>::channel_bias_add(x.into_dispatch(), bias.into_dispatch()))
 }
-
 
 /// Turn on CubeCL's persistent kernel cache (compiled SPIR-V is kept in CubeCL's environment database), so only the
 /// first run pays the 2-3 minute kernel compilation; `YOLO_NO_KERNEL_CACHE=1` disables it.
@@ -295,13 +337,17 @@ pub fn channel_bias_add(x: Tensor<4>, bias: Tensor<1>) -> Tensor<4> {
 pub fn configure_cubecl(fresh_autotune: bool) {
     use burn_cubecl::cubecl::config::{CubeClRuntimeConfig, RuntimeConfig};
     // Persisted autotune keys do not record the f32 stage precision (local cubek-matmul patch,
-    // `CUBEK_F32_STAGE`), so each setting gets its own CubeCL environment (database file); otherwise kernel
-    // choices tuned for one would be reused for the other.
+    // `CUBEK_F32_STAGE`), so each setting (and mixed precision, below) gets its own CubeCL environment (database
+    // file); otherwise kernel choices tuned for one would be reused for the other.
     let mut cfg = CubeClRuntimeConfig::from_current_dir().override_from_env();
     if let Ok(stage) = std::env::var("CUBEK_F32_STAGE")
         && matches!(stage.as_str(), "f16" | "bf16")
     {
         cfg.environment.name = format!("{}-f32stage-{stage}", cfg.environment.name);
+    }
+    // Mixed-precision runs (YOLO_AMP) tune different kernels for the same layers; keep their stored choices apart.
+    if std::env::var_os("YOLO_AMP").is_some_and(|v| v != "0") {
+        cfg.environment.name = format!("{}-amp", cfg.environment.name);
     }
     if std::env::var_os("YOLO_NO_KERNEL_CACHE").is_none() {
         cfg.compilation.cache = true;

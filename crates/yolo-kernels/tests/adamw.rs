@@ -63,3 +63,42 @@ fn fused_norm_clipping_matches_burn_clipping() {
     compare_clipped([1000], 0.0, 1.0);
 }
 
+
+/// A gradient scaled by the loss scale gives the same step as the unscaled gradient (with and without clipping), on
+/// both the single-workgroup path (small tensors) and the two-kernel path.
+#[test]
+fn loss_scaled_gradients_are_unscaled_before_clipping_and_update() {
+    use yolo_kernels::optim::LossScale;
+    let dev = Device::vulkan(Default::default());
+    for (shape, max_norm) in [([7usize, 5], 0.0f32), ([7, 5], 1.0), ([300, 200], 0.0), ([300, 200], 10.0)] {
+        let plain = FusedAdamW { max_norm, ..FusedAdamW::default() };
+        let scaled = FusedAdamW { max_norm, ..FusedAdamW::default().with_loss_scale(LossScale::new(1024.0)) };
+        let init = Tensor::<2>::random(shape, Distribution::Normal(0.0, 0.5), &dev);
+        let grad = Tensor::<2>::random(shape, Distribution::Normal(0.0, 1.0), &dev);
+        let (pa, _) = plain.step(0.01, init.clone(), grad.clone(), None);
+        let (pb, _) = scaled.step(0.01, init, grad.mul_scalar(1024.0), None);
+        let d = rel_diff(pb, pa);
+        assert!(d < 1e-5, "{shape:?} max_norm {max_norm}: {d}");
+        assert_eq!(scaled.loss_scale.take_overflow().unwrap().into_scalar::<f32>(), 0.0);
+    }
+}
+
+/// A non-finite gradient leaves the parameter and moments unchanged and is counted in the overflow flag.
+#[test]
+fn non_finite_gradients_skip_the_tensor_and_are_counted() {
+    use yolo_kernels::optim::LossScale;
+    let dev = Device::vulkan(Default::default());
+    let opt = FusedAdamW::default().with_loss_scale(LossScale::new(256.0));
+    for n in [10usize, 40_000] {
+        let init = Tensor::<1>::random([n], Distribution::Normal(0.0, 0.5), &dev);
+        let mut g = vec![0.5f32; n];
+        g[n / 2] = if n == 10 { f32::INFINITY } else { f32::NAN };
+        let grad = Tensor::<1>::from_data(burn::tensor::TensorData::new(g, [n]), &dev);
+        let (p, s) = opt.step(0.01, init.clone(), grad, None);
+        assert_eq!(rel_diff(p, init), 0.0, "n {n}: parameter changed");
+        assert_eq!(s.unwrap().momentum.moment_1.abs().max().into_scalar::<f32>(), 0.0);
+    }
+    // a finite step in between does not add to the count
+    let (_, _) = opt.step(0.01, Tensor::<1>::zeros([4], &dev), Tensor::<1>::ones([4], &dev), None);
+    assert_eq!(opt.loss_scale.take_overflow().unwrap().into_scalar::<f32>(), 2.0);
+}
