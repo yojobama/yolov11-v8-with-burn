@@ -251,6 +251,10 @@ Measured and not kept:
   readback then waits for the whole step. Summing losses on the GPU and reading every 50 iterations: no change. The
   per-iteration readback is not what limits the loop.
 - A fused EMA kernel: slower than Burn's own fusion of the three EMA ops.
+- Preparing batches ahead on a separate thread (next epoch's loader started early, device tensors created ahead of the
+  step): the 3-4 ms/iter of "wait data" went to 0 but reappeared as forward-enqueue time, 6.14 -> 6.28 s/epoch. The wait
+  overlaps with GPU work already queued (the backward pass and optimizer step), so it was never on the critical path; the
+  upload itself is already asynchronous (queued on Burn's stream, ~10 MB of u8 per batch).
 - mimalloc as global allocator: perf showed the device thread blocking in glibc `free` (arena lock), but replacing the
   allocator did not change iteration time.
 
