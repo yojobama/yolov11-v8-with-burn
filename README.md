@@ -484,3 +484,25 @@ Ruled out:
   size, so it was left as is.
 - **The convolution crate's own stage-size heuristic** (`cubek-convolution`, `convolution_matmul_selection`). It is
   not called by any of these kernels; they go through cubek-matmul's plane selector.
+
+### Async-compute queue: measured, not adopted
+
+RADV exposes family 0 (graphics + compute + transfer, 1 queue) and family 1 (compute + transfer, 4 queues; AMD's
+async-compute queues). Both CubeCL's Vulkan device setup (`cubecl-wgpu/src/backend/vulkan.rs`,
+`let family_index = 0; //TODO`) and wgpu always use one queue of family 0. CubeCL's Vulkan backend is the
+`cubecl-wgpu` runtime with CubeCL's own SPIR-V compiler: it creates the device itself, and wgpu then records and
+submits on it.
+
+A local `cubecl-wgpu` patch picked family 1 instead (commit "Experiment: CUBECL_VK_QUEUE=compute ...", removed in
+the next commit). `bench --train`, b8, 640 px, AMP, f16 stage, fresh autotune, alternating runs:
+
+| | graphics queue (family 0) | async-compute queue (family 1) |
+|---|---|---|
+| YOLOv8n | 61.3 / 63.1 / 62.7 ms (mean 62.4) | 63.7 / 63.9 / 64.2 ms (mean 63.9) |
+| YOLO11n | 63.1 / 69.7 ms (mean 66.4) | 73.2 / 74.3 ms (mean 73.8) |
+
+The compute queue was slower in every pair. Async-compute queues run on the same compute units; they help when work
+from several queues can overlap, and CubeCL submits one ordered stream. The validation layer also reported 20
+errors per run on family 1 (`VUID-vkCmdPipelineBarrier-srcStageMask-06461` / `dstStageMask-06462`): wgpu-hal's
+buffer barriers name vertex and fragment shader stages, which a compute-only queue does not have. The graphics
+queue has none. Using family 1 properly would also need a wgpu-hal patch, for a loss.
