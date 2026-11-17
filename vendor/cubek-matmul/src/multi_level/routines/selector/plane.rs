@@ -135,12 +135,28 @@ pub fn infer_blueprint_plane(
         ));
     }
 
-    let (rows_per_plane, mut stage_size_m, mut partition_shape_n) = select_size(
+    let (mut rows_per_plane, mut stage_size_m, mut partition_shape_n) = select_size(
         options.multi_row_strategy,
         row_count as usize,
         tile_size.m() as usize,
         problem.m,
     );
+    // Local patch (burn-test): tiling variants an autotune candidate asks for ([`with_plane_tiling`]), or the
+    // experimental override `CUBEK_PLANE_TILING=rows,stage_m,part_n,part_k` (0 keeps the heuristic's value).
+    let hint = PLANE_TILING_HINT.with(|h| h.get());
+    if let Some(h) = hint {
+        rows_per_plane = (rows_per_plane as u32 * h.rows_mul).max(1) as usize;
+        stage_size_m = ((stage_size_m as u32 * h.stage_m_mul) / h.stage_m_div).max(1) as usize;
+        // never wider than the problem: n tiles beyond it would only add padding work
+        let n_tiles = (problem.n as u32).div_ceil(tile_size.n()).next_power_of_two();
+        partition_shape_n = ((partition_shape_n as u32 * h.part_n_mul) / h.part_n_div).clamp(1, n_tiles.max(1)) as usize;
+    }
+    let forced = plane_tiling_override();
+    if let Some([r, s, n, _]) = forced {
+        if r > 0 { rows_per_plane = r as usize; }
+        if s > 0 { stage_size_m = s as usize; }
+        if n > 0 { partition_shape_n = n as usize; }
+    }
 
     if options.swizzled {
         if problem.lhs_layout == MatrixLayout::ColMajor {
@@ -176,6 +192,22 @@ pub fn infer_blueprint_plane(
                 partition_shape_k /= 2;
             }
         }
+    }
+
+    if let Some(h) = hint
+        && h.part_k > 0
+    {
+        partition_shape_k = h.part_k;
+    }
+    if let Some([_, _, _, k]) = forced {
+        if k > 0 { partition_shape_k = k; }
+    }
+    if std::env::var_os("CUBEK_PLANE_TILING_LOG").is_some() {
+        eprintln!(
+            "plane tiling m={} n={} k={} plane={} -> rows={} stage_m={} part_n={} part_k={} stage={:?}",
+            problem.m, problem.n, problem.k, plane_dim, rows_per_plane, stage_size_m, partition_shape_n,
+            partition_shape_k, dtypes.lhs_stage
+        );
     }
 
     let tiles_per_partition = PartitionSize::new(
@@ -247,6 +279,56 @@ pub fn infer_blueprint_plane(
     }
 
     Ok((builder.build(), dtypes))
+}
+
+/// Local patch (burn-test): a change to the plane selector's tiling, relative to what its heuristic picks, so that
+/// autotune can try several tilings of one kernel per problem shape.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub struct PlaneTilingHint {
+    /// Rows of tiles each plane computes, times this.
+    pub rows_mul: u32,
+    /// Planes along m per stage, times `stage_m_mul / stage_m_div`.
+    pub stage_m_mul: u32,
+    pub stage_m_div: u32,
+    /// Tiles along n per plane, times `part_n_mul / part_n_div` (capped at the problem's width).
+    pub part_n_mul: u32,
+    pub part_n_div: u32,
+    /// Tiles along k per stage step (0 = the heuristic's).
+    pub part_k: u32,
+}
+
+impl PlaneTilingHint {
+    pub const DEFAULT: Self = Self { rows_mul: 1, stage_m_mul: 1, stage_m_div: 1, part_n_mul: 1, part_n_div: 1, part_k: 0 };
+}
+
+thread_local! {
+    static PLANE_TILING_HINT: std::cell::Cell<Option<PlaneTilingHint>> = const { std::cell::Cell::new(None) };
+}
+
+/// Runs `f` with the plane selector applying `hint` to every blueprint it infers on this thread.
+/// `CUBEK_PLANE_TILING_VARIANTS=0` ignores the hint (A/B switch: the variants then repeat the default tiling).
+pub fn with_plane_tiling<R>(hint: PlaneTilingHint, f: impl FnOnce() -> R) -> R {
+    static OFF: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
+    if *OFF.get_or_init(|| std::env::var("CUBEK_PLANE_TILING_VARIANTS").is_ok_and(|v| v == "0")) {
+        return f();
+    }
+    struct Reset(Option<PlaneTilingHint>);
+    impl Drop for Reset {
+        fn drop(&mut self) {
+            PLANE_TILING_HINT.with(|h| h.set(self.0));
+        }
+    }
+    let _reset = Reset(PLANE_TILING_HINT.with(|h| h.replace(Some(hint))));
+    f()
+}
+
+fn plane_tiling_override() -> Option<[u32; 4]> {
+    static V: std::sync::OnceLock<Option<[u32; 4]>> = std::sync::OnceLock::new();
+    *V.get_or_init(|| {
+        let s = std::env::var("CUBEK_PLANE_TILING").ok()?;
+        let v: Vec<u32> = s.split(',').map(|x| x.trim().parse().expect("CUBEK_PLANE_TILING")).collect();
+        Some(v.try_into().expect("CUBEK_PLANE_TILING needs 4 values"))
+    })
 }
 
 /// All modes currently use atom size 16

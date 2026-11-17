@@ -37,7 +37,7 @@ pub fn dgrad_autotune<const N: usize>(
     // No CMMA for TMA because swizzling will be mandatory for good performance on dgrad.
     let tune_id = CubeTuneId::new(&out_grad.client, &out_grad.device);
     let tunables = TUNER.init(&tune_id, || {
-        TunableSet::new(create_key::<N>, create_dgrad_input::<N>)
+        let mut set = TunableSet::new(create_key::<N>, create_dgrad_input::<N>)
             .with(Tunable::new(
                 "dgrad_fallback",
                 |(out_grad, weights, input_shape, options)| {
@@ -191,7 +191,16 @@ pub fn dgrad_autotune<const N: usize>(
                         AcceleratedTileKind::Mma,
                     )
                 },
-            ))
+            ));
+        // Local patch (burn-test): more tilings of the matrix-unit kernel
+        for (name, hint) in crate::kernel::conv::PLANE_TILING_VARIANTS {
+            set = set.with(Tunable::new(name, move |(a, b, c, d)| {
+                cubek::matmul::multi_level::routines::with_plane_tiling(hint, || {
+                    dgrad_gemm_simple_sync(a, b, c, d, AcceleratedTileKind::Cmma)
+                })
+            }));
+        }
+        set
     });
 
     TUNER.execute(

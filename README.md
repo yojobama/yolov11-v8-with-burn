@@ -60,6 +60,7 @@ sizes (attribute < 13, input ≥ 13), `Resize` `roi` input, IR version.
 |---|---|---|
 | forward | 318 img/s | 425 img/s |
 | train step | 70 img/s (114 ms; first step ~115 s), 43 img/s (186 ms) with `YOLO_NO_FUSED=1` | 62 img/s (129 ms) |
+| train step, round 8, `CUBEK_F32_STAGE=f16 YOLO_AMP=1` | 132 img/s (60.7 ms; first step ~58 s) | |
 
 YOLO11n trained from scratch for 60 epochs on 512 synthetic 128 px images reaches mAP50 0.73 / mAP50-95 0.43 with no NaNs.
 
@@ -428,3 +429,58 @@ usual run-to-run spread.
 
 The loss scale settled at 4096 (YOLOv8n) and 2048 (YOLO11n) after 4-5 overflow steps in the first epoch. Each row is a
 single seed. YOLO11n under AMP started slower but ended level with f32.
+
+### Round 8: matrix-unit tile sizes for RDNA4
+
+The implicit-GEMM convolutions (`MatmulEntry` in the profile) took 54 % of a YOLOv8n AMP step. CubeCL gives each of
+them a single tiling from one heuristic, which on this GPU (wave64, f16 stages) works out as:
+- 4 planes (waves) per workgroup, each owning a 16x64 strip of the output (1x4 WMMA tiles of 16x16x16);
+- a 64x64 workgroup tile and a k step of 64;
+- 2 planes and a 32x32 tile when the layer has 64 or fewer output channels, which covers most of YOLOv8n's large
+  feature maps (m = 12800-204800 rows).
+
+**No single tiling is better.** With an experimental override (`CUBEK_PLANE_TILING`, see `vendor/README.md`)
+applied to every convolution, fresh autotune, YOLOv8n AMP:
+
+| override (rows, planes, n tiles, k tiles) | ms/step |
+|---|---|
+| heuristic | 65.9 |
+| 2 rows per plane | 66.4 |
+| 2, 2, 2, 4 | 66.2 |
+| k step 128 / 32 | 69.6 / 65.5 |
+| 1 plane / 1 n tile | 74.1 / 72.4 |
+
+**Per shape, the heuristic is rarely the best.** So autotune now also gets 8 relative variants of the same kernel
+(local burn-cubecl and cubek-matmul patches): 2 or 4 rows of tiles per plane, 2x or 4x the n tiles, half the n
+tiles, and a 128-deep k step, plus combinations. The autotune log of a YOLOv8n AMP run shows:
+- 3x3 convs mostly take 2-4 rows by 2x n, 10-15 % faster than the heuristic;
+- 1x1 convs take 2 rows, about 15 % faster;
+- weight gradients (long k, small m and n) take half n with the deep k step;
+- the heuristic's own tiling still wins 5 of about 100 shapes.
+
+Every variant is checked against the direct kernels for forward, input and weight gradients
+(`crates/yolo-kernels/tests/conv_tiling.rs`; the test covers 20 distinct tilings).
+
+A/B in one binary (`CUBEK_PLANE_TILING_VARIANTS=0` makes the variants repeat the default tiling), `bench --train`,
+b8, 640 px, f16 stage, fresh autotune, alternating runs:
+
+| | variants off | variants on |
+|---|---|---|
+| YOLOv8n, AMP | 64.4 / 65.2 / 67.2 ms | 60.7 / 60.9 / 60.1 ms |
+| YOLOv8n, f32 activations | 71.8 / 71.8 ms | 69.8 / 68.4 ms |
+| YOLO11n, AMP | 61.7 / 62.3 / 62.1 ms | 63.4 / 60.0 / 60.2 ms |
+| YOLOv8n forward only (AMP bench) | 15.6 ms | 13.8 ms |
+
+In a profiled YOLOv8n AMP step (kernels serialised), the implicit-GEMM and matmul kernels went from 73.6 to 60.8 ms,
+and the whole step from 112.4 to 99.7 ms.
+- Tuning cost: with the kernel cache warm, the first step takes about 58 s either way. The first run after a build
+  compiles the new kernels once (1.5-3 min).
+- Spread: one earlier YOLO11n AMP run measured 76.5 ms. Fresh autotune occasionally picks a poor kernel on a noisy
+  measurement, and more candidates give it more chances. Today's YOLO11n baseline (62 ms) also reads lower than
+  round 7's (67 ms), so compare within one A/B rather than across rounds.
+
+Ruled out:
+- **Wave32 planes.** CubeCL uses wave64 on this discrete GPU and Burn's runtime offers no way to pin the subgroup
+  size, so it was left as is.
+- **The convolution crate's own stage-size heuristic** (`cubek-convolution`, `convolution_matmul_selection`). It is
+  not called by any of these kernels; they go through cubek-matmul's plane selector.

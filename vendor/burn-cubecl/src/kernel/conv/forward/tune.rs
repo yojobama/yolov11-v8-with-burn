@@ -61,7 +61,7 @@ pub fn conv_autotune<const N: usize>(
 
     let tune_id = CubeTuneId::new(&input.client, &input.device);
     let tunables = TUNER.init(&tune_id, || {
-        TunableSet::new(create_key::<N>, create_conv_input::<N>)
+        let mut set = TunableSet::new(create_key::<N>, create_conv_input::<N>)
             .with(Tunable::new(
                 "conv_direct",
                 |(input, weight, bias, options)| conv_direct::<N>(input, weight, bias, options),
@@ -214,7 +214,16 @@ pub fn conv_autotune<const N: usize>(
                 |(input, weight, bias, options)| {
                     conv_gemm_simple_tma(input, weight, bias, options, AcceleratedTileKind::Mma)
                 },
-            ))
+            ));
+        // Local patch (burn-test): more tilings of the matrix-unit kernel
+        for (name, hint) in crate::kernel::conv::PLANE_TILING_VARIANTS {
+            set = set.with(Tunable::new(name, move |(input, weight, bias, options)| {
+                cubek::matmul::multi_level::routines::with_plane_tiling(hint, || {
+                    conv_gemm_simple_sync(input, weight, bias, options, AcceleratedTileKind::Cmma)
+                })
+            }));
+        }
+        set
     });
 
     TUNER.execute(&tune_id, &client, tunables, (input, weight, bias, options))

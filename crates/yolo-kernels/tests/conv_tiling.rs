@@ -1,0 +1,96 @@
+// SPDX-License-Identifier: AGPL-3.0-or-later
+//! Each extra tiling of the matrix-unit (cmma) implicit-GEMM convolution that the local burn-cubecl patch offers to
+//! autotune (`vendor/burn-cubecl/src/kernel/conv/mod.rs`, `PLANE_TILING_VARIANTS`) must compute the same forward,
+//! input-gradient and weight-gradient results as the direct reference kernels. Autotune only measures speed, so a
+//! wrong tiling would otherwise be picked whenever it is fastest.
+use burn::backend::ops::FloatTensorOps;
+use burn::tensor::{DType, TensorData, ops::ConvOptions};
+use burn_cubecl::kernel::conv::{
+    ConvStrategy, conv_data_backward, conv_forward, conv_weight_backward, plane_tiling_variant_names,
+    with_plane_tiling_variant,
+};
+use burn_cubecl::{CubeBackend, CubeDevice, ops::into_data_sync, tensor::CubeTensor};
+
+fn lcg(n: usize, seed: u64, scale: f32) -> Vec<f32> {
+    let mut s = seed;
+    (0..n)
+        .map(|_| {
+            s = s.wrapping_mul(6364136223846793005).wrapping_add(1442695040888963407);
+            (((s >> 40) as f32 / (1u64 << 24) as f32) * 2.0 - 1.0) * scale
+        })
+        .collect()
+}
+
+fn to_vec(t: CubeTensor) -> Vec<f32> {
+    let t = burn_cubecl::kernel::cast(t, DType::F32);
+    into_data_sync(t).try_to_vec::<f32>().unwrap()
+}
+
+fn rel(got: &[f32], want: &[f32]) -> f64 {
+    assert_eq!(got.len(), want.len());
+    let (mut num, mut den) = (0f64, 0f64);
+    for (g, w) in got.iter().zip(want) {
+        num += (*g as f64 - *w as f64).powi(2);
+        den += (*w as f64).powi(2);
+    }
+    (num / den).sqrt()
+}
+
+#[test]
+fn every_cmma_tiling_variant_matches_the_direct_convolution() {
+    let dev = CubeDevice::vulkan(Default::default()).expect("vulkan device");
+    let up = |v: Vec<f32>, shape: [usize; 4], dtype: DType| {
+        let t = CubeBackend::float_from_data(TensorData::new(v, shape), &dev);
+        burn_cubecl::kernel::cast(t, dtype)
+    };
+    // (batch, c_in, c_out, kernel, stride, size): a 3x3, a strided 3x3 and a pointwise conv; channel counts that
+    // are not multiples of the stage widths, so the bounds checks are exercised too
+    let shapes = [(2, 64, 48, 3, 1, 20), (2, 32, 64, 3, 2, 24), (2, 96, 64, 1, 1, 16), (1, 16, 32, 3, 1, 40)];
+    let names = plane_tiling_variant_names();
+    let mut checked = 0;
+    for (b, ci, co, k, s, hw) in shapes {
+        let opt = ConvOptions::new([s, s], [k / 2, k / 2], [1, 1], 1);
+        let ho = (hw + 2 * (k / 2) - k) / s + 1;
+        let (xs, ws, gs) = ([b, ci, hw, hw], [co, ci, k, k], [b, co, ho, ho]);
+        let xv = lcg(xs.iter().product(), 1, 1.0);
+        let wv = lcg(ws.iter().product(), 2, 0.2);
+        let gv = lcg(gs.iter().product(), 3, 1.0);
+        let (x, w, g) = (up(xv, xs, DType::F16), up(wv, ws, DType::F16), up(gv, gs, DType::F16));
+        // f32 references from the direct kernels, on the same f16-rounded values
+        let f32_of = |t: &CubeTensor| burn_cubecl::kernel::cast(t.clone(), DType::F32);
+        let (x32, w32, g32) = (f32_of(&x), f32_of(&w), f32_of(&g));
+        let y_ref = to_vec(conv_forward(x32.clone(), w32.clone(), None, opt.clone(), ConvStrategy::Direct).unwrap());
+        let dw_ref = to_vec(conv_weight_backward(x32.clone(), g32.clone(), ws.into(), opt.clone(), ConvStrategy::Direct).unwrap());
+        let dx_ref = (s == 1).then(|| {
+            to_vec(conv_data_backward(g32.clone(), w32.clone(), xs.into(), opt.clone(), ConvStrategy::Direct).unwrap())
+        });
+
+        for (i, name) in names.iter().enumerate() {
+            let ctx = format!("{name}, {ci}->{co} {k}x{k} s{s} {hw}px");
+            let y = with_plane_tiling_variant(i, || {
+                conv_forward(x.clone(), w.clone(), None, opt.clone(), ConvStrategy::ImplicitGemm)
+            })
+            .unwrap_or_else(|e| panic!("{ctx}: forward rejected: {e:?}"));
+            let e = rel(&to_vec(y), &y_ref);
+            assert!(e < 2e-3, "{ctx}: forward rel error {e}");
+
+            let dw = with_plane_tiling_variant(i, || {
+                conv_weight_backward(x.clone(), g.clone(), ws.into(), opt.clone(), ConvStrategy::ImplicitGemm)
+            })
+            .unwrap_or_else(|e| panic!("{ctx}: weight gradient rejected: {e:?}"));
+            let e = rel(&to_vec(dw), &dw_ref);
+            assert!(e < 2e-3, "{ctx}: weight gradient rel error {e}");
+
+            if let Some(dx_ref) = &dx_ref {
+                let dx = with_plane_tiling_variant(i, || {
+                    conv_data_backward(g.clone(), w.clone(), xs.into(), opt.clone(), ConvStrategy::ImplicitGemm)
+                })
+                .unwrap_or_else(|e| panic!("{ctx}: input gradient rejected: {e:?}"));
+                let e = rel(&to_vec(dx), dx_ref);
+                assert!(e < 2e-3, "{ctx}: input gradient rel error {e}");
+            }
+            checked += 1;
+        }
+    }
+    assert_eq!(checked, shapes.len() * names.len());
+}

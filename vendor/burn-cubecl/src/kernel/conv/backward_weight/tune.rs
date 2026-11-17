@@ -37,7 +37,7 @@ pub fn wgrad_autotune<const N: usize>(
 
     let tune_id = CubeTuneId::new(&input.client, &input.device);
     let tunables = TUNER.init(&tune_id, || {
-        TunableSet::new(create_key::<N>, create_wgrad_input::<N>)
+        let mut set = TunableSet::new(create_key::<N>, create_wgrad_input::<N>)
             .with(Tunable::new(
                 "wgrad_fallback",
                 |(input, grad, shape, options)| {
@@ -194,7 +194,16 @@ pub fn wgrad_autotune<const N: usize>(
                 |(input, grad, shape, options)| {
                     wgrad_gemm_simple_tma(input, grad, shape, options, AcceleratedTileKind::Mma)
                 },
-            ))
+            ));
+        // Local patch (burn-test): more tilings of the matrix-unit kernel
+        for (name, hint) in crate::kernel::conv::PLANE_TILING_VARIANTS {
+            set = set.with(Tunable::new(name, move |(a, b, c, d)| {
+                cubek::matmul::multi_level::routines::with_plane_tiling(hint, || {
+                    wgrad_gemm_simple_sync(a, b, c, d, AcceleratedTileKind::Cmma)
+                })
+            }));
+        }
+        set
     });
 
     TUNER.execute(
