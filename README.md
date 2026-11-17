@@ -262,3 +262,33 @@ What limits the step now: the GPU is ~84-90 % busy (radeontop) and no host threa
 its CPU spinning on Burn's fusion queue (`ChannelDeviceHandle::submit_inner`), which in turn waits on the device thread
 (memory-pool bookkeeping, Vulkan submission). Burn makes ~1.25 M heap allocations per second (heaptrack; peak heap only 83 MB).
 The remaining gains are in fewer ops per step (each op costs host time in three threads) and in the convolution GEMMs.
+
+### Patched Burn/CubeCL (round 4): a gradient bug, and f16 matrix units for f32 training
+
+Two local patches, both in `vendor/` (see `vendor/README.md`; nothing is sent upstream):
+
+- **Bug fix in `burn-cubecl`** (pointwise conv gradients). A whole-model gradient comparison
+  (`examples/gradstep` + `scripts/compare_gradstep.py`) traced a wrong gradient to the detection head's 1x1 output
+  convs: their upstream gradient is a slice of the concatenated `[B, A, C]` head gradient, and Burn's pointwise im2col
+  gradient kernels ignored its batch stride, so batch items 1..B-1 used the wrong rows (input-gradient error 9x its
+  norm against an f64 reference; 1.5e-7 after the fix). The box/DFL branch and everything below it trained on
+  corrupted gradients whenever autotune picked these kernels. Regression test: `crates/yolo-kernels/tests/conv_sliced_grad.rs`.
+- **`CUBEK_F32_STAGE=f16`** (opt-in): RDNA4 has no TF32, so CubeCL never used the matrix units for f32 work. The patch
+  lets f32 matmuls/convs round inputs to f16 in shared memory and accumulate in f32 on the cooperative-matrix units.
+  Whole-model gradient vs f32: 1.4e-3 relative (bf16: 4 %, so f16 is the one to use).
+
+YOLOv8n on the 512-image synthetic set, 640 px, batch 8, 15 epochs:
+
+| Build | mAP50-95 @5 | @10 | @15 | s/epoch |
+|---|---|---|---|---|
+| before the fix | 0.091 | 0.523 | 0.804 | 6.6 |
+| fixed, f32 | 0.712 | 0.872 | 0.909 | 6.4 |
+| fixed, `CUBEK_F32_STAGE=f16` | 0.756 | 0.851 | 0.908 | 5.8 |
+
+`bench --train` (b8, 640 px): YOLOv8n 98.7 -> 78.3 ms/step (forward 34.4 -> 17.9 ms), YOLO11n 91.5 -> 82.5 ms with
+`CUBEK_F32_STAGE=f16`. Without loss scaling, f16 inputs flush gradients below ~6e-8 to zero (`examples/convcheck` with
+`CONVCHECK_UP_SCALE=1e-7`); this did not show in the model gradients above, but it is why the option stays opt-in.
+
+Other findings this round: a dedicated transfer queue is not used (wgpu opens one queue, family 0; RADV hides the
+SDMA queue unless `RADV_PERFTEST=transfer_queue`), and is not worth adding: a batch upload is ~0.4 ms of a ~100 ms
+step. `RUST_LOG=cubecl_wgpu=debug yolo-burn doctor` lists the device's cooperative-matrix configurations.

@@ -1,6 +1,7 @@
 [workspace]
 resolver = "3"
 members = ["crates/yolo-core", "crates/yolo-eval", "crates/yolo-data", "crates/yolo-train", "crates/yolo-export", "crates/yolo-kernels", "crates/yolo-cli"]
+exclude = ["vendor"]
 
 [workspace.package]
 version = "0.1.0"
@@ -16,3 +17,8 @@ safetensors = "0.6"
 
 [profile.dev.package."*"]
 opt-level = 3
+
+# Local patches of upstream crates (never pushed anywhere). See vendor/README.md.
+[patch.crates-io]
+cubek-matmul = { path = "vendor/cubek-matmul" }
+burn-cubecl = { path = "vendor/burn-cubecl" }

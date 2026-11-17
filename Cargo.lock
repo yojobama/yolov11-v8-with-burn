@@ -722,8 +722,6 @@ dependencies = [
 [[package]]
 name = "burn-cubecl"
 version = "0.23.0-pre.2"
-source = "registry+https://github.com/rust-lang/crates.io-index"
-checksum = "29d33b33f13e8e053065a8b8d17739dcff3e64871b1353454ff7e838e0150f24"
 dependencies = [
  "burn-backend",
  "burn-cubecl-fusion",
@@ -2172,8 +2170,6 @@ dependencies = [
 [[package]]
 name = "cubek-matmul"
 version = "0.4.0-pre.2"
-source = "registry+https://github.com/rust-lang/crates.io-index"
-checksum = "bfca8225c2859143e52b385584f71869977211f72744a052a5285e7b91092331"
 dependencies = [
  "bytemuck",
  "cubecl",
@@ -7312,6 +7308,7 @@ dependencies = [
  "anyhow",
  "burn",
  "clap",
+ "env_logger",
  "serde_json",
  "yolo-core",
  "yolo-data",

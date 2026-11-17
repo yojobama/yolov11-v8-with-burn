@@ -165,6 +165,8 @@ fn default_workers() -> usize {
 }
 
 fn main() -> Result<()> {
+    // RUST_LOG=<target>=debug shows library logs (e.g. cubecl_wgpu device capabilities)
+    env_logger::init();
     let cli = Cli::parse();
     yolo_kernels::configure_cubecl(matches!(cli.cmd, Cmd::Train { .. }));
     // YOLO_NO_FUSED=1 falls back to Burn's stock BatchNorm + SiLU in training (for A/B comparison).
