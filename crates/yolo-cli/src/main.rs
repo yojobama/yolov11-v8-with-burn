@@ -350,7 +350,7 @@ fn bench(model: &str, imgsz: usize, batch: usize, iters: usize, classes: usize, 
                 yolo_data::Label { cls: k % classes, x1: o, y1: o, x2: o + imgsz as f32 * 0.3, y2: o + imgsz as f32 * 0.25 }
             }).collect())
             .collect();
-        let step = |yolo: &mut Yolo, optim: &mut burn::optim::ModuleOptimizer| -> f32 {
+        let step = |yolo: &mut Yolo, optim: &mut burn::optim::ModuleOptimizer| -> Tensor<1> {
             let x = Tensor::<4>::random([batch, 3, imgsz, imgsz], Distribution::Default, &device);
             let t = targets_from(&labels, &device);
             let raw = yolo.forward(x);
@@ -358,7 +358,18 @@ fn bench(model: &str, imgsz: usize, batch: usize, iters: usize, classes: usize, 
             let v = loss.clone().detach();
             let grads = burn::optim::GradientsParams::from_grads(loss.backward(), &yolo.net);
             yolo.net = optim.step(1e-4, yolo.net.clone(), grads);
-            v.into_scalar() // read back only after the whole step is queued
+            v
+        };
+        // YOLO_BENCH_SYNC_EVERY=n: read the loss back every n steps (default 1, i.e. a full sync per step)
+        let sync_every: usize = std::env::var("YOLO_BENCH_SYNC_EVERY").ok().and_then(|s| s.parse().ok()).unwrap_or(1).max(1);
+        let mut pending = Vec::new();
+        let mut step = |yolo: &mut Yolo, optim: &mut burn::optim::ModuleOptimizer| -> f32 {
+            pending.push(step(yolo, optim));
+            if pending.len() >= sync_every {
+                pending.drain(..).map(|v| v.into_scalar::<f32>()).sum()
+            } else {
+                0.0
+            }
         };
         println!("compiling training kernels (first step is slow)...");
         let t0 = Instant::now();
@@ -368,8 +379,11 @@ fn bench(model: &str, imgsz: usize, batch: usize, iters: usize, classes: usize, 
             step(&mut yolo, &mut optim);
         }
         let t = Instant::now();
-        for _ in 0..iters {
-            step(&mut yolo, &mut optim);
+        for i in 0..iters {
+            let v = step(&mut yolo, &mut optim);
+            if i + 1 == iters && sync_every > 1 {
+                let _ = v + Tensor::<1>::zeros([1], &device).into_scalar::<f32>();
+            }
         }
         rate(&format!("{model} train    b{batch} {imgsz}px"), t.elapsed().as_secs_f64());
 

@@ -294,7 +294,15 @@ pub fn channel_bias_add(x: Tensor<4>, bias: Tensor<1>) -> Tensor<4> {
 /// Call before any device is created; settings from a `cubecl.toml` and other `CUBECL_*` variables are kept.
 pub fn configure_cubecl(fresh_autotune: bool) {
     use burn_cubecl::cubecl::config::{CubeClRuntimeConfig, RuntimeConfig};
+    // Persisted autotune keys do not record the f32 stage precision (local cubek-matmul patch,
+    // `CUBEK_F32_STAGE`), so each setting gets its own CubeCL environment (database file); otherwise kernel
+    // choices tuned for one would be reused for the other.
     let mut cfg = CubeClRuntimeConfig::from_current_dir().override_from_env();
+    if let Ok(stage) = std::env::var("CUBEK_F32_STAGE")
+        && matches!(stage.as_str(), "f16" | "bf16")
+    {
+        cfg.environment.name = format!("{}-f32stage-{stage}", cfg.environment.name);
+    }
     if std::env::var_os("YOLO_NO_KERNEL_CACHE").is_none() {
         cfg.compilation.cache = true;
     }

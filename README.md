@@ -292,3 +292,24 @@ YOLOv8n on the 512-image synthetic set, 640 px, batch 8, 15 epochs:
 Other findings this round: a dedicated transfer queue is not used (wgpu opens one queue, family 0; RADV hides the
 SDMA queue unless `RADV_PERFTEST=transfer_queue`), and is not worth adding: a batch upload is ~0.4 ms of a ~100 ms
 step. `RUST_LOG=cubecl_wgpu=debug yolo-burn doctor` lists the device's cooperative-matrix configurations.
+
+### Round 5: the host side, after the f16 stage
+
+With `CUBEK_F32_STAGE=f16`, `bench --train` (YOLOv8n, b8, 640 px) runs at ~72 ms/step with the GPU **~90 % busy**
+(radeontop), so host stalls are now worth at most ~7 ms. `perf` shows the three Burn threads (main, fusion `DSU`, device
+`DSD`) each on-CPU only 35-40 % of the time, mostly spinning on each other's queues; the device thread's top function is
+the memory pool's `MemoryPage::coalesce`. Tried, each with a patched Burn/CubeCL where needed, none kept:
+
+| Change | Result (ms/step, noise ~±1.5) |
+|---|---|
+| Device-channel batch 8 / 32 (stock) / 128 tasks (`cubecl-common`) | 74.5 / 72.7 / 75.1 |
+| Coalesce memory pages only when a reservation fails (`cubecl-server`) | 72.4 vs 72.1 |
+| Sync every 4 steps instead of every step (`YOLO_BENCH_SYNC_EVERY=4`) | 78.1 vs 79.9 (-2 %) |
+| EMA as one flat buffer (1 concat + 1 blend instead of 3 ops x ~300 tensors) | EMA enqueue 8.4 -> 4.3 ms, epoch 5.2 -> 5.5 s |
+
+Host time removed from one stage reappears as queue back-pressure in the next, because the GPU is the bottleneck: in
+the CubeCL kernel profile, matmul/conv kernels are 61 % of GPU time; 938 of 1430 launches per step run under 20 us.
+
+Kept: `YOLO_BENCH_SYNC_EVERY`, and a separate CubeCL environment (`target/environment/default-f32stage-f16.db`) when
+`CUBEK_F32_STAGE` is set. The persisted autotune keys do not record the stage precision, so a shared database made
+non-`train` commands reuse kernel choices tuned for f32 (f16 bench with stored results: 90.8 -> 81.5 ms).
