@@ -740,3 +740,57 @@ Where the remaining time could go, largest first:
   write straight into slices of the concatenated buffer would remove them.
 - The memory pool's `coalesce` and the per-tensor AdamW launches are host costs; they do not matter while the GPU
   is busy 95 % of the time.
+
+### Round 14: the round-13 profile's targets
+
+`bench --train`, b8, 640 px, AMP, fresh autotune (`CUBECL_AUTOTUNE_CACHE=0`), two alternating runs each:
+
+| | before | after |
+|---|---|---|
+| YOLOv8n | 34.9 / 35.0 ms | 34.2 / 34.2 ms |
+| YOLO11n | 40.1 / 39.5 ms | 38.6 / 38.2 ms |
+
+**Depthwise convolution gradients (YOLO11n; local burn-cubecl patch, see `vendor/README.md`).**
+- The input gradient of YOLO11n's seven 3x3 depthwise convolutions had no candidate but Burn's generic transposed
+  convolution, a scalar kernel (~340 us per layer). With stride 1 it is a depthwise convolution of the output
+  gradient with the flipped filter, so it now runs on the depthwise forward routine (~35-60 us).
+- The weight gradient (cubek's kernel reads the input and output gradient once per filter tap: 555 us per layer) has
+  a new candidate that keeps all nine tap sums in registers: 100-175 us.
+- YOLO11n: 40.1 / 39.5 -> 38.4 / 38.2 ms.
+- `YOLO_DW_F16=1` runs grouped convolutions in f16 under AMP (they ran in f32 because Burn's f16 depthwise kernels were
+  slow); no gain measured (38.6 / 38.9 ms), so it stays off.
+
+**Concatenation copies (local burn-cubecl patch).**
+- A channel `cat` of convolution outputs (NHWC buffers viewed as NCHW) now builds an NHWC buffer with vectorised
+  channel-range writes; Burn's default built NCHW with scalar transposing writes, and the next convolution copied it
+  back. Copying slices of such tensors stay NHWC too.
+- Profiled YOLOv8n step: `SliceAssign` 1.42 -> 0.60 ms, `CopyPerpendicular` 0.47 -> 0.25 ms; YOLOv8n 34.9 / 35.0 ->
+  34.2 / 34.2 ms. YOLO11n does not move measurably.
+- `CopyKernel` / `CopyKernelPack` (~150 launches, 2.2 ms profiled) are unchanged; they come from other layout changes.
+
+**AdamW in place.** The fused update writes the parameter and both moments in place when nothing else holds them
+(three fewer allocations per parameter and step): process CPU time -2-3 %, step time within noise
+(`YOLO_ADAMW_INPLACE=0` turns it off).
+
+**Tried and dropped:**
+- *Lazy memory-pool coalescing* (cubecl-server: try the pages first, coalesce only when nothing fits). It cut the
+  process's CPU time by 13-20 % and YOLO11n steps by ~1 ms (YOLO11n is partly host-bound), but full training runs
+  then hit intermittent GPU page faults (shader read of unmapped memory, device lost): 2 of 3 YOLOv8n African Wildlife
+  runs, against 0 of 9 runs with only the other changes, and 0 of 3 with all of them off. Without coalescing a freed
+  slice is handed out again under its old memory handle (upstream replaces it when merging); the exact failure was not
+  pinned down, so the patch was removed. `bench` never showed it: it allocates the same shapes every step.
+- *More threads for the BatchNorm statistics kernels* (to reach memory bandwidth): slower (YOLOv8n 34.3 -> 34.5 /
+  36.7 ms at 4x / 8x the threads).
+- *BatchNorm statistics in the convolution epilogue* (the plan's first item) was not built. The writer of cubek-matmul's
+  store stage only sees a stage-relative view of the output; a statistics buffer and absolute coordinates would have
+  to be threaded through the matmul argument/state traits, every writer's `init`, and a vendored cubek-convolution
+  launch path. The pass it would remove is ~2.2 ms of a profiled step (~1.4 ms of a real 34 ms step).
+- *One AdamW launch for all small parameters.* Burn's `ModuleOptimizer` hands the optimiser one parameter at a time;
+  a packed update would still need one host op per parameter to pack its gradient and one to hand back its view, so
+  the host work it is meant to save does not go away, and the GPU side is ~1 ms of tiny launches in the profile.
+
+Checks:
+- GPU test suite 69/69 (new: `conv_tiling.rs` depthwise input/weight gradients, `nhwc_cat.rs`).
+- A YOLO11n training benchmark under the validation layer with synchronization validation: 0 errors.
+- African Wildlife, 40 epochs, final defaults, no GPU fault in any run: YOLOv8n 0.645 / 0.658 / 0.644 / 0.649
+  (seeds 1-4), YOLO11n 0.624 / 0.626 (seeds 1-2), within the earlier spread (v8n 0.633-0.662, v11n 0.61-0.63).
