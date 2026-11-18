@@ -641,3 +641,28 @@ so it does not check this; the GPU test suite does (it caught the bug above). `b
 is flaky (random f16 inputs, tolerance 1e-3 on a gradient that sometimes measures 1.2e-3); it failed once with upstream
 barriers too.
 
+### Round 12: batch uploads on the transfer queue (opt-in)
+
+An image batch (u8, ~10 MB at b8, ~20 MB at b16) is copied over PCIe on the same queue as the kernels, so the
+kernels wait for it. A local `cubecl-wgpu` patch can put uploads of 1 MiB or more on a second queue instead (see
+`vendor/README.md`): `CUBECL_WGPU_UPLOAD_QUEUE=transfer` with `RADV_PERFTEST=transfer_queue` (RADV hides its
+transfer-only SDMA family otherwise), or `=compute` (the async compute family). Only the final VRAM-to-VRAM copy
+into the tensor (~0.1 ms) stays on the main queue.
+
+African Wildlife, YOLOv8n, b16, 640 px, AMP; sum of epochs 3-7 (330 steps), alternating runs:
+
+| uploads | run 1 | run 2 |
+|---|---|---|
+| main queue (default) | 20.6 s | 20.8 s |
+| transfer queue (SDMA) | 20.4 s | 20.4 s |
+| async compute queue | 20.5 s | 20.5 s |
+
+About 0.9 ms per step (1-1.5 %) with the transfer queue, as expected for ~20 MB over PCIe; close to the resolution of
+the measurement (epoch times are printed to 0.1 s). `bench` cannot show it: it makes its inputs on the GPU. Left
+opt-in, because the gain is small and the transfer queue needs a RADV testing flag.
+
+The validation layer caught three bugs in the first version (wgpu emitted invalid queue-family fields in barriers on
+the shared slots, two copies into a slot lacked a GPU-side dependency, a slot buffer was destroyed twice); after the
+redesign above (wgpu never sees the slots; the second queue waits for the slot's previous copy-out), a training run
+under the validation layer gave 0 errors.
+

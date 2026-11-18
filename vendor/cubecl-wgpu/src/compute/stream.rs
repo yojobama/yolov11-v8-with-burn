@@ -90,6 +90,7 @@ pub struct WgpuStream {
     compute_pass: Option<wgpu::ComputePass<'static>>,
     /// Local patch (burn-test): byte ranges used since each buffer's last barrier, in the current pass.
     ranges: super::ranges::RangeTracker,
+
     timings: Timings,
     tasks_count: usize,
     tasks_max: usize,
@@ -325,6 +326,11 @@ impl WgpuStream {
                         .taint(&handle.memory, handle.range(), failure, failures);
                     failures.prune(failure);
                     self.capture_error(err);
+                    return;
+                }
+                // Local patch (burn-test): large uploads through the second queue (see `transfer.rs`).
+                #[cfg(feature = "spirv")]
+                if self.upload_via_second_queue(&buffer, &data) {
                     return;
                 }
                 // It is important to flush before writing, as the write operation is inserted
@@ -1331,4 +1337,83 @@ use __submission_load_wasm::*;
 /// Local patch (burn-test).
 fn barrier_mode_is_ranges() -> bool {
     super::ranges::barrier_mode() == super::ranges::BarrierMode::Ranges
+}
+
+#[cfg(feature = "spirv")]
+impl WgpuStream {
+    /// Local patch (burn-test): copy `data` into `buffer` through the second upload queue, if one is open and the
+    /// upload is large enough (see `transfer.rs`). Returns `false` to fall back to `queue.write_buffer`.
+    fn upload_via_second_queue(&mut self, buffer: &WgpuResource, data: &[u8]) -> bool {
+        use ash::vk;
+        let Some(up) = super::transfer::get() else {
+            return false;
+        };
+        if data.len() < super::transfer::MIN_BYTES || data.len() as u64 > buffer.size.next_multiple_of(4) {
+            return false;
+        }
+        // SAFETY: the raw handle is only used in the copy below, while `buffer` is alive.
+        let Some(dest) = (unsafe { buffer.buffer.as_hal::<wgpu::hal::api::Vulkan>() }).map(|b| unsafe { b.raw_handle() })
+        else {
+            return false;
+        };
+        // everything queued so far goes first, as for any upload
+        self.submit();
+        let mut up = up.lock().unwrap();
+        let pending = match up.upload(data) {
+            Ok(p) => p,
+            Err(err) => {
+                log::warn!("cubecl-wgpu: upload on the second queue failed ({err:?}), using the main queue");
+                return false;
+            }
+        };
+        let mut encoder = self.device.create_command_encoder(&wgpu::CommandEncoderDescriptor {
+            label: Some("CubeCL upload copy-out"),
+        });
+        let device = up.device().clone();
+        // SAFETY: a fresh encoder used only through the raw API; the buffers are alive and large enough.
+        unsafe {
+            encoder.as_hal_mut::<wgpu::hal::api::Vulkan, _, _>(|enc| {
+                let cb = enc.expect("a Vulkan command encoder").raw_handle();
+                let all = vk::AccessFlags::MEMORY_READ | vk::AccessFlags::MEMORY_WRITE;
+                let before = vk::MemoryBarrier::default()
+                    .src_access_mask(all)
+                    .dst_access_mask(vk::AccessFlags::TRANSFER_READ | vk::AccessFlags::TRANSFER_WRITE);
+                device.cmd_pipeline_barrier(
+                    cb,
+                    vk::PipelineStageFlags::ALL_COMMANDS,
+                    vk::PipelineStageFlags::TRANSFER,
+                    vk::DependencyFlags::empty(),
+                    &[before],
+                    &[],
+                    &[],
+                );
+                device.cmd_copy_buffer(
+                    cb,
+                    pending.landing,
+                    dest,
+                    &[vk::BufferCopy { src_offset: 0, dst_offset: buffer.offset, size: pending.size }],
+                );
+                let after = vk::MemoryBarrier::default().src_access_mask(vk::AccessFlags::TRANSFER_WRITE).dst_access_mask(all);
+                device.cmd_pipeline_barrier(
+                    cb,
+                    vk::PipelineStageFlags::TRANSFER,
+                    vk::PipelineStageFlags::ALL_COMMANDS,
+                    vk::DependencyFlags::empty(),
+                    &[after],
+                    &[],
+                    &[],
+                );
+            });
+            if let Some(queue) = self.queue.as_hal::<wgpu::hal::api::Vulkan>() {
+                queue.add_wait_semaphore(up.copied, Some(pending.copied), vk::PipelineStageFlags::TRANSFER);
+                queue.add_signal_semaphore(up.consumed, Some(pending.consumed));
+            }
+        }
+        self.queue.submit([encoder.finish()]);
+        static ONCE: std::sync::Once = std::sync::Once::new();
+        ONCE.call_once(|| {
+            eprintln!("cubecl-wgpu: uploads of {} MiB or more go through the second queue", super::transfer::MIN_BYTES >> 20)
+        });
+        true
+    }
 }

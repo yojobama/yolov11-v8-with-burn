@@ -138,7 +138,22 @@ fn request_device(
     let family_info = DeviceQueueCreateInfo::default()
         .queue_family_index(family_index)
         .queue_priorities(&[1.0]);
-    let family_infos = [family_info];
+    // Local patch (burn-test): optionally a second queue for large uploads (`compute/transfer.rs`).
+    let upload_family = crate::compute::transfer::wanted().and_then(|wanted| {
+        let families = unsafe {
+            ash.raw_instance()
+                .get_physical_device_queue_family_properties(adapter.raw_physical_device())
+        };
+        let found = crate::compute::transfer::pick_family(&families, wanted);
+        if found.is_none() {
+            log::warn!(
+                "cubecl-wgpu: no {wanted:?} queue family for uploads (RADV exposes its transfer queue only with RADV_PERFTEST=transfer_queue)"
+            );
+        }
+        found.filter(|&f| f != family_index)
+    });
+    let upload_info = upload_family.map(|f| DeviceQueueCreateInfo::default().queue_family_index(f).queue_priorities(&[1.0]));
+    let family_infos: Vec<DeviceQueueCreateInfo> = core::iter::once(family_info).chain(upload_info).collect();
 
     let str_pointers = extended_feat
         .extensions
@@ -163,6 +178,21 @@ fn request_device(
                 message: err.to_string(),
             })?
     };
+
+    if let Some(f) = upload_family {
+        let queue = unsafe { vk_device.get_device_queue(f, 0) };
+        let memory = unsafe {
+            ash.raw_instance()
+                .get_physical_device_memory_properties(adapter.raw_physical_device())
+        };
+        crate::compute::transfer::install(crate::compute::transfer::QueueInit {
+            device: vk_device.clone(),
+            queue,
+            family: f,
+            main_family: family_index,
+            memory,
+        });
+    }
 
     // The default is MemoryHints::Performance, which tries to do some bigger
     // block allocations. However, we already batch allocations, so we

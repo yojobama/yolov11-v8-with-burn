@@ -6,6 +6,9 @@ pub(crate) mod device_poison;
 mod graph;
 // Local patch (burn-test): byte-range barrier tracking.
 pub(crate) mod ranges;
+// Local patch (burn-test): large uploads on a second queue.
+#[cfg(feature = "spirv")]
+pub(crate) mod transfer;
 mod storage;
 
 pub(super) mod mem_manager;
