@@ -607,3 +607,37 @@ epoch. Final mAP50-95, which varies by ~0.01 between reruns of the same configur
 The per-epoch loss values follow the same curve (epoch 39: box 0.842 / cls 0.766 / dfl 1.338 fused, 0.838 / 0.771 /
 1.358 tensor-op).
 
+### Round 11: command dependencies (barriers) on the Vulkan path
+
+CubeCL submits everything to one Vulkan queue (wgpu exposes one), and each upload ends the current command buffer;
+those were left as they are (an image batch is ~10 MB, ~0.5 ms). Between kernels, CubeCL's Vulkan path declared
+every buffer of every dispatch read-write to wgpu, which then put a full pipeline barrier before every dispatch:
+independent kernels (the two head branches, a layer's input and weight gradients, optimizer updates) never
+overlapped.
+
+- Declaring only the written buffers read-write: no measurable change. Nearly every kernel writes, and its output's
+  pooled buffer was used before, so nearly every dispatch still got a barrier.
+- Byte-range tracking (local `cubecl-wgpu` patch, `vendor/README.md`): a barrier only when a dispatch reads bytes
+  written since that buffer's last barrier, or writes bytes read or written since. In steady YOLOv8n training, 75 % of
+  dispatches still need one (the step is mostly a chain of dependent kernels); 25 % now run without one.
+
+`bench --train`, b8, 640 px, AMP, fresh autotune, interleaved (`CUBECL_WGPU_BARRIERS=upstream` / default):
+
+| | upstream barriers | range tracking |
+|---|---|---|
+| YOLOv8n | 36.3 / 35.5 / 35.5 ms | 35.0 / 35.0 / 35.0 ms |
+| YOLO11n | 40.2 / 39.6 ms | 40.1 / 39.7 ms |
+
+About 0.6 ms (2 %) on YOLOv8n, nothing measurable on YOLO11n. African Wildlife, 40 epochs, seed 0: mAP50-95 0.633
+and 0.660 with range tracking, 0.642 with upstream barriers (the spread of earlier reruns: 0.644-0.661).
+
+Ruled out: bigger command buffers (`CUBECL_WGPU_MAX_TASKS=256`): 39.5 ms instead of 35.5 (the GPU starts later).
+A first version kept the records across command buffers; it missed barriers (21 tests failed), because wgpu records
+the first transition of a buffer in a command buffer as a barrier before the whole command buffer, not at that
+point. The records now restart with each command buffer.
+
+Vulkan synchronization validation reports 0 errors either way, but it cannot see accesses through device addresses,
+so it does not check this; the GPU test suite does (it caught the bug above). `bn_f16_activations_with_and_without_silu`
+is flaky (random f16 inputs, tolerance 1e-3 on a gradient that sometimes measures 1.2e-3); it failed once with upstream
+barriers too.
+
