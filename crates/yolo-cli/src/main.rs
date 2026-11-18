@@ -78,6 +78,10 @@ enum Cmd {
         /// Keep decoded, resized images in RAM after their first use: `auto` does so when they fit in 4 GB.
         #[arg(long, default_value = "auto", value_parser = ["auto", "ram", "none"])]
         cache: String,
+        /// Ignore autotune results stored by earlier runs and tune every kernel again (1-2 min at start-up; about
+        /// 1 ms per step faster afterwards). By default stored results are reused and only new shapes are tuned.
+        #[arg(long)]
+        fresh_autotune: bool,
     },
     /// Convert an Ultralytics .pt checkpoint to this tool's SafeTensors (runs scripts/convert_weights.py).
     ConvertWeights {
@@ -180,7 +184,7 @@ fn main() -> Result<()> {
     // RUST_LOG=<target>=debug shows library logs (e.g. cubecl_wgpu device capabilities)
     env_logger::init();
     let cli = Cli::parse();
-    yolo_kernels::configure_cubecl(matches!(cli.cmd, Cmd::Train { .. }));
+    yolo_kernels::configure_cubecl(matches!(cli.cmd, Cmd::Train { fresh_autotune: true, .. }));
     // YOLO_NO_FUSED=1 falls back to Burn's stock BatchNorm + SiLU in training (for A/B comparison).
     if std::env::var_os("YOLO_NO_FUSED").is_some() {
         yolo_core::blocks::set_fused_bn(false);
@@ -197,7 +201,7 @@ fn main() -> Result<()> {
             println!("wrote synthetic dataset to {}", out.join("data.yaml").display());
             Ok(())
         }
-        Cmd::Train { model, data, epochs, batch, imgsz, lr, out, weights, workers, seed, no_augment, no_ema, warmup_iters, warmup_epochs, close_mosaic, val_every, cache } => {
+        Cmd::Train { model, data, epochs, batch, imgsz, lr, out, weights, workers, seed, no_augment, no_ema, warmup_iters, warmup_epochs, close_mosaic, val_every, cache, fresh_autotune: _ } => {
             let cache = match cache.as_str() { "ram" => Some(true), "none" => Some(false), _ => None };
             let cfg = TrainConfig {
                 model, data, out_dir: out, epochs, batch, imgsz, lr0: lr, workers, seed, weights,

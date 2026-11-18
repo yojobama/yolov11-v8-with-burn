@@ -154,8 +154,9 @@ Winograd) would have to beat CubeCL's tuned kernels on every shape and is not at
 
 ## Known limitations
 
-- **First training step takes ~2.5 minutes** while ~950 GPU kernels compile; later steps are fast. CubeCL's
-  persistent cache did not help in testing. Inference commands compile far less.
+- **The very first run compiles ~1150 GPU kernels and tunes them (several minutes).** Compiled kernels and autotune
+  results are stored (`target/environment/*.db`), so later runs start in seconds and only tune new shapes.
+  `train --fresh-autotune` tunes everything again (1-2 min, ~1 ms per step faster afterwards).
 - Detection only (no segment / pose / classify / OBB). YOLO "x" sizes follow the same code as "l" but are untested.
 - Optimiser is AdamW (not SGD) with cosine LR, warmup, EMA and gradient clipping; optimiser state is not
   saved, so `--weights` resumes from weights only.
@@ -245,7 +246,7 @@ context-switch sampling), `radeontop`, the CubeCL kernel profiler, `heaptrack`, 
 |---|---|---|
 | `train` ran at 161 ms/iter while `bench` (no clipping) ran at 100 ms: Burn's per-tensor `clip_by_norm` adds ~6 ops per parameter, ~57 ms/iter of host work on the fusion thread | norm clipping fused into the AdamW kernel (sum-of-squares kernel + coefficient in the update; tested against Burn's clipping) | 161 -> 105 ms/iter, then ~100 ms with the loader changes |
 | Every run spent 2-4 min compiling ~1150 kernels (single-threaded) | `persistence` feature + CubeCL compilation cache | `bench --train` start-up 243 s -> 5 s; `val` 39 s -> 0.2 s |
-| Stored autotune results gave 3-4 % slower steps than tuning in-process | `train` re-tunes each run (~70 s); other commands reuse stored results | |
+| Stored autotune results gave 3-4 % slower steps than tuning in-process | `train` re-tunes each run (~70 s); other commands reuse stored results (reverted in round 13: stored results are the default, `--fresh-autotune` re-tunes) | |
 | Loader: 30 ms/image/worker at 640 px (PNG decode 28 %, affine 19 %, out-of-line `roundf`/`floorf` 13 %, HSV 11 %) | raw-buffer affine/HSV, `x86-64-v3` build, u8 batches scaled on the GPU, default workers = threads - 2 | 18-19 ms/image (letterbox only: 5.4 -> 3.0 ms) |
 | Stage-2 BN reductions: one thread per channel looping over up to 512 partials, ~50 us per launch | one workgroup per channel, shared-memory tree | YOLO11n step 96.8 -> 92.6 ms |
 | f16 inference unvalidated | `val`/`predict --half` (weights cast after loading) | mAP within 0.003 on three models, -0.022 mAP50 on one 640 px model; opt-in |
@@ -566,7 +567,8 @@ Measurement notes:
 Still open:
 - The loss and the task-aligned assigner: ~300 small kernels, about 10 ms of a profiled 80 ms step (done in round 10).
 - The first layer's weight gradient (3 -> 16 channels at 640 px) is still 1.7 ms with split-K.
-- Start-up: 1-3 min of fresh autotune per `train` run (see the clock note above).
+- Start-up: 1-3 min of fresh autotune per `train` run (see the clock note above; stored results are the default since
+  round 13).
 
 ### Round 10: the loss and the assigner as fused kernels
 
@@ -666,3 +668,75 @@ the shared slots, two copies into a slot lacked a GPU-side dependency, a slot bu
 redesign above (wgpu never sees the slots; the second queue waits for the slot's previous copy-out), a training run
 under the validation layer gave 0 errors.
 
+### Round 13: against Ultralytics again, stored autotune results by default, and a profile
+
+Full GPU test suite (`cargo test --workspace -- --test-threads=1`, Ultralytics reference data): 66 passed, 0 failed.
+
+**Step time**, b8, 640 px, two alternating rounds; Ultralytics on PyTorch 2.15 ROCm (`scripts/bench_torch.py`, now
+with an `amp` option, since Ultralytics trains with autocast):
+
+| | this tool, AMP | PyTorch AMP | PyTorch f32 |
+|---|---|---|---|
+| YOLOv8n train step | 34.9 / 35.0 ms | 49.9 / 49.8 ms | 141 / 125 ms |
+| YOLO11n train step | 40.2 / 40.4 ms | 63.2 / 62.9 ms | 142 / 142 ms |
+| YOLOv8n forward | 13.5-13.6 ms | 15.5-15.8 ms | 14.4-15.5 ms |
+| YOLO11n forward | 13.6 ms | 20.2-20.6 ms | 20.4-20.6 ms |
+
+**African Wildlife, 40 epochs from scratch**, b16, 640 px, seed 0, validation every epoch (Ultralytics 8.4 default
+recipe; its run is deterministic and reproduced its earlier 0.590 exactly):
+
+| | wall time | first epoch | steady epoch | final mAP50-95 |
+|---|---|---|---|---|
+| YOLOv8n, stored autotune results (2 runs) | 203 / 194 s | 6.9 / 6.8 s | 4.9 / 4.7 s | 0.647 / 0.640 |
+| YOLOv8n, fresh autotune | 285 s | 95 s | 4.8 s | 0.662 |
+| YOLOv8n, Ultralytics | 255 s | 11 s | 6.0 s | 0.590 |
+| YOLO11n, stored autotune results (2 runs) | 224 / 224 s | 8.4 / 8.4 s | 5.4 / 5.4 s | 0.619 / 0.611 |
+| YOLO11n, fresh autotune | 344 s | 136 s | 5.2 s | 0.632 |
+| YOLO11n, Ultralytics | 327 s | 34 s | 7.1 s | 0.593 |
+
+**Stored autotune results are now the default for `train`** (`--fresh-autotune` re-tunes). Stored results cost
+about 1 ms per step (YOLOv8n 35.9 vs 35.0 ms, YOLO11n 41.7 vs 40.3 ms) and save 1-2 min per run, so re-tuning only
+pays off after several hours. The GPU clock was logged at 1 Hz in all 10 cached runs: no run fell into the slow
+1.6-1.8 GHz state of round 9 (2.5-3.0 GHz while busy), with the clock on `auto`. The two cached YOLO11n runs ended
+0.01-0.02 below the fresh one; two runs are not enough to tell whether that is noise.
+
+**Indirect dispatch** is not used on this path: no Burn or cubek kernel used here launches with
+`CubeCount::Dynamic`, and every grid size is known on the host. It would not be cheaper: an indirect dispatch costs
+the same to record and adds a GPU read of the grid; it only saves a readback when the size depends on GPU results.
+The host is not the limit anyway (below).
+
+**Profile**, `bench --train`, b8, YOLOv8n, stored autotune results:
+- The GPU is busy 95-97 % of the time in the steady state (sysfs `gpu_busy_percent`, 50 Hz), at 3.0 GHz.
+- Host (`perf`): three threads, none saturated; the RADV driver is 1 % of host samples, so Vulkan API calls
+  (recording, submits) cost little. The largest host symbol is CubeCL's memory pool `MemoryPage::coalesce` (10 %).
+- ~1300 dispatches per step in ~45 command buffers; 79 % of dispatches need a barrier inside the command buffer.
+
+So the step is GPU-bound and the time is in the kernels. Per kernel (`CUBECL_DEBUG_OPTION=profile` times each
+dispatch on its own, so the sum, 58 / 60 ms, is above the real 36 / 41 ms step, but the shares hold):
+
+| kernel group | YOLOv8n | YOLO11n |
+|---|---|---|
+| matmul-unit implicit GEMM (`MatmulEntry`: convs forward + both gradients) | 34.7 ms, 60 % | 27.2 ms, 45 % |
+| BatchNorm + SiLU (stats, apply, backward; our fused kernels) | 9.7 ms, 17 % | 11.2 ms, 19 % |
+| layout copies, concat (`SliceAssign`), casts | 5.3 ms, 9 % | 5.9 ms, 10 % |
+| depthwise conv weight gradient (`DepthwiseWeightPartials`) | | 3.4 ms, 6 % |
+| transposed-conv input gradient (`ConvTranspose2dDirectNhwc`) | | 2.4 ms, 4 % |
+| first-layer direct conv (3 input channels) | 1.2 ms, 2 % | 1.3 ms, 2 % |
+| fused elementwise (Burn fusion) | 2.5 ms, 4 % | 2.5 ms, 4 % |
+| optimizer (AdamW, gradient norm) | 1.3 ms, 2 % | 1.9 ms, 3 % |
+| loss and assigner (round 10) | 0.7 ms, 1 % | 0.7 ms, 1 % |
+
+Where the remaining time could go, largest first:
+- **Fold BatchNorm into the convolutions' epilogues.** The BN statistics and apply passes reread every conv output
+  (and the backward rereads it again); computing per-channel partial sums in the GEMM's store stage and applying
+  scale/shift + SiLU there would remove 2-3 full passes over each activation. Needs changes inside cubek's matmul
+  epilogue (vendored patch); the biggest remaining win, and the most work.
+- **YOLO11n's 7 depthwise convolutions** (the classification head's DWConvs and the attention block's positional
+  conv): the forward is fast (34 us), but the weight gradient (cubek-convolution's depthwise kernel, 565 us per call)
+  and the input gradient (Burn's direct transposed-convolution fallback, 341 us per call) take 5.8 ms per profiled
+  step. A tiled depthwise backward kernel (one workgroup per channel tile, shared-memory reduction) is
+  self-contained and likely the best effort/gain ratio.
+- **Concat and layout copies** (~10 %): the head's and C2f's concatenations are copies (`SliceAssign`); convs that
+  write straight into slices of the concatenated buffer would remove them.
+- The memory pool's `coalesce` and the per-tensor AdamW launches are host costs; they do not matter while the GPU
+  is busy 95 % of the time.

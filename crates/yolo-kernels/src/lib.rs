@@ -563,8 +563,8 @@ pub fn channel_bias_add(x: Tensor<4>, bias: Tensor<1>) -> Tensor<4> {
 /// first run pays the 2-3 minute kernel compilation; `YOLO_NO_KERNEL_CACHE=1` disables it.
 ///
 /// `fresh_autotune`: ignore autotune results stored by earlier runs and tune again in this process. Re-tuning costs
-/// ~70 s at start-up but measured 3-4 % faster training steps (and ~10 % faster forward passes) than reusing stored
-/// results, so it is worth it for long runs. An explicit `CUBECL_AUTOTUNE_CACHE` setting wins.
+/// 1-2 min at start-up for ~1 ms (3-4 %) faster training steps than reusing stored results, so it only pays off
+/// for runs of several hours (`train --fresh-autotune`). An explicit `CUBECL_AUTOTUNE_CACHE` setting wins.
 ///
 /// Call before any device is created; settings from a `cubecl.toml` and other `CUBECL_*` variables are kept.
 pub fn configure_cubecl(fresh_autotune: bool) {
