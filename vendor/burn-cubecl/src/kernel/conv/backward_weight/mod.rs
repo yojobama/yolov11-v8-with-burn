@@ -1,5 +1,8 @@
 #[cfg(feature = "autotune")]
 pub mod depthwise;
+// Local patch (burn-test): depthwise weight gradient with all taps in registers
+#[cfg(feature = "autotune")]
+pub(crate) mod depthwise_taps;
 pub mod fallback;
 pub mod implicit_gemm;
 

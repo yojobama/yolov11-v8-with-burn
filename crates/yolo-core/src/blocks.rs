@@ -79,7 +79,10 @@ impl ConvBlock {
         let PaddingConfig2d::Explicit(pt, pl, pb, pr) = &c.padding else { panic!("ConvBlock uses explicit padding") };
         assert!(pt == pb && pl == pr, "asymmetric padding");
         let opts = ConvOptions::new(c.stride, [*pt, *pl], c.dilation, c.groups);
-        if c.groups > 1 {
+        // YOLO_DW_F16=1: grouped convs in f16 too (the local burn-cubecl patch added f16-capable depthwise gradients)
+        static DW_F16: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
+        let dw_f16 = *DW_F16.get_or_init(|| std::env::var_os("YOLO_DW_F16").is_some_and(|v| v != "0"));
+        if c.groups > 1 && !dw_f16 {
             let dt = x.dtype();
             let y = burn::tensor::module::conv2d(x.cast(FloatDType::F32), c.weight.val(), None, opts);
             return y.cast(dt);

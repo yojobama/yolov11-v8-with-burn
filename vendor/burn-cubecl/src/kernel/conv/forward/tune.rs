@@ -23,25 +23,25 @@ use crate::{
 /// these four are what closes the gap between the routine's own rule (16.6 ms of depthwise
 /// convolution at batch 4) and picking the best tiling per shape (15.7 ms). Adding more moves it
 /// by under 1%, and every one of them costs a dense convolution a setup call that declines.
-const DEPTHWISE_8X4_LINED: DepthwiseStrategy = DepthwiseStrategy::Fixed(DepthwiseTiling {
+pub(crate) const DEPTHWISE_8X4_LINED: DepthwiseStrategy = DepthwiseStrategy::Fixed(DepthwiseTiling {
     rows: 8,
     cols: 4,
     chans: 1,
     lines: 2,
 });
-const DEPTHWISE_2X4_SCALAR: DepthwiseStrategy = DepthwiseStrategy::Fixed(DepthwiseTiling {
+pub(crate) const DEPTHWISE_2X4_SCALAR: DepthwiseStrategy = DepthwiseStrategy::Fixed(DepthwiseTiling {
     rows: 2,
     cols: 4,
     chans: 1,
     lines: 1,
 });
-const DEPTHWISE_8X2_LINED: DepthwiseStrategy = DepthwiseStrategy::Fixed(DepthwiseTiling {
+pub(crate) const DEPTHWISE_8X2_LINED: DepthwiseStrategy = DepthwiseStrategy::Fixed(DepthwiseTiling {
     rows: 8,
     cols: 2,
     chans: 1,
     lines: 2,
 });
-const DEPTHWISE_4X2_SCALAR: DepthwiseStrategy = DepthwiseStrategy::Fixed(DepthwiseTiling {
+pub(crate) const DEPTHWISE_4X2_SCALAR: DepthwiseStrategy = DepthwiseStrategy::Fixed(DepthwiseTiling {
     rows: 4,
     cols: 2,
     chans: 1,

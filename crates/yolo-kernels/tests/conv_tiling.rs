@@ -144,3 +144,65 @@ fn split_k_weight_gradient_matches_the_direct_kernel() {
         assert!(e < 2e-3, "{ci}->{co} {k}x{k} s{s} {hw}px: rel error {e}");
     }
 }
+
+/// The depthwise input gradient as a depthwise convolution with the flipped filter (local burn-cubecl patch) must
+/// match the direct kernel: YOLO11's 3x3 / pad 1 shapes, a channel count that is not a multiple of the lane width,
+/// an odd size, an unpadded 3x3 (flipped padding 2) and a 5x5.
+#[test]
+fn depthwise_input_gradient_matches_the_direct_kernel() {
+    let dev = CubeDevice::vulkan(Default::default()).expect("vulkan device");
+    let up = |v: Vec<f32>, shape: [usize; 4], dtype: DType| {
+        let t = CubeBackend::float_from_data(TensorData::new(v, shape), &dev);
+        burn_cubecl::kernel::cast(t, dtype)
+    };
+    // (batch, channels, kernel, padding, size)
+    for (b, c, k, p, hw) in [(2, 64, 3, 1, 40), (2, 80, 3, 1, 37), (1, 128, 3, 1, 20), (2, 32, 3, 0, 24), (2, 48, 5, 2, 21)] {
+        let opt = ConvOptions::new([1, 1], [p, p], [1, 1], c);
+        let ho = hw + 2 * p - k + 1;
+        let (xs, ws, gs) = ([b, c, hw, hw], [c, 1, k, k], [b, c, ho, ho]);
+        for dtype in [DType::F32, DType::F16] {
+            let ctx = format!("{c}ch {k}x{k} p{p} {hw}px {dtype:?}");
+            let w = up(lcg(ws.iter().product(), 2, 0.3), ws, dtype);
+            let g = up(lcg(gs.iter().product(), 3, 1.0), gs, dtype);
+            let f32_of = |t: &CubeTensor| burn_cubecl::kernel::cast(t.clone(), DType::F32);
+            let want =
+                to_vec(conv_data_backward(f32_of(&g), f32_of(&w), xs.into(), opt.clone(), ConvStrategy::Direct).unwrap());
+            let got = burn_cubecl::kernel::conv::conv_data_backward_depthwise(g, w, xs.into(), opt.clone())
+                .unwrap_or_else(|e| panic!("{ctx}: rejected: {e:?}"));
+            let e = rel(&to_vec(got), &want);
+            assert!(e < 2e-3, "{ctx}: rel error {e}");
+        }
+    }
+}
+
+/// The depthwise weight gradient with all taps in registers (local burn-cubecl patch) must match the direct kernel:
+/// YOLO11's 3x3 / pad 1 shapes at batch 8, channel counts that leave lanes idle (80, 48), odd sizes, a strided
+/// conv, an unpadded 3x3 and a 5x5; f32 and f16 inputs.
+#[test]
+fn depthwise_weight_gradient_matches_the_direct_kernel() {
+    let dev = CubeDevice::vulkan(Default::default()).expect("vulkan device");
+    let up = |v: Vec<f32>, shape: [usize; 4], dtype: DType| {
+        let t = CubeBackend::float_from_data(TensorData::new(v, shape), &dev);
+        burn_cubecl::kernel::cast(t, dtype)
+    };
+    // (batch, channels, kernel, stride, padding, size)
+    for (b, c, k, s, p, hw) in
+        [(8, 64, 3, 1, 1, 80), (8, 80, 3, 1, 1, 40), (8, 256, 3, 1, 1, 20), (2, 48, 3, 2, 1, 37), (2, 32, 3, 1, 0, 24), (2, 48, 5, 1, 2, 21)]
+    {
+        let opt = ConvOptions::new([s, s], [p, p], [1, 1], c);
+        let ho = (hw + 2 * p - k) / s + 1;
+        let (xs, ws, gs) = ([b, c, hw, hw], [c, 1, k, k], [b, c, ho, ho]);
+        for dtype in [DType::F32, DType::F16] {
+            let ctx = format!("b{b} {c}ch {k}x{k} s{s} p{p} {hw}px {dtype:?}");
+            let x = up(lcg(xs.iter().product(), 1, 1.0), xs, dtype);
+            let g = up(lcg(gs.iter().product(), 3, 1.0), gs, dtype);
+            let f32_of = |t: &CubeTensor| burn_cubecl::kernel::cast(t.clone(), DType::F32);
+            let want =
+                to_vec(conv_weight_backward(f32_of(&x), f32_of(&g), ws.into(), opt.clone(), ConvStrategy::Direct).unwrap());
+            let got = burn_cubecl::kernel::conv::conv_weight_backward_depthwise_taps(x, g, ws.into(), opt.clone())
+                .unwrap_or_else(|e| panic!("{ctx}: rejected: {e:?}"));
+            let e = rel(&to_vec(got), &want);
+            assert!(e < 2e-3, "{ctx}: rel error {e}");
+        }
+    }
+}

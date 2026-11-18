@@ -48,6 +48,15 @@ pub fn wgrad_autotune<const N: usize>(
                 "wgrad_depthwise_tiled",
                 |(input, grad, shape, options)| wgrad_depthwise::<N>(input, grad, shape, options),
             ))
+            // Local patch (burn-test): all taps of a channel in registers, f16 or f32
+            .with(Tunable::new(
+                "wgrad_depthwise_taps",
+                |(input, grad, shape, options)| {
+                    crate::kernel::conv::backward_weight::depthwise_taps::wgrad_depthwise_taps::<N>(
+                        input, grad, shape, options,
+                    )
+                },
+            ))
             // The dense case, which the two pointwise candidates decline and
             // the fallback computes as a convolution by the gradient.
             .with(Tunable::new(

@@ -13,8 +13,9 @@ use crate::{
         ConvAutotuneKey,
         backward_data::{
             fallback::conv_data_backward_fallback, implicit_gemm::*,
-            stride_phases::dgrad_stride_phases,
+            depthwise::dgrad_depthwise_flip, stride_phases::dgrad_stride_phases,
         },
+        forward::{DEPTHWISE_2X4_SCALAR, DEPTHWISE_4X2_SCALAR, DEPTHWISE_8X2_LINED, DEPTHWISE_8X4_LINED},
         im2col::{dgrad_im2col, dgrad_im2col_1x1},
         unit::dgrad_unit,
     },
@@ -198,6 +199,19 @@ pub fn dgrad_autotune<const N: usize>(
                 cubek::matmul::multi_level::routines::with_plane_tiling(hint, || {
                     dgrad_gemm_simple_sync(a, b, c, d, AcceleratedTileKind::Cmma)
                 })
+            }));
+        }
+        // Local patch (burn-test): depthwise input gradient as a depthwise convolution with the flipped
+        // filter, under the same tilings the forward is tuned over
+        for (name, strategy) in [
+            ("dgrad_depthwise_flip", cubek::convolution::DepthwiseStrategy::Routine),
+            ("dgrad_depthwise_flip_8x4_lined", DEPTHWISE_8X4_LINED),
+            ("dgrad_depthwise_flip_2x4_scalar", DEPTHWISE_2X4_SCALAR),
+            ("dgrad_depthwise_flip_8x2_lined", DEPTHWISE_8X2_LINED),
+            ("dgrad_depthwise_flip_4x2_scalar", DEPTHWISE_4X2_SCALAR),
+        ] {
+            set = set.with(Tunable::new(name, move |(a, b, c, d)| {
+                dgrad_depthwise_flip::<N>(a, b, c, d, strategy)
             }));
         }
         set

@@ -192,6 +192,49 @@ pub fn conv_data_backward_stride_phases<const N: usize>(
     Ok(permute_nhwc_to_nchw(grad))
 }
 
+/// Local patch (burn-test): the depthwise input gradient as a depthwise convolution with the flipped filter,
+/// NCHW in and out like [`conv_data_backward`], without its switch or fallback, so tests can check it directly.
+#[cfg(feature = "autotune")]
+pub fn conv_data_backward_depthwise<const N: usize>(
+    out_grad: CubeTensor,
+    weights: CubeTensor,
+    in_shape: Shape,
+    options: ConvOptions<N>,
+) -> Result<CubeTensor, ConvSetupError> {
+    let out_grad = permute_nchw_to_nhwc(out_grad);
+    let weights = permute_nchw_to_nhwc(weights);
+    let in_shape = permute_nchw_to_nhwc_shape(in_shape);
+    let grad = crate::kernel::conv::backward_data::depthwise::dgrad_depthwise_flip_strict::<N>(
+        out_grad,
+        weights,
+        in_shape,
+        options,
+        cubek::convolution::DepthwiseStrategy::Routine,
+    )?;
+    Ok(permute_nhwc_to_nchw(grad))
+}
+
+/// Local patch (burn-test): the depthwise weight gradient with all filter taps in registers, NCHW in and out like
+/// [`conv_weight_backward`], without its switch or fallback, so tests can check it directly.
+#[cfg(feature = "autotune")]
+pub fn conv_weight_backward_depthwise_taps<const N: usize>(
+    input: CubeTensor,
+    out_grad: CubeTensor,
+    weight_shape: Shape,
+    options: ConvOptions<N>,
+) -> Result<CubeTensor, ConvSetupError> {
+    let input = permute_nchw_to_nhwc(input);
+    let out_grad = permute_nchw_to_nhwc(out_grad);
+    let weight_shape = permute_nchw_to_nhwc_shape(weight_shape);
+    let grad = crate::kernel::conv::backward_weight::depthwise_taps::wgrad_depthwise_taps_strict::<N>(
+        input,
+        out_grad,
+        weight_shape,
+        options,
+    )?;
+    Ok(permute_nhwc_to_nchw(grad))
+}
+
 /// Local patch (burn-test): the split-K implicit-GEMM weight gradient, NCHW in and out like
 /// [`conv_weight_backward`], without its fallback, so tests can check it directly.
 #[cfg(feature = "autotune")]
