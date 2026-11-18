@@ -24,3 +24,4 @@ cubek-matmul = { path = "vendor/cubek-matmul" }
 burn-cubecl = { path = "vendor/burn-cubecl" }
 burn-autodiff = { path = "vendor/burn-autodiff" }
 cubecl-wgpu = { path = "vendor/cubecl-wgpu" }
+cubecl-server = { path = "vendor/cubecl-server" }
