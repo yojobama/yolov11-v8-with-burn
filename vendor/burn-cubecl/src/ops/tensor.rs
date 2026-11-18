@@ -280,6 +280,36 @@ impl FloatTensorOps<Self> for CubeBackend {
         }
     }
 
+    // Local patch (burn-test): a channel cat of channel-last tensors stays channel-last
+    fn float_cat(tensors: Vec<FloatTensor<Self>>, dim: usize) -> FloatTensor<Self> {
+        match crate::kernel::channel_last::cat(tensors, dim) {
+            Ok(out) => out,
+            Err(tensors) => {
+                let device = tensors[0].device.clone();
+                let shape_dim: usize = tensors.iter().map(|t| t.meta.shape()[dim]).sum();
+                let mut shape = tensors[0].meta.shape().clone();
+                shape[dim] = shape_dim;
+                let mut out = Self::float_empty(shape.clone(), &device, tensors[0].dtype.into());
+                let mut start = 0usize;
+                for t in tensors {
+                    let len = t.meta.shape()[dim];
+                    let ranges: Vec<Slice> = (0..shape.num_dims())
+                        .map(|i| {
+                            if i == dim {
+                                Slice::new(start as isize, Some((start + len) as isize), 1)
+                            } else {
+                                Slice::new(0, Some(shape[i] as isize), 1)
+                            }
+                        })
+                        .collect();
+                    out = Self::float_slice_assign(out, &ranges, t);
+                    start += len;
+                }
+                out
+            }
+        }
+    }
+
     fn float_slice_assign(
         tensor: FloatTensor<Self>,
         ranges: &[Slice],

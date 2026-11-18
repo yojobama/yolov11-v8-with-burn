@@ -51,6 +51,11 @@ pub fn slice(tensor: CubeTensor, indices: &[Range<usize>]) -> CubeTensor {
             tensor.dtype,
         )
     } else {
+        // Local patch (burn-test): a channel-last source gives a channel-last copy
+        let tensor = match crate::kernel::index::channel_last::slice_copy(tensor, indices) {
+            Ok(out) => return out,
+            Err(tensor) => tensor,
+        };
         let output = empty_device_dtype(
             tensor.client.clone(),
             tensor.device.clone(),

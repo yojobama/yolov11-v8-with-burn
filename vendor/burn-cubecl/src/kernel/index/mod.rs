@@ -1,3 +1,5 @@
+// Local patch (burn-test): channel-last cat and slice copies
+pub(crate) mod channel_last;
 mod flip;
 mod gather;
 mod gather_nd;

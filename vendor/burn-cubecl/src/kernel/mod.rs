@@ -7,6 +7,8 @@ mod comparison;
 mod contiguous;
 mod cross;
 mod index;
+// Local patch (burn-test)
+pub(crate) use index::channel_last;
 mod mask;
 mod memory_order;
 mod unary_float;
