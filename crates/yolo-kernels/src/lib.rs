@@ -21,6 +21,7 @@ use burn::backend::fusion::custom::TensorSpec;
 use burn::tensor::{Shape, Slice, Tensor};
 
 mod kernel;
+mod loss;
 pub mod optim;
 
 #[backend_extension(Cube, Autodiff, Fusion)]
@@ -128,9 +129,66 @@ pub trait YoloKernels: Backend {
         max_norm: f32,
         grad_scale: f32,
     ) -> (FloatTensor<Self>, FloatTensor<Self>, FloatTensor<Self>, FloatTensor<Self>, FloatTensor<Self>);
+
+    /// Fused YOLO detection loss (task-aligned assigner + CIoU, BCE and DFL losses), see [`detection_loss`].
+    /// Returns `(items [3], assigned [B, A, 6], denom [1])`; only `items` is differentiable (w.r.t. `boxes` and
+    /// `scores`). `gains` are the box, class and DFL gains.
+    #[fusion(meta = |boxes, _s, _anc, labels, _bb, _mask, _k, _alpha, _beta, _gb, _gc, _gd| (
+        TensorSpec::new(Shape::new([3]), labels.dtype),
+        TensorSpec::new(Shape::new([boxes.shape[0], boxes.shape[2], 6]), labels.dtype),
+        TensorSpec::new(Shape::new([1]), labels.dtype),
+    ))]
+    #[allow(clippy::too_many_arguments)]
+    fn detection_loss_fwd(
+        boxes: FloatTensor<Self>,
+        scores: FloatTensor<Self>,
+        anchors: FloatTensor<Self>,
+        labels: FloatTensor<Self>,
+        bboxes: FloatTensor<Self>,
+        mask: FloatTensor<Self>,
+        topk: u32,
+        alpha: f32,
+        beta: f32,
+        box_gain: f32,
+        cls_gain: f32,
+        dfl_gain: f32,
+    ) -> (FloatTensor<Self>, FloatTensor<Self>, FloatTensor<Self>);
+
+    /// Backward of [`detection_loss_fwd`](Self::detection_loss_fwd): `(d boxes, d scores)` for the upstream
+    /// gradient `grad` `[3]` of the items. Not itself differentiable.
+    #[fusion(meta = |boxes, scores, _anc, _asg, _den, _g, _gb, _gc, _gd| (boxes.clone(), scores.clone()))]
+    #[allow(clippy::too_many_arguments)]
+    fn detection_loss_bwd(
+        boxes: FloatTensor<Self>,
+        scores: FloatTensor<Self>,
+        anchors: FloatTensor<Self>,
+        assigned: FloatTensor<Self>,
+        denom: FloatTensor<Self>,
+        grad: FloatTensor<Self>,
+        box_gain: f32,
+        cls_gain: f32,
+        dfl_gain: f32,
+    ) -> (FloatTensor<Self>, FloatTensor<Self>);
 }
 
 impl YoloKernels for burn_cubecl::CubeBackend {
+    #[allow(clippy::too_many_arguments)]
+    fn detection_loss_fwd(
+        boxes: FloatTensor<Self>, scores: FloatTensor<Self>, anchors: FloatTensor<Self>, labels: FloatTensor<Self>,
+        bboxes: FloatTensor<Self>, mask: FloatTensor<Self>, topk: u32, alpha: f32, beta: f32, box_gain: f32,
+        cls_gain: f32, dfl_gain: f32,
+    ) -> (FloatTensor<Self>, FloatTensor<Self>, FloatTensor<Self>) {
+        loss::detection_loss_fwd(boxes, scores, anchors, labels, bboxes, mask, topk, alpha, beta, [box_gain, cls_gain, dfl_gain])
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    fn detection_loss_bwd(
+        boxes: FloatTensor<Self>, scores: FloatTensor<Self>, anchors: FloatTensor<Self>, assigned: FloatTensor<Self>,
+        denom: FloatTensor<Self>, grad: FloatTensor<Self>, box_gain: f32, cls_gain: f32, dfl_gain: f32,
+    ) -> (FloatTensor<Self>, FloatTensor<Self>) {
+        loss::detection_loss_bwd(boxes, scores, anchors, assigned, denom, grad, [box_gain, cls_gain, dfl_gain])
+    }
+
     fn channel_bias_add(x: FloatTensor<Self>, bias: FloatTensor<Self>) -> FloatTensor<Self> {
         use burn::backend::ops::FloatTensorOps;
         let c = x.shape()[1];
@@ -187,6 +245,68 @@ impl YoloKernels for burn_cubecl::CubeBackend {
 }
 
 impl<B: Backend + YoloKernels, C: CheckpointStrategy> YoloKernels for Autodiff<B, C> {
+    #[allow(clippy::too_many_arguments)]
+    fn detection_loss_fwd(
+        boxes: FloatTensor<Self>, scores: FloatTensor<Self>, anchors: FloatTensor<Self>, labels: FloatTensor<Self>,
+        bboxes: FloatTensor<Self>, mask: FloatTensor<Self>, topk: u32, alpha: f32, beta: f32, box_gain: f32,
+        cls_gain: f32, dfl_gain: f32,
+    ) -> (FloatTensor<Self>, FloatTensor<Self>, FloatTensor<Self>) {
+        #[derive(Debug)]
+        struct LossBackward {
+            gains: [f32; 3],
+        }
+
+        impl<B: Backend + YoloKernels> Backward<B, 2> for LossBackward {
+            // boxes, scores, anchors, assigned, denom
+            type State = (FloatTensor<B>, FloatTensor<B>, FloatTensor<B>, FloatTensor<B>, FloatTensor<B>);
+
+            fn backward(self, ops: Ops<Self::State, 2>, grads: &mut Gradients, _checkpointer: &mut Checkpointer) {
+                let [node_boxes, node_scores] = ops.parents;
+                let g = grads.consume::<B>(&ops.node);
+                let (boxes, scores, anchors, assigned, denom) = ops.state;
+                let [gb, gc, gd] = self.gains;
+                let (dboxes, dscores) = B::detection_loss_bwd(boxes, scores, anchors, assigned, denom, g, gb, gc, gd);
+                if let Some(node) = node_boxes {
+                    grads.register::<B>(node.id, dboxes);
+                }
+                if let Some(node) = node_scores {
+                    grads.register::<B>(node.id, dscores);
+                }
+            }
+        }
+
+        let (bp, sp) = (boxes.primitive().clone(), scores.primitive().clone());
+        let prep = LossBackward { gains: [box_gain, cls_gain, dfl_gain] }
+            .prepare::<C>([boxes.node(), scores.node()])
+            .compute_bound()
+            .stateful();
+        let anchors = anchors.into_primitive();
+        let (items, assigned, denom) = B::detection_loss_fwd(
+            boxes.into_primitive(), scores.into_primitive(), anchors.clone(), labels.into_primitive(), bboxes.into_primitive(),
+            mask.into_primitive(), topk, alpha, beta, box_gain, cls_gain, dfl_gain,
+        );
+        let w = FloatTensor::<Self>::new;
+        match prep {
+            OpsKind::Tracked(prep) => {
+                let items = prep.finish((bp, sp, anchors, assigned.clone(), denom.clone()), items);
+                (items, w(assigned), w(denom))
+            }
+            OpsKind::UnTracked(prep) => (prep.finish(items), w(assigned), w(denom)),
+        }
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    fn detection_loss_bwd(
+        boxes: FloatTensor<Self>, scores: FloatTensor<Self>, anchors: FloatTensor<Self>, assigned: FloatTensor<Self>,
+        denom: FloatTensor<Self>, grad: FloatTensor<Self>, box_gain: f32, cls_gain: f32, dfl_gain: f32,
+    ) -> (FloatTensor<Self>, FloatTensor<Self>) {
+        let (gb, gs) = B::detection_loss_bwd(
+            boxes.into_primitive(), scores.into_primitive(), anchors.into_primitive(), assigned.into_primitive(),
+            denom.into_primitive(), grad.into_primitive(), box_gain, cls_gain, dfl_gain,
+        );
+        (FloatTensor::<Self>::new(gb), FloatTensor::<Self>::new(gs))
+    }
+
     fn channel_sum(x: FloatTensor<Self>) -> FloatTensor<Self> {
         FloatTensor::<Self>::new(B::channel_sum(x.into_primitive()))
     }
@@ -373,6 +493,30 @@ impl<B: Backend + YoloKernels, C: CheckpointStrategy> YoloKernels for Autodiff<B
             OpsKind::UnTracked(prep) => prep.finish(B::scale_shift_silu(x.into_primitive(), scale.into_primitive(), shift.into_primitive())),
         }
     }
+}
+
+/// Fused YOLO detection loss: the task-aligned assigner and the gain-weighted box (CIoU), class (BCE) and DFL
+/// losses, each divided by the sum of the target scores (at least 1), as `[3]` = (box, cls, dfl). Differentiable
+/// with respect to `boxes` `[B, 4*reg_max, A]` and `scores` `[B, nc, A]` (logits). `anchors` `[A, 3]` = anchor
+/// centre (x, y) in grid units and its stride; `labels`, `mask` `[B, M]`; `bboxes` `[B, M, 4]` xyxy in pixels.
+#[allow(clippy::too_many_arguments)]
+pub fn detection_loss(
+    boxes: Tensor<3>,
+    scores: Tensor<3>,
+    anchors: Tensor<2>,
+    labels: Tensor<2>,
+    bboxes: Tensor<3>,
+    mask: Tensor<2>,
+    topk: u32,
+    alpha: f32,
+    beta: f32,
+    gains: [f32; 3],
+) -> Tensor<1> {
+    let (items, _, _) = <Dispatch as YoloKernels>::detection_loss_fwd(
+        boxes.into_dispatch(), scores.into_dispatch(), anchors.into_dispatch(), labels.into_dispatch(),
+        bboxes.into_dispatch(), mask.into_dispatch(), topk, alpha, beta, gains[0], gains[1], gains[2],
+    );
+    Tensor::from_dispatch(items)
 }
 
 /// Fused `silu(x * scale[c] + shift[c])`. `x`: `[N, C, H, W]`, `scale`/`shift`: `[C]`.

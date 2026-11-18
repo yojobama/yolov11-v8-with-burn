@@ -176,7 +176,48 @@ fn decode_xyxy(boxes: Tensor<3>, reg_max: usize, anchors: Tensor<2>) -> Tensor<3
 }
 
 /// Returns `(total, [box, cls, dfl])`, each gain-weighted. Not multiplied by batch size.
+///
+/// Uses the fused kernels of `yolo_kernels::detection_loss` (8 kernels forward, 1 backward); `YOLO_FUSED_LOSS=0`
+/// selects [`detection_loss_reference`] (the same computation as ~300 tensor ops).
 pub fn detection_loss(cfg: &LossConfig, raw: &RawOutput, strides: &[usize], t: &Targets) -> (Tensor<1>, [Tensor<1>; 3]) {
+    if std::env::var_os("YOLO_FUSED_LOSS").is_some_and(|v| v == "0") {
+        return detection_loss_reference(cfg, raw, strides, t);
+    }
+    detection_loss_fused(cfg, raw, strides, t)
+}
+
+/// [`detection_loss`] with the fused kernels.
+pub fn detection_loss_fused(cfg: &LossConfig, raw: &RawOutput, strides: &[usize], t: &Targets) -> (Tensor<1>, [Tensor<1>; 3]) {
+    let device = raw.boxes.device();
+    let mut table = Vec::new();
+    for (hw, &s) in raw.feat_hw.iter().zip(strides) {
+        for y in 0..hw[0] {
+            for x in 0..hw[1] {
+                table.extend_from_slice(&[x as f32 + 0.5, y as f32 + 0.5, s as f32]);
+            }
+        }
+    }
+    let a = table.len() / 3;
+    let anchors = Tensor::<2>::from_data(TensorData::new(table, [a, 3]), &device);
+    let [b, m, _] = t.labels.dims();
+    let items = yolo_kernels::detection_loss(
+        raw.boxes.clone(),
+        raw.scores.clone(),
+        anchors,
+        t.labels.clone().reshape([b, m]),
+        t.bboxes.clone(),
+        t.mask.clone().reshape([b, m]),
+        cfg.topk as u32,
+        cfg.alpha as f32,
+        cfg.beta as f32,
+        [cfg.box_gain as f32, cfg.cls_gain as f32, cfg.dfl_gain as f32],
+    );
+    let item = |i: usize| items.clone().narrow(0, i, 1);
+    (items.clone().sum(), [item(0), item(1), item(2)])
+}
+
+/// [`detection_loss`] as plain tensor ops (the reference for the fused kernels).
+pub fn detection_loss_reference(cfg: &LossConfig, raw: &RawOutput, strides: &[usize], t: &Targets) -> (Tensor<1>, [Tensor<1>; 3]) {
     let device = raw.boxes.device();
     let [b, _, a] = raw.boxes.dims();
     let pred_distri = raw.boxes.clone().swap_dims(1, 2); // [B,A,64]

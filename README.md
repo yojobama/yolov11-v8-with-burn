@@ -49,6 +49,7 @@ sizes (attribute < 13, input ≥ 13), `Resize` `roi` input, IR version.
 |---|---|---|
 | Forward pass vs Ultralytics | `cargo test -p yolo-core --test parity` (random weights, v8/v11 n/s/m/l) | max raw error < 4e-4 |
 | Loss vs Ultralytics `v8DetectionLoss` | `cargo test -p yolo-train --test loss_parity` | agrees to ~1e-5 |
+| Fused loss vs the tensor-op loss | `cargo test -p yolo-train --test fused_loss` (items and both input gradients) | rel. diff < 3e-6 |
 | mAP vs Ultralytics NMS + `ap_per_class` | `scripts/ref_val.py` on the same ONNX outputs | within 0.003 |
 | ONNX validity | `scripts/verify_onnx.py` (`onnx.checker` full check + ONNX Runtime vs Ultralytics) | v8n and v11n × opsets 11–24 pass |
 | Memory / threading | Miri (`yolo-eval`), ASan (`yolo-data`, `yolo-eval`), TSan (`yolo-data`), valgrind memcheck | clean |
@@ -62,6 +63,7 @@ sizes (attribute < 13, input ≥ 13), `Resize` `roi` input, IR version.
 | train step | 70 img/s (114 ms; first step ~115 s), 43 img/s (186 ms) with `YOLO_NO_FUSED=1` | 62 img/s (129 ms) |
 | train step, round 8, `CUBEK_F32_STAGE=f16 YOLO_AMP=1` | 132 img/s (60.7 ms; first step ~58 s) | |
 | train step, round 9, `CUBEK_F32_STAGE=f16 YOLO_AMP=1` | 162 img/s (49.5 ms; first step ~58 s) | |
+| train step, round 10 (fused loss), `CUBEK_F32_STAGE=f16 YOLO_AMP=1` | 223 img/s (35.9 ms) | |
 
 YOLO11n trained from scratch for 60 epochs on 512 synthetic 128 px images reaches mAP50 0.73 / mAP50-95 0.43 with no NaNs.
 
@@ -104,6 +106,8 @@ backward and the generated Fusion wrapper:
   come from a two-stage reduction (thousands of threads per channel write partial sums of `x - K`, K being the channel's
   first element so a large mean does not destroy the variance; a tiny kernel combines them), then one kernel normalises,
   scales and applies SiLU. The backward is the full BatchNorm gradient including the paths through the statistics.
+- `detection_loss(boxes, scores, anchors, labels, bboxes, mask, ...) -> [box, cls, dfl]`: the whole training loss
+  with the task-aligned assigner, 7 kernels forward and 1 analytic backward (round 10 below).
 
 Tests (`cargo test -p yolo-kernels`, on the GPU): forward, statistics and all gradients against composed Burn ops on odd
 shapes (including one element per channel and fewer elements than threads); statistics at mean 1000 against an f64 host
@@ -560,6 +564,46 @@ Measurement notes:
   cached runs. That database was cleared.
 
 Still open:
-- The loss and the task-aligned assigner: ~300 small kernels, about 10 ms of a profiled 80 ms step.
+- The loss and the task-aligned assigner: ~300 small kernels, about 10 ms of a profiled 80 ms step (done in round 10).
 - The first layer's weight gradient (3 -> 16 channels at 640 px) is still 1.7 ms with split-K.
 - Start-up: 1-3 min of fresh autotune per `train` run (see the clock note above).
+
+### Round 10: the loss and the assigner as fused kernels
+
+The detection loss (task-aligned assigner, CIoU box loss, BCE class loss, DFL) was ~300 Burn tensor ops per step,
+each a small kernel plus host-side work (autodiff graph, fusion, launches), and its backward about as many again. It
+is now a backend-extension op in `crates/yolo-kernels/src/loss.rs`: 7 kernels forward and 1 backward.
+
+- Forward: decode the predicted boxes; CIoU overlap and alignment metric per (image, gt, anchor); top 10 anchors per
+  gt (one workgroup per gt, ten rounds of a max reduction; ties go to the lowest index, as the repeated argmax of the
+  tensor version); resolve anchors claimed by several gts; per-gt maxima for the score normalisation; per-anchor
+  losses; one workgroup sums them.
+- Backward: one kernel writes both input gradients analytically (sigmoid minus target for the classes; CIoU through
+  the DFL expectation, plus the DFL cross-entropy gradient for the boxes). The forward keeps only the per-anchor
+  target (score, class, box), 24 bytes per anchor.
+- `YOLO_FUSED_LOSS=0` selects the tensor-op version (`detection_loss_reference`), which stays as the test reference.
+- The tensor version could not train a single-class dataset (Burn's `one_hot` rejects one class); the fused one can.
+
+Checks: loss items and both gradients agree with the tensor version to < 3e-6 relative (`tests/fused_loss.rs`, three
+shapes including 80 classes, images without boxes and padded targets), and `loss_parity` against Ultralytics gives
+the same agreement as before.
+
+`bench --train`, b8, 640 px, f16 stage + AMP, fresh autotune, 100 steps, tensor-op loss / fused:
+
+| | tensor-op loss | fused |
+|---|---|---|
+| YOLOv8n | 48.8 / 48.6 ms | 36.3 / 35.5 ms |
+| YOLO11n | 48.6 / 49.0 ms | 40.8 / 39.6 ms |
+
+The gain (~12 ms on YOLOv8n) is larger than the ~10 ms the loss took in the kernel profile, because the host-side
+cost of issuing ~600 ops also went away. African Wildlife, YOLOv8n, 40 epochs (as in round 9): 6.0 -> 4.7 s per
+epoch. Final mAP50-95, which varies by ~0.01 between reruns of the same configuration:
+
+| | seed 0 | seed 0, rerun | seed 1 | mean |
+|---|---|---|---|---|
+| tensor-op loss | 0.661 | 0.652 | 0.644 | 0.652 |
+| fused | 0.645 | 0.655 | 0.645 | 0.648 |
+
+The per-epoch loss values follow the same curve (epoch 39: box 0.842 / cls 0.766 / dfl 1.338 fused, 0.838 / 0.771 /
+1.358 tensor-op).
+
