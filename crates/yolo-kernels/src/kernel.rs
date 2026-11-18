@@ -742,6 +742,11 @@ fn adamw_small_kernel<F: Float, G: Float>(
     }
 }
 
+fn adamw_inplace() -> bool {
+    static ON: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
+    *ON.get_or_init(|| std::env::var("YOLO_ADAMW_INPLACE").map_or(true, |v| v != "0"))
+}
+
 /// Tensors up to this many elements are updated by a single workgroup in one launch.
 const SMALL_ADAMW: usize = 16384;
 
@@ -771,7 +776,13 @@ pub(crate) fn adamw_step(
     let client = p.client.clone();
     let (dtype, gdt) = (p.dtype, g.dtype);
     let alloc = |s: burn::tensor::Shape| empty_device_dtype(client.clone(), p.device.clone(), s, dtype);
-    let (p_out, m_out, v_out) = (alloc(shape.clone()), alloc(shape.clone()), alloc(shape.clone()));
+    // Update p, m and v in place when nothing else holds them (`YOLO_ADAMW_INPLACE=0` turns it off): saves three
+    // allocations per parameter and step. Inputs are bound in the order p (0), g (1), m (2), v (3).
+    let inplace = adamw_inplace();
+    let (p_in, m_in, v_in) = (inplace && p.can_mut(), inplace && m.can_mut(), inplace && v.can_mut());
+    let out_or = |t: &CubeTensor, reuse: bool| if reuse { t.clone() } else { alloc(shape.clone()) };
+    let (p_out, m_out, v_out) = (out_or(&p, p_in), out_or(&m, m_in), out_or(&v, v_in));
+    let view = |t: &CubeTensor, reuse: bool, pos: usize| if reuse { t.as_linear_view_alias(pos) } else { t.clone().into_linear_view() };
     // without `copy` the copy output is a never-written one-element placeholder
     let p_copy = empty_device_dtype(client.clone(), p.device.clone(), if copy { shape.clone() } else { burn::tensor::Shape::new([1]) }, gdt);
     let n = shape.num_elements();
@@ -789,8 +800,8 @@ pub(crate) fn adamw_step(
         unsafe {
             adamw_small_kernel::launch_unchecked(
                 &client, CubeCount::Static(1, 1, 1), CubeDim::new_1d(SUMSQ_CUBE as u32), address,
-                p.into_linear_view(), g.into_linear_view(), m.into_linear_view(), v.into_linear_view(),
-                p_out.clone().into_linear_view(), m_out.clone().into_linear_view(), v_out.clone().into_linear_view(),
+                p.clone().into_linear_view(), g.into_linear_view(), m.clone().into_linear_view(), v.clone().into_linear_view(),
+                view(&p_out, p_in, 0), view(&m_out, m_in, 2), view(&v_out, v_in, 3),
                 p_copy.clone().into_linear_view(),
                 n as u32,
                 flag.into_linear_view(), flag_out.clone().into_linear_view(),
@@ -821,8 +832,8 @@ pub(crate) fn adamw_step(
     unsafe {
         adamw_kernel::launch_unchecked(
             &client, cc, cd, address,
-            p.into_linear_view(), g.into_linear_view(), m.into_linear_view(), v.into_linear_view(),
-            p_out.clone().into_linear_view(), m_out.clone().into_linear_view(), v_out.clone().into_linear_view(),
+            p.clone().into_linear_view(), g.into_linear_view(), m.clone().into_linear_view(), v.clone().into_linear_view(),
+            view(&p_out, p_in, 0), view(&m_out, m_in, 2), view(&v_out, v_in, 3),
             p_copy.clone().into_linear_view(),
             partial.into_linear_view(), n_partial as u32,
             flag.into_linear_view(), flag_out.clone().into_linear_view(),
