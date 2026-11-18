@@ -794,3 +794,25 @@ Checks:
 - A YOLO11n training benchmark under the validation layer with synchronization validation: 0 errors.
 - African Wildlife, 40 epochs, final defaults, no GPU fault in any run: YOLOv8n 0.645 / 0.658 / 0.644 / 0.649
   (seeds 1-4), YOLO11n 0.624 / 0.626 (seeds 1-2), within the earlier spread (v8n 0.633-0.662, v11n 0.61-0.63).
+
+### Int8 deployment: post-training quantization cost
+
+`scripts/ptq_eval.py` quantizes an exported model with ONNX Runtime (static QDQ, int8 weights per channel and int8
+activations, MinMax calibration on 200 training images) and scores the f32 and int8 models on the validation set with
+Ultralytics' NMS and `ap_per_class`. African Wildlife, models trained here for 40 epochs:
+
+| model | f32 ONNX | int8, everything | int8, box decoding in f32 | int8, decoding + last head convs in f32 |
+|---|---|---|---|---|
+| YOLOv8n mAP50-95 | 0.656 | 0.000 | 0.651 | 0.652 |
+| YOLO11n mAP50-95 | 0.623 | 0.000 | 0.617 | 0.617 |
+
+- Quantizing everything breaks the model: the output tensor concatenates box coordinates in pixels (0-640) with
+  class probabilities (0-1) under one int8 scale, so every class score rounds to 0. Keeping the decoding block (the
+  23 nodes after the head's last convolutions: DFL softmax, anchor arithmetic, sigmoid, concat) in f32 fixes it, as
+  deployment toolchains usually do.
+- With that, int8 costs 0.005-0.006 mAP50-95 (under one point); keeping the head's last convolutions in f32 as well
+  does not help. Quantization-aware training is not needed for these models.
+- Speed is not measured meaningfully here: on this CPU (Zen 3, no VNNI) ONNX Runtime's int8 path is slower than f32
+  (45 vs 20 ms per image); the gain shows up on hardware with int8 units (VNNI CPUs, NPUs, TensorRT).
+- Training in int8 is not attempted: gradients do not fit int8 ranges, Burn has no int8 training path, and matrix
+  multiplications are only ~45-60 % of a training step here.
