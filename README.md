@@ -816,3 +816,36 @@ Ultralytics' NMS and `ap_per_class`. African Wildlife, models trained here for 4
   (45 vs 20 ms per image); the gain shows up on hardware with int8 units (VNNI CPUs, NPUs, TensorRT).
 - Training in int8 is not attempted: gradients do not fit int8 ranges, Burn has no int8 training path, and matrix
   multiplications are only ~45-60 % of a training step here.
+
+### Example: FRC 2026 "fuel" detector (YOLO11n, COCO start, 100 epochs)
+Dataset:
+- Built from nine public Roboflow projects with `scripts/roboflow_download.py` + `scripts/combine_roboflow.py`. Eight are CC BY 4.0, one is MIT; the attribution table is in the dataset's `SOURCES.md`.
+- 37,674 files trace back to 8,968 distinct source images (augmented copies of one image and near-duplicates merged) in 2,761 split units (a video counts as one unit).
+- Split by unit into 12,000 / 2,250 / 750 images (train / val / test). Each val/test image is a distinct source; the rest of the training images are augmented copies.
+- Single class (fuel).
+
+Training command:
+
+```
+yolo-burn train --model v11n --data frc2026-fuel/data.yaml --weights yolo11n_coco.safetensors \
+  --epochs 100 --batch 16 --imgsz 640 --seed 0        # CUBEK_F32_STAGE=f16 YOLO_AMP=1
+```
+
+- COCO weights are loaded by name and shape: 366 tensors loaded. The 51 classification-branch tensors differ in width for one class and are re-initialised, as in Ultralytics.
+- Epochs took 54-75 s, 58.9 s on average; total 98 min.
+- Best epoch: 100 (mAP50-95 0.499 on val). The validation curve: 0.311 after 1 epoch, 0.450 after 19, 0.480 after 49, 0.499 after 100.
+
+Results (`yolo-burn val` on `best.safetensors`; precision and recall at the scoring threshold, so precision is low by design):
+
+| Split | Images | Boxes | Recall | mAP50 | mAP50-95 |
+|---|---|---|---|---|---|
+| val | 2,250 | 11,426 | 0.806 | 0.772 | 0.499 |
+| val, crowded images (>10 fuel) | 209 | 9,417 | 0.767 | 0.717 | 0.396 |
+| val, other images | 2,041 | 2,009 | 0.988 | 0.978 | 0.886 |
+| test | 750 | 888 | 0.979 | 0.952 | 0.784 |
+| test, one image per source | 448 | — | 0.980 | 0.959 | 0.802 |
+
+The val and test numbers differ because the two splits contain different scenes:
+- Val holds most of the crowded scenes (piles of fuel in hoppers and on the field, about 45 boxes per image). These make up 82 % of its boxes.
+- Test has only 13 such images.
+- Isolated fuel is close to solved (mAP50 0.98). Remaining gains are in dense, overlapping clusters, where higher input resolution (`--imgsz 800`+) or a larger model would be the next things to try.
