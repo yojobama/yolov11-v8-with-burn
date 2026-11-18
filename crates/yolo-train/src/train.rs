@@ -9,7 +9,7 @@ use burn::prelude::*;
 use std::path::PathBuf;
 use std::sync::Arc;
 use std::time::Instant;
-use yolo_core::io::{Meta, load_weights, model_name, save_weights};
+use yolo_core::io::{Meta, model_name, save_weights};
 use yolo_core::{Yolo, YoloConfig};
 use yolo_data::augment::AugmentConfig;
 use yolo_data::{DataConfig, Label, Loader, LoaderConfig, YoloDataset};
@@ -121,7 +121,9 @@ pub fn train(cfg: &TrainConfig) -> Result<TrainSummary> {
     let inner = device.clone().inner();
     let mut yolo = Yolo::new(mcfg, &device);
     if let Some(w) = &cfg.weights {
-        load_weights(&mut yolo, w)?;
+        // tensors that do not fit (another class count) keep their initialisation, as in Ultralytics' transfer
+        let (loaded, mismatched, fresh) = yolo_core::io::load_weights_transfer(&mut yolo, w)?;
+        println!("weights {}: {loaded} tensors loaded, {} shape mismatches ({fresh} model tensors keep their initialisation)", w.display(), mismatched.len());
     }
     let clip = Some(GradientClippingConfig::Norm(10.0));
     // Mixed precision (YOLO_AMP): dynamic loss scaling like PyTorch's GradScaler (halve on overflow, double after
