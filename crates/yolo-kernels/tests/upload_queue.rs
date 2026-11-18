@@ -24,7 +24,7 @@ fn large_uploads_arrive_intact_and_in_order() {
         // GPU work depending on the upload, chained across rounds (no readback in between)
         let f = t.float();
         let part = Tensor::cat(
-            vec![f.clone().sum(), f.clone().max(), f.clone().slice([0..1]), f.slice([n - 1..n])],
+            vec![f.clone().sum(), f.clone().max(), f.clone().narrow(0, 0, 1), f.narrow(0, n - 1, 1)],
             0,
         );
         acc = Some(match acc {
