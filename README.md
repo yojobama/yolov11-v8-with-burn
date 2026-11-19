@@ -849,3 +849,30 @@ The val and test numbers differ because the two splits contain different scenes:
 - Val holds most of the crowded scenes (piles of fuel in hoppers and on the field, about 45 boxes per image). These make up 82 % of its boxes.
 - Test has only 13 such images.
 - Isolated fuel is close to solved (mAP50 0.98). Remaining gains are in dense, overlapping clusters, where higher input resolution (`--imgsz 800`+) or a larger model would be the next things to try.
+
+### Backend comparison: Vulkan vs ROCm (HIP)
+
+Same source, same GPU (RX 9060 XT), b8, 640 px, 100 timed steps, one run each. The ROCm build is opt-in:
+`cargo build --release -p yolo-cli --features rocm`, then `YOLO_BACKEND=rocm yolo-burn ...` (Vulkan stays the default).
+It needs a workaround while the installed HIP reports patch version `0` (`cubecl-hip-sys` has no bindings for it): put a
+`hipconfig` shim that prints a supported version (e.g. `6.4.60850-0`) on `PATH` and set `HIP_PATH=/opt/rocm` for the build. The bindings load
+HIP dynamically, so runtime is unaffected. The `vendor/` patches were written for the wgpu runtime; the cubecl-wgpu ones
+(barriers, upload queue) do not apply to HIP.
+
+| | Vulkan | ROCm |
+|---|---|---|
+| YOLOv8n forward, f32 | 27.8 ms | 24.3 ms |
+| YOLOv8n train, f32 | 80.6 ms | 79.8 ms |
+| YOLO11n forward, f32 | 23.2 ms | 23.3 ms |
+| YOLO11n train, f32 | 71.3 ms | 78.1 ms |
+| YOLOv8n forward, `--f16` | 14.7 ms | 10.3 ms |
+| YOLO11n forward, `--f16` | 16.5 ms | 10.8 ms |
+| YOLOv8n train, `CUBEK_F32_STAGE=f16 YOLO_AMP=1` | 35.5 ms | 38.8 ms |
+| YOLO11n train, `CUBEK_F32_STAGE=f16 YOLO_AMP=1` | 40.6 ms | 59.1 ms |
+| YOLOv8n AMP train, first step | 18 s | 229 s |
+| YOLO11n AMP train, first step | 6 s | 91 s |
+
+ROCm is faster for f16 inference (about 1.4-1.5x) and equal in f32; Vulkan is faster for mixed-precision training,
+especially YOLO11n (-31 % step time), and compiles its kernels far faster. Vulkan's first-step times include stored
+tuning/compile results from earlier runs; ROCm had none, so they overstate its steady-state start-up. Numerical parity
+between the backends was not checked.
