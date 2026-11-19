@@ -21,3 +21,6 @@ yolo-kernels = { path = "../yolo-kernels" }
 serde_json = "1"
 env_logger = { version = "0.11", default-features = false }
 yolo-export = { path = "../yolo-export" }
+
+[features]
+rocm = ["burn/rocm"]

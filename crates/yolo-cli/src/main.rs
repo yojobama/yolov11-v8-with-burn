@@ -220,7 +220,7 @@ fn main() -> Result<()> {
         Cmd::Export { weights, out, format, opset, imgsz, dynamic, batch } => {
             anyhow::ensure!(format == "onnx", "only --format onnx is supported");
             let meta = read_meta(&weights)?;
-            let device = Device::vulkan(Default::default());
+            let device = gpu_device();
             let mut yolo = Yolo::new(YoloConfig::parse(&meta.model, meta.num_classes)?, &device);
             load_weights(&mut yolo, &weights)?;
             let opts = yolo_export::ExportOptions { imgsz: imgsz.unwrap_or(meta.imgsz), opset, dynamic_batch: dynamic, batch };
@@ -255,7 +255,7 @@ fn main() -> Result<()> {
 }
 
 fn doctor() -> Result<()> {
-    let device = Device::vulkan(Default::default());
+    let device = gpu_device();
     println!("device: {device:?}");
     let a = Tensor::<2>::random([256, 256], Distribution::Default, &device);
     let b = Tensor::<2>::random([256, 256], Distribution::Default, &device);
@@ -278,7 +278,7 @@ fn to_half(yolo: &mut Yolo) {
 
 /// The Vulkan device, with f16 as the default float type when `half` (must happen before any tensor exists).
 fn inference_device(half: bool) -> Result<Device> {
-    let mut device = Device::vulkan(Default::default());
+    let mut device = gpu_device();
     if half {
         device.configure(burn::tensor::FloatDType::F16).map_err(|e| anyhow::anyhow!("f16 not available: {e:?}"))?;
     }
@@ -337,7 +337,7 @@ fn bench(model: &str, imgsz: usize, batch: usize, iters: usize, classes: usize, 
     let rate = |label: &str, secs: f64| println!("{label}: {:.1} ms/iter, {:.1} img/s", secs * 1e3 / iters as f64, (iters * batch) as f64 / secs);
 
     // inference
-    let mut device = Device::vulkan(Default::default());
+    let mut device = gpu_device();
     if f16 {
         device.configure(burn::tensor::FloatDType::F16).map_err(|e| anyhow::anyhow!("f16 not available: {e:?}"))?;
     }
@@ -354,7 +354,7 @@ fn bench(model: &str, imgsz: usize, batch: usize, iters: usize, classes: usize, 
     rate(&format!("{model} forward  b{batch} {imgsz}px"), t.elapsed().as_secs_f64());
 
     if train {
-        let device = Device::vulkan(Default::default()).autodiff();
+        let device = gpu_device().autodiff();
         let mut yolo = Yolo::new(cfg, &device);
         if yolo_core::blocks::amp_enabled() {
             // f16 conv weights; the optimiser keeps the f32 masters
@@ -446,4 +446,15 @@ fn bench(model: &str, imgsz: usize, batch: usize, iters: usize, classes: usize, 
         }
     }
     Ok(())
+}
+
+/// The GPU device: Vulkan by default; `YOLO_BACKEND=rocm` selects the HIP/ROCm runtime (needs `--features rocm`).
+fn gpu_device() -> Device {
+    match std::env::var("YOLO_BACKEND").as_deref() {
+        #[cfg(feature = "rocm")]
+        Ok("rocm") => Device::rocm(0usize),
+        #[cfg(not(feature = "rocm"))]
+        Ok("rocm") => panic!("YOLO_BACKEND=rocm needs a build with --features rocm"),
+        _ => Device::vulkan(Default::default()),
+    }
 }
