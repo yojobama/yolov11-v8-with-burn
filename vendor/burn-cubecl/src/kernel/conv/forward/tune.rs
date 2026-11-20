@@ -223,6 +223,16 @@ pub fn conv_autotune<const N: usize>(
                 })
             }));
         }
+        // Local patch (burn-test): the double-buffered implicit GEMM under the same tilings
+        if crate::kernel::conv::double_buffer_enabled() {
+            for (name, hint) in crate::kernel::conv::DOUBLE_BUFFER_VARIANTS {
+                set = set.with(Tunable::new(name, move |(input, weight, bias, options)| {
+                    cubek::matmul::multi_level::routines::with_plane_tiling(hint, || {
+                        conv_gemm_double_buffer(input, weight, bias, options, AcceleratedTileKind::Cmma)
+                    })
+                }));
+            }
+        }
         set
     });
 

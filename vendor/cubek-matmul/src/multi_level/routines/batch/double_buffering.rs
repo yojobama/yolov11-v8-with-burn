@@ -16,6 +16,7 @@ use crate::{
                 PlaneWriterFamily,
                 multi_stage::double_buffering::DoubleBufferingMatmulFamily,
                 read::{
+                    FullLoadingStrategy, sync::Synchronous,
                     sync_full_cyclic::SyncFullCyclicLoading,
                     sync_partial_cyclic::SyncPartialCyclicLoading,
                 },
@@ -33,8 +34,13 @@ use crate::{
     routine::{BlueprintStrategy, DeviceSettings, Routine},
 };
 
-/// Plane accelerated double buffered matmul with cyclic readers
-pub struct CyclicDoubleBufferingAlgorithm;
+/// Plane accelerated double buffered matmul with cyclic readers.
+///
+/// Local patch (burn-test): generic over the accumulator loader `AL`, as [`SimpleAlgorithm`](super::simple::SimpleAlgorithm)
+/// is, so convolutions can load their bias with their own loader (cubek-convolution `SyncBiasLoading`).
+pub struct CyclicDoubleBufferingAlgorithm<AL = SyncFullCyclicLoading<RowMajorTilingOrder>> {
+    pub _al: core::marker::PhantomData<AL>,
+}
 
 #[derive(Debug, Clone, Copy)]
 pub struct DoubleBufferingArgs {
@@ -64,29 +70,35 @@ impl Display for DoubleBufferingArgs {
 }
 
 /// The batch-matmul family powering [`CyclicDoubleBufferingAlgorithm`].
-type CyclicDoubleBufferingBatch<RC> = PartitionedBatchMatmulFamily<
+type CyclicDoubleBufferingBatch<RC, AL> = PartitionedBatchMatmulFamily<
     RC,
     DoubleBufferingMatmulFamily<
         PlanePartitioner,
         RC,
         SyncPartialCyclicLoading<RowMajorTilingOrder>,
         SyncPartialCyclicLoading<RowMajorTilingOrder>,
-        SyncFullCyclicLoading<RowMajorTilingOrder>,
+        AL,
         PlaneWriterFamily,
     >,
     RowMajorGlobalPartitionMatmul,
 >;
 
-impl cubek_std::legacy::Routine for CyclicDoubleBufferingAlgorithm {
+impl<AL> cubek_std::legacy::Routine for CyclicDoubleBufferingAlgorithm<AL> {
     type Strategy = DoubleBufferingArgs;
     type Blueprint = BatchMatmulBlueprint;
 }
 
-impl<RC> Routine<RC> for CyclicDoubleBufferingAlgorithm where RC: RuntimeConfig {}
-
-impl<RC> BatchMatmulRoutine<RC> for CyclicDoubleBufferingAlgorithm
+impl<RC, AL> Routine<RC> for CyclicDoubleBufferingAlgorithm<AL>
 where
     RC: RuntimeConfig,
+    AL: FullLoadingStrategy<RC, SyncStrategy = Synchronous>,
+{
+}
+
+impl<RC, AL> BatchMatmulRoutine<RC> for CyclicDoubleBufferingAlgorithm<AL>
+where
+    RC: RuntimeConfig,
+    AL: FullLoadingStrategy<RC, SyncStrategy = Synchronous>,
 {
     #[allow(clippy::too_many_arguments, clippy::result_large_err)]
     fn launch<MA: MatmulArgs<Config = RC>>(
@@ -104,7 +116,7 @@ where
     ) -> Result<(), MatmulSetupError> {
         {
             unsafe {
-                CyclicDoubleBufferingBatch::<RC>::launch_unchecked::<MA>(
+                CyclicDoubleBufferingBatch::<RC, AL>::launch_unchecked::<MA>(
                     client,
                     cube_dim,
                     cube_count,
@@ -130,7 +142,7 @@ where
         dtypes: &MatmulElems,
         vector_sizes: &MatmulVectorSizes,
     ) -> Result<(), MatmulSetupError> {
-        batch_validate_blueprint::<CyclicDoubleBufferingBatch<RC>, RC>(
+        batch_validate_blueprint::<CyclicDoubleBufferingBatch<RC, AL>, RC>(
             client,
             blueprint,
             problem,
@@ -140,7 +152,7 @@ where
     }
 
     fn num_stages() -> NumStages {
-        CyclicDoubleBufferingBatch::<RC>::num_stages()
+        CyclicDoubleBufferingBatch::<RC, AL>::num_stages()
     }
 
     fn expand_blueprint(
@@ -174,7 +186,7 @@ where
                         minimum_stage_count: 8,
                     },
                     swizzled: tile_matmul.should_swizzle(&device_settings.client),
-                    stage_buffering: CyclicDoubleBufferingBatch::<RC>::num_stages()
+                    stage_buffering: CyclicDoubleBufferingBatch::<RC, AL>::num_stages()
                         .stage_buffering(),
                     ..Default::default()
                 },
@@ -198,7 +210,7 @@ where
             &device_settings.vector_sizes,
         )?;
 
-        let cubedim_resource = CyclicDoubleBufferingBatch::<RC>::cubedim_resource(
+        let cubedim_resource = CyclicDoubleBufferingBatch::<RC, AL>::cubedim_resource(
             &blueprint,
             &dtypes,
             &device_settings.vector_sizes,

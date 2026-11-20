@@ -1291,3 +1291,94 @@ result of round 22 (no ordering between compute sequences), there is nothing for
 
 The lever the clock profile points to is overlapping the convolution GEMM's loads with its MMA: double-buffered or
 specialised global matmuls for the convolutions, which only use the single-stage `simple_sync` today.
+
+### Round 24: double-buffered convolutions, why fp8 compute alone gave 5 %, and the fp8 storage gate
+
+**Why fp8 matrix units gave only 5 % (round 23).**
+- The hardware is not the cause. A register-only micro-kernel (`crates/yolo-kernels/tests/wmma_rate.rs`) runs
+  16×16×16 multiply-accumulates at 52.6 TFLOP/s in f16 and 103 TFLOP/s in e4m3 (1.96×).
+- In that experiment the inputs were f32. The device-clock profile of the GEMM loop:
+  - f16 staging: load 73 %, MMA 15 % (1.18 M ticks).
+  - e4m3 staging: load 75 %, MMA 8 % (0.75 M ticks).
+- The MMA phase did shrink. GEMM kernel time fell 15 % (10.41 → 8.83 ms, per-kernel profile), slightly more than the
+  12.5 % that halving a quarter of the loop would give.
+- But GEMMs are only half of a forward pass, so the whole pass gained 5-8 %.
+- Autotune picked different tilings for the two staging types, so the pair is not perfectly matched.
+
+**Double-buffered convolutions: no gain.**
+- New autotune candidates (forward and both gradients), off by default; `CUBEK_CONV_DOUBLE_BUFFER=1` turns them on:
+  - local cubek-convolution patch: `ConvAlgorithm::DoubleBufferCyclic`, cubek-matmul's cyclic double-buffered
+    global matmul with the convolution's own bias loader;
+  - local cubek-matmul patch: that routine made generic over its accumulator loader;
+  - local burn-cubecl patch: the candidates, under the default tiling and the 8 tiling variants, plus
+    `ConvStrategy::ImplicitGemmDoubleBuffer`.
+- Correctness: `conv_tiling.rs::every_double_buffer_variant_matches_the_direct_convolution`, 94 results checked;
+  5 launches exceed the 64 KiB shared-memory budget and are rejected (autotune skips them too).
+- Speed, stored autotune results, 1000 iterations, 3 interleaved rounds:
+
+  | | single-stage only | with double-buffered candidates |
+  |---|---|---|
+  | YOLOv8n AMP train step | 28.2-28.8 ms | 28.2-28.3 ms |
+  | YOLO11n AMP train step | 30.9-31.1 ms | 30.8-31.3 ms |
+  | YOLOv8n f16 forward | 10.1-10.2 ms | 10.1 ms |
+  | YOLO11n f16 forward | 10.2 ms | 10.2-10.3 ms |
+
+- Autotune's measurements show why. On a 64→32 1×1 conv the double-buffered kernel matches the single-stage one
+  under the default tiling (161 µs each), and every variant loses to the best single-stage tiling (111 µs).
+- That convolution moves ~100 MB in 111 µs, already above DRAM bandwidth (the 32 MB cache serves the rest), so it is
+  bandwidth-bound. Other waves on the same compute unit already overlap one wave's loads with another's MMA, which
+  is also why removing barriers saved only 1-2 %.
+- The round 22 clock profile shows per-thread time, not lost throughput.
+- (Fresh in-process autotune is too noisy for this comparison: the same setting ranged 28.3-30.8 ms.)
+
+**fp8 activation storage: the gate passes.**
+- `burn_cubecl::kernel::conv::conv_forward_probe` (local patch) runs the implicit-GEMM forward on NHWC tensors whose
+  bytes are e4m3 (`U8` tensors read as e4m3, multiplied on the e4m3 units, f32 accumulation).
+- `crates/yolo-kernels/tests/fp8_conv_rate.rs` (ignored; run with `--ignored`):
+  - checks it against the f16 kernel on the same values (exact in f16; relative error < 2e-3 in every shape);
+  - then times both at YOLOv8n's conv shapes (batch 8, 640 px) under the default tiling and each autotune tiling,
+    using GPU times from `CUBECL_DEBUG_OPTION=profile` (host timing of a launch loop was not reliable here).
+
+| conv, best tiling of each | f16 | e4m3 in memory | speed-up |
+|---|---|---|---|
+| 16→32 3×3 s2 320 px | 263 µs | 202 µs | 1.30× |
+| 32→32 3×3 s1 160 px | 415 µs | 320 µs | 1.30× |
+| 64→64 3×3 s1 80 px | 274 µs | 191 µs | 1.44× |
+| 64→128 3×3 s2 80 px | 140 µs | 86 µs | 1.62× |
+| 128→128 3×3 s1 40 px | 235 µs | 182 µs | 1.29× |
+| 128→256 3×3 s2 40 px | 119 µs | 114 µs | 1.05× |
+| 256→256 3×3 s1 20 px | 227 µs | 151 µs | 1.51× |
+| 128→64 1×1 80 px | 66 µs | 52 µs | 1.26× |
+| 256→128 1×1 40 px | 62 µs | 40 µs | 1.53× |
+| 64→80 1×1 80 px | 74 µs | 41 µs | 1.79× |
+| **total** | **1877 µs** | **1380 µs** | **1.36×** |
+
+Halving the bytes is what these bandwidth-bound kernels respond to. GEMMs are about half of an f16 forward pass, so
+fp8 activations should make inference ~13 % faster, more if the producers (BatchNorm + SiLU) also write one byte
+instead of two.
+
+### Round 25: fp8 plan, phase 0: bf16 / fp8 arithmetic on Vulkan
+
+This round starts full fp8 support, training and inference (plan: e4m3 activations, e4m3 weights with power-of-two
+scales, e5m2 gradients riding on the existing loss scaling, BatchNorm saving the normalised input in e4m3).
+
+The foundation is arithmetic. SPIR-V has none on bf16, e4m3 or e5m2 (only conversion, storage, dot products and
+cooperative matrices), and Burn's kernels, fused ones included, compute in the tensor's own type. That is also what
+blocked bf16 mixed precision in round 23.
+
+**`PromoteMinifloat`** (local cubecl-core patch, run in the SPIR-V pipeline before unrolling):
+- Every pure, memory-free, region-free operation that reads or produces a bf16/e4m3/e5m2 scalar or vector is
+  rewritten: convert to f32, the same operation on f32, convert back.
+- Loads, stores, copies, casts, bit reinterpretations, constants, cooperative-matrix operations and `dot_mix_acc32`
+  are left alone, so storage stays narrow.
+- The Vulkan runtime now registers these types for arithmetic (`CUBECL_WGPU_MINIFLOAT_ARITH=0` turns that off).
+
+**A RADV rounding bug found on the way.** RADV converts f32 → bf16 by **truncation**: `−6.5625 × −6.1875 − 6.5625`
+came out 33.75 instead of 34.0. Every bf16 cast on Vulkan was affected, including round 6's `CUBEK_F32_STAGE=bf16`.
+`RoundBf16Cast` (same patch) rewrites f32 → bf16 casts as integer round-to-nearest-even (NaN stays NaN). fp8
+conversions round correctly.
+
+Test: `crates/yolo-kernels/tests/minifloat_arith.rs`. A kernel with a runtime-defined element type (as Burn's are)
+computes `x·y + x`, max, `exp(x/4)` and a compare-select on 4096 values, at vector widths 1 and 4. Results match the
+host's f32 results rounded to the type after each operation, exactly (exp within one unit in the last place), for
+bf16, e4m3 and e5m2. GPU test suite 76/76.

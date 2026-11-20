@@ -161,6 +161,8 @@ fn f32_reduced_stage(features: &cubecl::features::Features) -> Option<cubecl::ir
         match std::env::var("CUBEK_F32_STAGE").ok()?.as_str() {
             "f16" => Some(half::f16::elem_type_native()),
             "bf16" => Some(half::bf16::elem_type_native()),
+            // fp8 ceiling experiment (burn-test): inputs rounded to e4m3 with no scaling, speed only.
+            "e4m3" => Some(cubecl::ir::ElemType::Float(cubecl::ir::FloatKind::E4M3)),
             _ => None,
         }
     });

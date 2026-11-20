@@ -35,6 +35,28 @@ pub fn dgrad_gemm_simple_sync<const N: usize>(
     )
 }
 
+pub fn dgrad_gemm_double_buffer<const N: usize>(
+    out_grad: CubeTensor,
+    weights: CubeTensor,
+    input_shape: Shape,
+    options: ConvOptions<N>,
+    tile_kind: AcceleratedTileKind,
+) -> Result<CubeTensor, ConvSetupError> {
+    // Local patch (burn-test): the double-buffered implicit GEMM of the local cubek-convolution patch (the next
+    // half-stage is loaded while the current one is multiplied).
+    let algorithm = ConvAlgorithm::DoubleBufferCyclic;
+    launch_backwards_data::<N>(
+        &Strategy::Inferred {
+            algorithm,
+            tile_kind,
+        },
+        out_grad,
+        weights,
+        input_shape,
+        options,
+    )
+}
+
 pub fn dgrad_gemm_simple_async<const N: usize>(
     out_grad: CubeTensor,
     weights: CubeTensor,
