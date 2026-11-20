@@ -721,6 +721,18 @@ fn register_types(props: &mut DeviceProperties, ext_feat: &ExtendedFeatures<'_>)
         }
     }
 
+    // Local patch (burn-test): bf16 / e4m3 / e5m2 arithmetic, computed in f32 by the `PromoteMinifloat` pass of the
+    // local cubecl-core patch (SPIR-V itself has none). `CUBECL_WGPU_MINIFLOAT_ARITH=0` turns it off.
+    let minifloat_arith = std::env::var("CUBECL_WGPU_MINIFLOAT_ARITH").map_or(true, |v| v != "0");
+    if minifloat_arith && supports_fp8 {
+        for kind in [FloatKind::E4M3, FloatKind::E5M2] {
+            props.register_type_usage(ElemType::Float(kind), TypeUsage::Arithmetic);
+        }
+    }
+    if minifloat_arith && ext_feat.bfloat16.is_some_and(|b| b.shader_b_float16_type == TRUE) {
+        props.register_type_usage(ElemType::Float(FloatKind::BF16), TypeUsage::Arithmetic);
+    }
+
     if let Some(bfloat16) = ext_feat.bfloat16 {
         if bfloat16.shader_b_float16_type == TRUE {
             props.register_type_usage(ElemType::Float(FloatKind::BF16), TypeUsage::Conversion);

@@ -1356,3 +1356,29 @@ specialised global matmuls for the convolutions, which only use the single-stage
 Halving the bytes is what these bandwidth-bound kernels respond to. GEMMs are about half of an f16 forward pass, so
 fp8 activations should make inference ~13 % faster, more if the producers (BatchNorm + SiLU) also write one byte
 instead of two.
+
+### Round 25: fp8 plan, phase 0: bf16 / fp8 arithmetic on Vulkan
+
+This round starts full fp8 support, training and inference (plan: e4m3 activations, e4m3 weights with power-of-two
+scales, e5m2 gradients riding on the existing loss scaling, BatchNorm saving the normalised input in e4m3).
+
+The foundation is arithmetic. SPIR-V has none on bf16, e4m3 or e5m2 (only conversion, storage, dot products and
+cooperative matrices), and Burn's kernels, fused ones included, compute in the tensor's own type. That is also what
+blocked bf16 mixed precision in round 23.
+
+**`PromoteMinifloat`** (local cubecl-core patch, run in the SPIR-V pipeline before unrolling):
+- Every pure, memory-free, region-free operation that reads or produces a bf16/e4m3/e5m2 scalar or vector is
+  rewritten: convert to f32, the same operation on f32, convert back.
+- Loads, stores, copies, casts, bit reinterpretations, constants, cooperative-matrix operations and `dot_mix_acc32`
+  are left alone, so storage stays narrow.
+- The Vulkan runtime now registers these types for arithmetic (`CUBECL_WGPU_MINIFLOAT_ARITH=0` turns that off).
+
+**A RADV rounding bug found on the way.** RADV converts f32 → bf16 by **truncation**: `−6.5625 × −6.1875 − 6.5625`
+came out 33.75 instead of 34.0. Every bf16 cast on Vulkan was affected, including round 6's `CUBEK_F32_STAGE=bf16`.
+`RoundBf16Cast` (same patch) rewrites f32 → bf16 casts as integer round-to-nearest-even (NaN stays NaN). fp8
+conversions round correctly.
+
+Test: `crates/yolo-kernels/tests/minifloat_arith.rs`. A kernel with a runtime-defined element type (as Burn's are)
+computes `x·y + x`, max, `exp(x/4)` and a compare-select on 4096 values, at vector widths 1 and 4. Results match the
+host's f32 results rounded to the type after each operation, exactly (exp within one unit in the last place), for
+bf16, e4m3 and e5m2. GPU test suite 76/76.

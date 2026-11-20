@@ -206,6 +206,9 @@ impl SpirvCompiler {
             settings.execution_mode,
             settings.kernel_name,
         )));
+        // Local patch (burn-test): bf16 / fp8 arithmetic in f32 (SPIR-V has none), before unrolling so the widened
+        // vectors are split like any other.
+        func_passes.add_pass(cubecl_core::post_processing::promote::PromoteMinifloatPass::default());
         func_passes.add_pass(UnrollPass::new(comp_opts.vulkan.max_vector_size));
         func_passes.add_pass(AllocateSharedMemoryBlockPass);
         func_passes.add_pass(LowerSaturatingArithmeticPass::default());
@@ -219,6 +222,8 @@ impl SpirvCompiler {
             false => EnumSet::empty(),
         };
         func_passes.add_pass(LowerWideBf16CastPass::default());
+        // Local patch (burn-test): RADV truncates f32 -> bf16; round to nearest even instead.
+        func_passes.add_pass(cubecl_core::post_processing::promote::RoundBf16CastPass::default());
         func_passes.add_pass(LowerMinifloatCastPass::new(LowerMinifloatCast::new(
             native_fp8,
             Fp8Container::Bytes,
