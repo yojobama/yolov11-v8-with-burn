@@ -852,6 +852,9 @@ The val and test numbers differ because the two splits contain different scenes:
 
 ### Backend comparison: Vulkan vs ROCm (HIP)
 
+> **Superseded** by "Round 16" below for the Vulkan-vs-ROCm numbers: these were measured with 100-iteration `bench` runs, whose
+> timed window is dominated by the GPU clock ramp after each process's compile/autotune phase.
+
 Same source, same GPU (RX 9060 XT), b8, 640 px, 100 timed steps, one run each. The ROCm build is opt-in:
 `cargo build --release -p yolo-cli --features rocm`, then `YOLO_BACKEND=rocm yolo-burn ...` (Vulkan stays the default).
 It needs a workaround while the installed HIP reports patch version `0` (`cubecl-hip-sys` has no bindings for it): put a
@@ -878,6 +881,9 @@ tuning/compile results from earlier runs; ROCm had none, so they overstate its s
 between the backends was not checked.
 
 ### Why ROCm is faster at f16 forward, and what did not close the gap (profile, nothing fixed)
+
+> **Superseded** by "Round 16" below for the Vulkan-vs-ROCm numbers: these were measured with 100-iteration `bench` runs, whose
+> timed window is dominated by the GPU clock ramp after each process's compile/autotune phase.
 
 YOLOv8n `bench --f16`, b8, 640 px: Vulkan 14.5 ms, ROCm 10.3 ms (YOLO11n 16.5 vs 10.8). Kernel profile of one steady
 forward pass (`CUBECL_DEBUG_OPTION=profile`, repeating kernel sequence taken from the log, so autotune and weight
@@ -920,6 +926,8 @@ kernels.
 
 ### Round 15: 8-component lines on Vulkan (closes part of the f16 gap to ROCm)
 
+> The direction and the mechanism hold; the sizes of the gaps do not (100-iteration runs, see "Round 16" for steady-state numbers).
+
 The previous section left one difference: ROCm's kernels use 8-wide f16 lines (`lhs_size_8`, 128-bit accesses), while the
 Vulkan runtime reported `max_vector_size` 4, so kernels were selected with 4-wide lines. To see how much that costs,
 `cubecl-hip` was patched to cap ROCm at 4 (`max_vector_size` from an environment variable, local experiment, not kept),
@@ -957,3 +965,46 @@ by a hair on random inputs).
 Tried and dropped: declaring the first half of a split access `Aligned 16` so RADV could fuse the two 64-bit global
 accesses (13.2 vs 13.4 ms, no gain; its ISA was not inspected, so the global accesses remain an open lever); a 16-byte
 allocation alignment (no effect on speed or f32, not needed without the hint).
+
+### Round 16: steady-state benchmarks; the f16 gap to ROCm is closed
+
+**What was wrong with the numbers above.** `bench` times 100 iterations (about 1 s). Each process first compiles and tunes
+kernels, during which the GPU idles and drops its clocks, so a 100-iteration window mostly measures the clock ramp: YOLOv8n
+f16 forward reads 15.0 / 11.9 / 10.2 / 10.0 ms at 100 / 300 / 1000 / 3000 iterations (Vulkan) and 13.2 / 10.3 / 10.1 ms at
+100 / 1000 / 3000 (ROCm). The ROCm runs happened to start from a warm GPU (cached kernels, no compile phase) and the Vulkan
+runs did not, so the "gap" was partly an artifact. Use `--iters 1000` or more when comparing backends. A second artifact: the
+CubeCL kernel profiler (`CUBECL_DEBUG_OPTION=profile`) synchronises after every kernel, so on Vulkan the GPU idles between
+kernels and the measured times are inflated (the profiled f32 matmul kernels sum to 28 ms in a 24 ms forward pass). The
+per-kernel comparison in the previous section ("GEMM kernels 1.5-2x slower on Vulkan") came from that profiler and is not
+reliable; `rocprofv3` timestamps on ROCm are not affected. A sysfs sampler (`gpu_busy_percent`, `freq1_input`) during
+steady-state runs shows the same clock on both (about 3.3 GHz).
+
+**Steady state** (b8, 640 px, ms/iter; forward 800-2000 iterations, training 300-600; each Vulkan setting with its own fresh
+autotune directory):
+
+| | Vulkan, 4-wide lines | Vulkan, 8-wide lines | PyTorch-free ROCm (burn-rocm) |
+|---|---|---|---|
+| YOLOv8n f16 forward | 11.9 | **10.0** | 10.1 |
+| YOLO11n f16 forward | 11.3 | **10.4** | 10.4 |
+| YOLOv8n f32 forward | 24.8 | 24.1-24.4 | **23.5** |
+| YOLO11n f32 forward | 20.3 | 20.2 | 20.4 |
+| YOLOv8n AMP train step (`CUBEK_F32_STAGE=f16 YOLO_AMP=1`) | 34.4 | **29.2** | 40.3 |
+| YOLO11n AMP train step | 35.9 | **32.6** | 61.5 |
+| YOLOv8n f32 train step | 77.1 | 76.9 | 76.7 |
+
+The 8-wide change of Round 15 is worth more at steady state than the 100-iteration runs showed (f16 forward -15 % on YOLOv8n,
+-9 % on YOLO11n; three rounds each, spread about 0.1 ms) and puts Vulkan level with ROCm on f16 forward. Training with
+mixed precision is faster on Vulkan than on ROCm (the fused kernels of this project are the same code on both).
+
+**Open lever, inspected.** Declaring the first half of a split global access `Aligned 16` (local cubecl-core/cubecl-spirv patch,
+16-byte allocation alignment) reaches the final NIR (849 accesses with `align_mul=16`) but the ISA is unchanged:
+`global_load_b64` 535 and `global_store_b64` 1194 either way, so RADV does not fuse the two adjacent, aligned 64-bit accesses
+(both are `load_global_amd` on the same address with offsets 0 and 8). Fusing them would need an explicit `uvec4` access
+emitted in the SPIR-V lowering. Not pursued: f16 forward is already at parity. (The earlier ISA comparison with the hint was
+void because CubeCL's on-disk kernel cache served the SPIR-V compiled without it; set `YOLO_NO_KERNEL_CACHE=1` when
+comparing code generation.)
+
+**What remains:** YOLOv8n f32 forward is 3.7 % slower on Vulkan than on ROCm (24.3-24.4 vs 23.5 ms in three alternating
+repeats); YOLO11n f32 is level. The Vulkan profile cannot resolve it (see above); the kernel mix differs (Vulkan runs 24
+`im2col` kernels there, ROCm 10 plus 4 unit-matmul kernels), so the likely cause is a different autotune choice for some f32
+convolutions, not tried yet.
