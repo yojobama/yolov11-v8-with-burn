@@ -162,7 +162,14 @@ impl<C: WgpuCompiler> WgpuServer<C> {
             #[cfg(feature = "spirv")]
             compilation_store(
                 "vulkan",
-                format!("spirv_{}_{}", adapter_info.vendor, adapter_info.device),
+                // Local patch (burn-test): kernels compiled without partial redundancy elimination (the default
+                // of the local cubecl-spirv patch) get their own cache, so neither setting is served the other's.
+                format!(
+                    "spirv_{}_{}{}",
+                    adapter_info.vendor,
+                    adapter_info.device,
+                    if cubecl_spirv::compiler::pre_enabled() { "" } else { "_nopre" }
+                ),
             ),
             #[cfg(feature = "spirv")]
             utilities.properties_hash,

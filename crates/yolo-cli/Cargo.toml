@@ -21,6 +21,9 @@ yolo-kernels = { path = "../yolo-kernels" }
 serde_json = "1"
 env_logger = { version = "0.11", default-features = false }
 yolo-export = { path = "../yolo-export" }
+mimalloc = { version = "0.1.52", default-features = false, optional = true }
 
 [features]
+default = ["mimalloc"]
 rocm = ["burn/rocm"]
+mimalloc = ["dep:mimalloc"]

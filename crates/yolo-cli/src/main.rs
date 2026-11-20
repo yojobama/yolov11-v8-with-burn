@@ -1,5 +1,9 @@
 // SPDX-License-Identifier: AGPL-3.0-or-later
 use anyhow::Result;
+
+#[cfg(feature = "mimalloc")]
+#[global_allocator]
+static GLOBAL: mimalloc::MiMalloc = mimalloc::MiMalloc;
 use burn::prelude::*;
 use burn::tensor::Distribution;
 use clap::{Parser, Subcommand};

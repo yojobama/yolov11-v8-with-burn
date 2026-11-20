@@ -1131,3 +1131,33 @@ pinning alone (YOLOv8n 28.3-28.5 ms, YOLO11n 32.2-35.9 ms), so it stays out.
 Checks:
 - GPU test suite 71/71 with pinning on.
 - No GPU faults in the kernel log during the four training runs.
+
+### Round 20: kernel compile time
+
+A cold start (stored autotune results, no kernel cache) of `bench --train` YOLOv8n took 27 s. About 25 s of that is
+CubeCL's own compiler on one thread; RADV's shader compile is ~2 s (`MESA_SHADER_CACHE_DISABLE=true` vs not). Stack
+samples of that thread (gdb, perf is not available here) put ~58 % of it in one pass, `SSCMPre` (partial redundancy
+elimination, mostly its dataflow solver), and ~38 % of the leaf frames in malloc/free.
+
+**Changes:**
+- Local `cubecl-spirv` patch: `SSCMPre` is skipped unless `CUBECL_SPIRV_PRE=1`. The on-disk SPIR-V cache of the local
+  `cubecl-wgpu` patch gets a `_nopre` suffix when it is skipped, so neither setting is served the other's kernels.
+- `yolo-burn` uses mimalloc as its global allocator (`mimalloc` cargo feature, on by default;
+  `--no-default-features` builds with the system allocator).
+
+| cold compile, `bench --train`, AMP, 2 runs each | glibc, PRE | glibc, no PRE | mimalloc, PRE | mimalloc, no PRE |
+|---|---|---|---|---|
+| YOLOv8n | 27.0 / 27.3 s | 12.4 / 12.0 s | 25.2 / 25.6 s | 11.8 / 11.8 s |
+| YOLO11n | 28.7 / 28.7 s | 13.2 / 13.4 s | 26.6 / 26.5 s | 13.1 / 13.5 s |
+
+Steady state, 1000 iterations, 3 interleaved rounds (the kernel cache was off, so each run compiled its own variant):
+
+| | glibc, PRE | glibc, no PRE | mimalloc, PRE |
+|---|---|---|---|
+| YOLOv8n AMP train step | 28.5-28.6 ms | 28.6-28.7 ms | 28.5 ms |
+| YOLO11n AMP train step | 32.5-32.6 ms | 32.6-32.7 ms | 31.7-31.9 ms |
+| YOLOv8n f16 forward | 10.5-10.7 ms | 10.6-10.9 ms | 10.4 ms |
+
+- Without PRE the GPU code is as fast (the driver's own optimiser removes the same redundancy), and compiling is 2.2x faster.
+- mimalloc is worth -2 % on the host-bound YOLO11n step and on f16 forward, and ~6 % of compile time with PRE on.
+- GPU test suite: 71/71 with PRE off (also with the kernel cache off, so every kernel was compiled without it).
