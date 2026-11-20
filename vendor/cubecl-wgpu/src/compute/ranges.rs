@@ -86,6 +86,9 @@ pub(crate) struct RangeTracker {
     /// The buffers used in the command buffer being recorded (all of them transitioned once).
     buffers: HashMap<wgpu::Buffer, Record>,
     stats: Stats,
+    /// dispatch log only: buffer ids, and whether a submission happened since the last logged dispatch
+    ids: HashMap<wgpu::Buffer, usize>,
+    pending_submit: bool,
 }
 
 #[derive(Default, Debug)]
@@ -99,6 +102,7 @@ impl RangeTracker {
     /// The command buffer was submitted.
     pub(crate) fn submitted(&mut self) {
         self.buffers.clear();
+        self.pending_submit = true;
         self.stats.command_buffers += 1;
     }
 
@@ -110,6 +114,7 @@ impl RangeTracker {
     /// The buffers to transition before a dispatch with `accesses` (first uses in this command buffer, and range
     /// conflicts), then records the dispatch's accesses.
     pub(crate) fn dispatch(&mut self, accesses: &[Access<'_>]) -> Vec<wgpu::Buffer> {
+        self.log(accesses);
         let mut need: Vec<wgpu::Buffer> = Vec::new();
         let mut conflict = false;
         for a in accesses {
@@ -138,6 +143,30 @@ impl RangeTracker {
         }
         self.count(conflict);
         need
+    }
+
+    /// DIAGNOSTIC (`CUBECL_WGPU_DISPATCH_LOG=<file>`): one line per dispatch, `D <buffer>:<start>-<end>:<r|w> ...`,
+    /// and `S` at each submission, for offline dependency analysis.
+    fn log(&mut self, accesses: &[Access<'_>]) {
+        use std::io::Write;
+        static FILE: std::sync::OnceLock<Option<std::sync::Mutex<std::io::BufWriter<std::fs::File>>>> = std::sync::OnceLock::new();
+        let Some(f) = FILE.get_or_init(|| {
+            std::env::var_os("CUBECL_WGPU_DISPATCH_LOG").map(|p| std::sync::Mutex::new(std::io::BufWriter::new(std::fs::File::create(p).expect("dispatch log"))))
+        }) else {
+            return;
+        };
+        let mut line = String::from("D");
+        for a in accesses {
+            let n = self.ids.len();
+            let id = *self.ids.entry(a.buffer.clone()).or_insert(n);
+            line.push_str(&format!(" {id}:{}-{}:{}", a.start, a.end, if a.write { 'w' } else { 'r' }));
+        }
+        let mut f = f.lock().unwrap();
+        if self.pending_submit {
+            let _ = writeln!(f, "S");
+            self.pending_submit = false;
+        }
+        let _ = writeln!(f, "{line}");
     }
 
     /// A barrier on `buffer` was recorded outside [`dispatch`](Self::dispatch) (it is registered, record empty).

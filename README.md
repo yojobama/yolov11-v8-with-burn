@@ -1052,3 +1052,51 @@ Checks:
   rounds, which catches a counter not reset to zero; and BatchNorm gradients through a `cat`.
 - Both new paths were also tested switched off.
 - African Wildlife, YOLOv8n, 40 epochs, AMP, seed 1: mAP50-95 0.657 (0.651 before); no NaN; 3.9 s per epoch.
+
+### Round 18: reordering independent dispatches (built, measured, removed)
+
+**Question.** Can fewer barriers make the step faster? 76 % of dispatches get a barrier inside their command buffer.
+Two ways to cut that: group independent dispatches so one barrier covers them all, and let a barrier that drains the
+queue anyway clear every buffer's record, not just the one that conflicted.
+
+**How far it could go.**
+- `CUBECL_WGPU_DISPATCH_LOG=<file>` (local `cubecl-wgpu` patch) logs every dispatch's byte ranges.
+- `scripts/dispatch_deps.py` works out the barriers each policy needs, from the last 6,500 dispatches (5 steps) of
+  YOLOv8n AMP training:
+
+| policy | dispatches with a barrier |
+|---|---|
+| today (range tracking, round 11) | 76 % |
+| a barrier clears every buffer's record | 68 % |
+| ideal reordering inside each command buffer (depth of the dependency graph) | 62 % |
+| the same, true read-after-write dependencies only | 53 % |
+
+- YOLO11n gives the same picture.
+- Most of the step really is a chain of dependent kernels.
+- The rest of the hazards come from the memory pool reusing memory freed earlier in the same command buffer
+  (write-after-read/write). Round 14's allocator patch caused GPU faults, so that was not attempted.
+
+**What was built.**
+- A barrier also transitions every buffer written since and clears all records.
+- A 32-dispatch window in the stream records held-back dispatches grouped by dependency level. It is emptied before
+  any copy, read, profile, graph replay or submission.
+- Both reached the predicted counts: 68 % and 63 %.
+- The 71 GPU tests passed with both on.
+
+**Timing** (AMP train step, b8, 640 px, 1000 iterations, 3 interleaved rounds):
+
+| | YOLOv8n | YOLO11n |
+|---|---|---|
+| range tracking (unchanged) | 27.8-27.9 ms | 33.8-34.0 ms |
+| + clear-all barriers | 28.0 ms | 33.9 / 33.9 / 37.6 ms |
+| + reordering | 27.9 ms | 34.5-34.9 ms |
+
+- 13 % fewer barriers buy nothing: a barrier is cheap on this GPU/driver once the step is a dependent chain.
+- The reordering window costs host time, and YOLO11n is partly host-bound.
+- A first variant that also transitioned buffers that had only been read was 0.4 ms faster on YOLOv8n and 2-3 ms
+  slower on YOLO11n.
+- All of it was removed. The log and the script stay.
+
+**Mistake: a no-barrier mode (removed).** A timing-only mode without barriers was tried as a ceiling. It caused GPU
+page faults and two ring resets: kernels read index buffers before they were written. Do not measure ceilings that
+way.
