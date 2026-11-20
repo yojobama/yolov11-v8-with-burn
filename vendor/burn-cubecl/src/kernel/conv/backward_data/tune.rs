@@ -201,6 +201,16 @@ pub fn dgrad_autotune<const N: usize>(
                 })
             }));
         }
+        // Local patch (burn-test): the double-buffered implicit GEMM under the same tilings
+        if crate::kernel::conv::double_buffer_enabled() {
+            for (name, hint) in crate::kernel::conv::DOUBLE_BUFFER_VARIANTS {
+                set = set.with(Tunable::new(name, move |(a, b, c, d)| {
+                    cubek::matmul::multi_level::routines::with_plane_tiling(hint, || {
+                        dgrad_gemm_double_buffer(a, b, c, d, AcceleratedTileKind::Cmma)
+                    })
+                }));
+            }
+        }
         // Local patch (burn-test): depthwise input gradient as a depthwise convolution with the flipped
         // filter, under the same tilings the forward is tuned over
         for (name, strategy) in [

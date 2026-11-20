@@ -8,7 +8,7 @@ use crate::{
     kernel::conv::{
         backward_data::{fallback::conv_data_backward_fallback, implicit_gemm::*},
         backward_weight::{fallback::conv_weight_backward_fallback, implicit_gemm::*},
-        forward::implicit_gemm::conv_gemm_simple_sync,
+        forward::implicit_gemm::{conv_gemm_double_buffer, conv_gemm_simple_sync},
     },
     ops::{permute_nchw_to_nhwc, permute_nchw_to_nhwc_shape, permute_nhwc_to_nchw},
     tensor::CubeTensor,
@@ -28,6 +28,9 @@ pub enum ConvStrategy {
     /// Implicit GEMM implementation of convolution. Lower memory usage but requires CMMA and
     /// has constraints on tensor shape.
     ImplicitGemm,
+    /// Local patch (burn-test): the double-buffered implicit GEMM (local cubek-convolution `DoubleBufferCyclic`),
+    /// otherwise as [`ImplicitGemm`](Self::ImplicitGemm). Mainly for tests: autotune already offers it.
+    ImplicitGemmDoubleBuffer,
 }
 
 impl Default for ConvStrategy {
@@ -89,6 +92,13 @@ pub fn conv_forward_nhwc<const N: usize>(
                 conv_gemm_simple_sync::<N>(input, weight, bias, options, AcceleratedTileKind::Cmma)
             }
         }
+        ConvStrategy::ImplicitGemmDoubleBuffer => {
+            if options.groups != 1 {
+                conv_direct::<N>(input, weight, bias, options)
+            } else {
+                conv_gemm_double_buffer::<N>(input, weight, bias, options, AcceleratedTileKind::Cmma)
+            }
+        }
     }
 }
 
@@ -127,6 +137,13 @@ pub fn conv_weight_backward<const N: usize>(
                     options,
                     AcceleratedTileKind::Cmma,
                 )
+            }
+        }
+        ConvStrategy::ImplicitGemmDoubleBuffer => {
+            if options.groups != 1 {
+                conv_weight_backward_fallback::<N>(input, out_grad, weight_shape, options)
+            } else {
+                wgrad_gemm_double_buffer::<N>(input, out_grad, weight_shape, options, AcceleratedTileKind::Cmma)
             }
         }
     }?;
@@ -169,6 +186,13 @@ pub fn conv_data_backward<const N: usize>(
                     options,
                     AcceleratedTileKind::Cmma,
                 )?
+            }
+        }
+        ConvStrategy::ImplicitGemmDoubleBuffer => {
+            if options.groups != 1 || options.stride.iter().any(|&s| s != 1) {
+                conv_data_backward_fallback::<N>(out_grad, weights, in_shape, options)?
+            } else {
+                dgrad_gemm_double_buffer::<N>(out_grad, weights, in_shape, options, AcceleratedTileKind::Cmma)?
             }
         }
     };
