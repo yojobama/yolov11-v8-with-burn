@@ -559,6 +559,45 @@ pub fn channel_bias_add(x: Tensor<4>, bias: Tensor<1>) -> Tensor<4> {
     Tensor::from_dispatch(<Dispatch as YoloKernels>::channel_bias_add(x.into_dispatch(), bias.into_dispatch()))
 }
 
+/// Runs `f` once with every kernel launch discarded and its kernel queued (Burn's `CompileOnly` process mode), so
+/// the kernels a workload needs compile together, on all cores, at the next real launch, instead of one at a time
+/// as each is first launched. `YOLO_PRECOMPILE=0` skips it.
+///
+/// `f` must not read a tensor back (its values are garbage) and must not keep anything it creates: run it on clones
+/// of the model and optimiser and drop the results. Kernels that only show up later (data-dependent paths) still
+/// compile when they are first launched. Returns how many kernels it queued.
+pub fn compile_pass(device: &burn::tensor::Device, what: &str, f: impl FnOnce()) -> u64 {
+    if std::env::var("YOLO_PRECOMPILE").is_ok_and(|v| v == "0") {
+        return 0;
+    }
+    let t0 = std::time::Instant::now();
+    let guard = match device.mode(burn::tensor::ProcessMode::CompileOnly) {
+        Ok(g) => g,
+        Err(e) => {
+            eprintln!("compile pass ({what}) not available: {e:?}");
+            return 0;
+        }
+    };
+    f();
+    match guard.close() {
+        Ok(s) => {
+            let c = s.compilation;
+            if c.registered > 0 {
+                eprintln!(
+                    "compile pass ({what}): {} kernels queued ({:.2} s), they compile at the next launch",
+                    c.registered,
+                    t0.elapsed().as_secs_f64()
+                );
+            }
+            c.registered
+        }
+        Err(e) => {
+            eprintln!("compile pass ({what}): {e:?}");
+            0
+        }
+    }
+}
+
 /// Turn on CubeCL's persistent kernel cache (compiled SPIR-V is kept in CubeCL's environment database), so only the
 /// first run pays the 2-3 minute kernel compilation; `YOLO_NO_KERNEL_CACHE=1` disables it.
 ///

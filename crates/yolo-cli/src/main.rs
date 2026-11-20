@@ -348,6 +348,9 @@ fn bench(model: &str, imgsz: usize, batch: usize, iters: usize, classes: usize, 
     let yolo = Yolo::new(cfg, &device);
     let x = Tensor::<4>::random([batch, 3, imgsz, imgsz], Distribution::Default, &device);
     let run = |x: Tensor<4>| -> f32 { yolo.forward(x).scores.sum().into_scalar() };
+    yolo_kernels::compile_pass(&device, "forward", || {
+        let _ = yolo.forward(x.clone()).scores.sum();
+    });
     for _ in 0..3 {
         run(x.clone());
     }
@@ -366,8 +369,9 @@ fn bench(model: &str, imgsz: usize, batch: usize, iters: usize, classes: usize, 
         }
         // mixed precision: a fixed loss scale (training uses a dynamic one)
         let scale = if yolo_core::blocks::amp_enabled() { 1024.0 } else { 1.0 };
+        let loss_scale = yolo_kernels::optim::LossScale::new(scale);
         let mut optim = if yolo_kernels::optim::fused_optimizer_enabled() {
-            yolo_kernels::optim::FusedAdamW::default().with_loss_scale(yolo_kernels::optim::LossScale::new(scale)).init(None)
+            yolo_kernels::optim::FusedAdamW::default().with_loss_scale(loss_scale.clone()).init(None)
         } else {
             burn::optim::AdamWConfig::new().init()
         };
@@ -402,6 +406,18 @@ fn bench(model: &str, imgsz: usize, batch: usize, iters: usize, classes: usize, 
         };
         println!("compiling training kernels (first step is slow)...");
         let t0 = Instant::now();
+        yolo_kernels::compile_pass(&device, "train step", || {
+            let (mut y, mut o) = (yolo.clone(), optim.clone());
+            let x = Tensor::<4>::random([batch, 3, imgsz, imgsz], Distribution::Default, &device);
+            let t = targets_from(&labels, &device);
+            let raw = y.forward(x);
+            let (loss, _) = detection_loss(&lcfg, &raw, &y.strides, &t);
+            let loss = if scale != 1.0 { loss.mul_scalar(scale) } else { loss };
+            let grads = burn::optim::GradientsParams::from_grads(loss.backward(), &y.net);
+            y.net = o.step(1e-4, y.net.clone(), grads);
+        });
+        // the pass's overflow counter is garbage (its launches did not run)
+        drop(loss_scale.take_overflow());
         step(&mut yolo, &mut optim);
         println!("first step: {:.1}s", t0.elapsed().as_secs_f64());
         for _ in 0..2 {

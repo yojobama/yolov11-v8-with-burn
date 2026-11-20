@@ -214,6 +214,23 @@ pub fn train(cfg: &TrainConfig) -> Result<TrainSummary> {
             let x = images_tensor(batch.images, b, batch.size, &device);
             let t = targets_from(&batch.labels, &device);
             lap(5, &mut tacc, &mut cacc);
+            if iter == 0 {
+                // One throwaway step with every launch discarded: its kernels then compile together, on all cores,
+                // in the real step below. It works on clones and keeps nothing (its tensors hold garbage).
+                yolo_kernels::compile_pass(&device, "train step", || {
+                    let (mut y, mut o, mut e) = (yolo.clone(), optim.clone(), ema.clone());
+                    let raw = y.forward(x.clone());
+                    let (loss, _) = detection_loss(&lcfg, &raw, &y.strides, &t);
+                    let loss = if amp { loss.mul_scalar(scaler.scale()) } else { loss };
+                    let grads = GradientsParams::from_grads(loss.backward(), &y.net);
+                    y.net = o.step(lr_now, y.net, grads);
+                    if let Some(e) = e.as_mut() {
+                        e.update(&y.net);
+                    }
+                });
+                // the pass's AMP overflow counter is garbage too
+                drop(scaler.take_overflow());
+            }
             let raw = yolo.forward(x);
             let (loss, items) = detection_loss(&lcfg, &raw, &yolo.strides, &t);
             lap(1, &mut tacc, &mut cacc);

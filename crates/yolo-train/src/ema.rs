@@ -5,6 +5,7 @@ use std::any::Any;
 use yolo_core::model::Net;
 
 /// Exponential moving average of the network parameters (including BN statistics).
+#[derive(Clone)]
 pub struct Ema {
     pub net: Net,
     updates: usize,

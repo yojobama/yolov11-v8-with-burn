@@ -154,9 +154,10 @@ Winograd) would have to beat CubeCL's tuned kernels on every shape and is not at
 
 ## Known limitations
 
-- **The very first run compiles ~1150 GPU kernels and tunes them (several minutes).** Compiled kernels and autotune
-  results are stored (`target/environment/*.db`), so later runs start in seconds and only tune new shapes.
-  `train --fresh-autotune` tunes everything again (1-2 min, ~1 ms per step faster afterwards).
+- **The very first run compiles ~1150 GPU kernels and tunes them (2-3 minutes, mostly measuring the candidates).**
+  Compiled kernels and autotune results are stored (`target/environment/*.db`), so later runs start in seconds and
+  only tune new shapes. `train --fresh-autotune` tunes everything again (1-2 min, ~1 ms per step faster afterwards).
+  The kernels of a step compile together on all cores (round 21; `YOLO_PRECOMPILE=0` turns that off).
 - Detection only (no segment / pose / classify / OBB). YOLO "x" sizes follow the same code as "l" but are untested.
 - Optimiser is AdamW (not SGD) with cosine LR, warmup, EMA and gradient clipping; optimiser state is not
   saved, so `--weights` resumes from weights only.
@@ -1161,3 +1162,42 @@ Steady state, 1000 iterations, 3 interleaved rounds (the kernel cache was off, s
 - Without PRE the GPU code is as fast (the driver's own optimiser removes the same redundancy), and compiling is 2.2x faster.
 - mimalloc is worth -2 % on the host-bound YOLO11n step and on f16 forward, and ~6 % of compile time with PRE on.
 - GPU test suite: 71/71 with PRE off (also with the kernel cache off, so every kernel was compiled without it).
+
+### Round 21: compiling a step's kernels in parallel
+
+After round 20, a cold start still compiled its kernels one at a time, each when first launched (`user` time about
+equal to `wall`). CubeCL and Burn already have what is needed to do better: under `device.mode(ProcessMode::CompileOnly)`
+every launch is discarded and its kernel queued, and the next real launch compiles the whole queue on all cores
+(`[compilation] parallelism`, default: every CPU). Autotune already used this for the candidates of each key, but
+nothing used it for a whole step.
+
+**The change.** `yolo_kernels::compile_pass` runs a closure under that mode (`YOLO_PRECOMPILE=0` skips it). It is
+called with one throwaway step before the first real one:
+- `train`: forward, loss, backward, optimiser and EMA update, on clones of the model, optimiser and EMA;
+- `bench`: the forward pass and the training step;
+- `detect` (`val`, `predict`, validation during training): the forward pass, the first time an input shape is seen.
+
+Nothing created under the mode may be kept, since its launches never ran. Two things were:
+- The fused BatchNorm's arrival counters are created on first use and cached for the process. They were zeroed by a
+  fill kernel, which the pass discards, so if they were first created during a pass they kept whatever the pool memory
+  held, and every later BatchNorm statistic was wrong. They are now written from host bytes. Test:
+  `crates/yolo-kernels/tests/compile_pass.rs`. It leaves dirty memory in the pool first (fresh memory reads as zero,
+  which hid the bug in a first version of the test), and fails with the old fill (`y` off by 4.7).
+- The AMP overflow counter that the optimiser chains from step to step. The pass's counter is dropped afterwards.
+
+| start-up, `bench --train --iters 20`, AMP, 2 runs each | pass off | pass on |
+|---|---|---|
+| YOLOv8n, no kernel cache, no Mesa cache | 11.5 / 11.6 s (13 s CPU) | 3.9 / 3.7 s (22 s CPU) |
+| YOLO11n, no kernel cache, no Mesa cache | 12.8 / 13.3 s | 4.2 / 4.2 s |
+| YOLOv8n, warm caches | 4.0 / 4.0 s | 4.2 / 4.1 s |
+| YOLO11n, warm caches | 4.5 / 4.4 s | 4.7 / 4.4 s |
+| `train --fresh-autotune --epochs 1`, no kernel cache: YOLOv8n | 166.7 s | 154.5 s |
+| same, YOLO11n | 206.7 s | 169.3 s |
+
+- A cold YOLOv8n training step queues 166 kernels (YOLO11n 204), and its first step goes from 6.5-7.6 s to 1.4-1.7 s.
+- With fresh autotune the gain is smaller (-7 % / -18 %): most of that time is spent measuring candidates.
+- Step time does not change: 1000-iteration AMP benches, two rounds, YOLOv8n 28.5-28.6 ms on / 28.5-28.7 off, YOLO11n
+  31.5-31.6 / 31.8-32.0.
+- Training: 3 epochs of African Wildlife are not bit-reproducible run to run even without the pass (two runs: final
+  mAP50-95 0.056 / 0.032). With the pass it was 0.054, inside that spread.
+- GPU test suite 72/72. Not checked on the ROCm build.

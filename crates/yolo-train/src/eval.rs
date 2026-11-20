@@ -18,6 +18,21 @@ pub fn images_tensor(images: Vec<u8>, b: usize, s: usize, device: &Device) -> Te
 /// Decode, NMS and return detections per image (in the model-input pixel frame).
 pub fn detect(yolo: &Yolo, x: Tensor<4>, p: &NmsParams) -> Vec<Vec<Detection>> {
     let [b, _, _, _] = x.dims();
+    // The first time an input shape and precision is seen, its kernels compile together, on all cores.
+    static SEEN: std::sync::Mutex<Vec<([usize; 4], burn::tensor::DType)>> = std::sync::Mutex::new(Vec::new());
+    let key = (x.dims(), x.dtype());
+    let new = {
+        let mut seen = SEEN.lock().unwrap();
+        !seen.contains(&key) && {
+            seen.push(key);
+            true
+        }
+    };
+    if new {
+        yolo_kernels::compile_pass(&x.device(), "forward", || {
+            let _ = decode(&yolo.forward(x.clone()), &yolo.strides, yolo.cfg.reg_max);
+        });
+    }
     let raw = yolo.forward(x);
     let dec = decode(&raw, &yolo.strides, yolo.cfg.reg_max);
     let [_, c, a] = dec.dims();

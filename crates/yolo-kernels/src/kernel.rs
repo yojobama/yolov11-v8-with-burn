@@ -474,10 +474,14 @@ fn arrival_counters(like: &CubeTensor) -> CubeTensor {
     if let Some(t) = all.iter().find(|t| t.device == like.device) {
         return t.clone();
     }
-    let t = burn_cubecl::ops::numeric::zeros_client(
+    // Written from host bytes, not by a fill kernel: a compile pass (`crate::compile_pass`) discards every kernel
+    // launch, and counters created during one would keep whatever the memory held.
+    let handle = like.client.create_from_slice(&[0u8; MAX_COUNTERS * 4]);
+    let t = CubeTensor::new_contiguous(
         like.client.clone(),
         like.device.clone(),
         burn::tensor::Shape::new([MAX_COUNTERS]),
+        handle,
         burn::tensor::DType::U32,
     );
     all.push(t.clone());
