@@ -982,7 +982,7 @@ steady-state runs shows the same clock on both (about 3.3 GHz).
 **Steady state** (b8, 640 px, ms/iter; forward 800-2000 iterations, training 300-600; each Vulkan setting with its own fresh
 autotune directory):
 
-| | Vulkan, 4-wide lines | Vulkan, 8-wide lines | PyTorch-free ROCm (burn-rocm) |
+| | Vulkan, 4-wide lines | Vulkan, 8-wide lines | ROCm (this tool on burn-rocm) |
 |---|---|---|---|
 | YOLOv8n f16 forward | 11.9 | **10.0** | 10.1 |
 | YOLO11n f16 forward | 11.3 | **10.4** | 10.4 |
