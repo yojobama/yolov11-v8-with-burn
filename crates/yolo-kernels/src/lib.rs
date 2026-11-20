@@ -627,6 +627,9 @@ pub fn configure_cubecl(fresh_autotune: bool) {
     // Mixed-precision runs (YOLO_AMP) tune different kernels for the same layers; keep their stored choices apart.
     if std::env::var_os("YOLO_AMP").is_some_and(|v| v != "0") {
         cfg.environment.name = format!("{}-amp", cfg.environment.name);
+        if std::env::var("YOLO_AMP_DTYPE").is_ok_and(|v| v == "bf16") {
+            cfg.environment.name.push_str("bf16");
+        }
     }
     if std::env::var_os("YOLO_NO_KERNEL_CACHE").is_none() {
         cfg.compilation.cache = true;

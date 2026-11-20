@@ -130,7 +130,10 @@ pub fn train(cfg: &TrainConfig) -> Result<TrainSummary> {
     // `growth_interval` clean steps). Overflowing tensors are left unchanged by the fused AdamW.
     let amp = yolo_core::blocks::amp_enabled();
     let env_f = |k: &str, d: f64| std::env::var(k).ok().and_then(|v| v.parse().ok()).unwrap_or(d);
-    let scaler = yolo_kernels::optim::LossScale::new(if amp { env_f("YOLO_LOSS_SCALE", 65536.0) as f32 } else { 1.0 });
+    // bf16 has f32's exponent range: no loss scaling (the scale stays 1 and is never adjusted).
+    let bf16 = amp && yolo_core::blocks::amp_dtype() == burn::tensor::FloatDType::BF16;
+    let scaled = amp && !bf16;
+    let scaler = yolo_kernels::optim::LossScale::new(if scaled { env_f("YOLO_LOSS_SCALE", 65536.0) as f32 } else { 1.0 });
     let growth_interval = env_f("YOLO_LOSS_SCALE_GROWTH", 2000.0) as usize;
     let (mut clean_steps, mut overflow_steps) = (0usize, 0usize);
     let (decay_1d, close_mosaic, warmup_epochs) = (cfg.decay_1d, cfg.close_mosaic, cfg.warmup_epochs);
@@ -221,7 +224,7 @@ pub fn train(cfg: &TrainConfig) -> Result<TrainSummary> {
                     let (mut y, mut o, mut e) = (yolo.clone(), optim.clone(), ema.clone());
                     let raw = y.forward(x.clone());
                     let (loss, _) = detection_loss(&lcfg, &raw, &y.strides, &t);
-                    let loss = if amp { loss.mul_scalar(scaler.scale()) } else { loss };
+                    let loss = if scaled { loss.mul_scalar(scaler.scale()) } else { loss };
                     let grads = GradientsParams::from_grads(loss.backward(), &y.net);
                     y.net = o.step(lr_now, y.net, grads);
                     if let Some(e) = e.as_mut() {
@@ -252,7 +255,7 @@ pub fn train(cfg: &TrainConfig) -> Result<TrainSummary> {
                 }
                 pending_n = 0;
             }
-            if amp && (pending_n == 0) {
+            if scaled && (pending_n == 0) {
                 // the previous step's overflow count; it finished before this forward pass could (its weights)
                 if let Some(f) = scaler.take_overflow() {
                     // the overflow count of the steps since the last readback (up to `sync_every`)
@@ -269,7 +272,7 @@ pub fn train(cfg: &TrainConfig) -> Result<TrainSummary> {
                 }
             }
             lap(2, &mut tacc, &mut cacc);
-            let loss = if amp { loss.mul_scalar(scaler.scale()) } else { loss };
+            let loss = if scaled { loss.mul_scalar(scaler.scale()) } else { loss };
             let grads = GradientsParams::from_grads(loss.backward(), &yolo.net);
             yolo.net = optim.step(lr_now, yolo.net, grads);
             lap(3, &mut tacc, &mut cacc);

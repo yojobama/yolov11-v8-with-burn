@@ -27,6 +27,17 @@ pub fn amp_enabled() -> bool {
     AMP.load(Ordering::Relaxed) && FUSED_BN.load(Ordering::Relaxed)
 }
 
+/// The half-precision type of mixed precision: f16 (default) or bf16 (`YOLO_AMP_DTYPE=bf16`). bf16 has the
+/// exponent range of f32, so it needs no loss scaling.
+pub fn amp_dtype() -> burn::tensor::FloatDType {
+    static DT: std::sync::OnceLock<burn::tensor::FloatDType> = std::sync::OnceLock::new();
+    *DT.get_or_init(|| match std::env::var("YOLO_AMP_DTYPE").as_deref() {
+        Ok("bf16") => burn::tensor::FloatDType::BF16,
+        Ok("f16") | Err(_) => burn::tensor::FloatDType::F16,
+        Ok(other) => panic!("YOLO_AMP_DTYPE={other}: expected f16 or bf16"),
+    })
+}
+
 /// Whether a training forward pass starting from `x` runs in mixed precision.
 pub fn amp_active(x: &Tensor<4>) -> bool {
     amp_enabled() && x.device().is_autodiff()
@@ -303,8 +314,9 @@ impl Attention {
         let scale = (self.key_dim as f64).powf(-0.5);
         let logits = q.mul_scalar(scale).swap_dims(2, 3).matmul(k);
         // mixed precision: softmax in f32
-        let attn = if logits.dtype() == burn::tensor::DType::F16 {
-            softmax(logits.cast(burn::tensor::FloatDType::F32), 3).cast(burn::tensor::FloatDType::F16)
+        let attn = if logits.dtype() != burn::tensor::DType::F32 {
+            let dt = logits.dtype();
+            softmax(logits.cast(burn::tensor::FloatDType::F32), 3).cast(dt)
         } else {
             softmax(logits, 3)
         };
@@ -380,7 +392,7 @@ pub fn amp_weights<M: burn::module::Module>(module: M, half: bool) -> M {
         fn map_float<const D: usize>(&mut self, param: Param<Tensor<D>>) -> Param<Tensor<D>> {
             let half = self.0;
             param.map(move |t| {
-                let to = if half && D == 4 && t.dims()[1] > 1 { FloatDType::F16 } else { FloatDType::F32 };
+                let to = if half && D == 4 && t.dims()[1] > 1 { amp_dtype() } else { FloatDType::F32 };
                 if t.dtype() == DType::from(to) {
                     return t;
                 }

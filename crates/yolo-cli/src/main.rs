@@ -368,7 +368,7 @@ fn bench(model: &str, imgsz: usize, batch: usize, iters: usize, classes: usize, 
             yolo.net = yolo_core::blocks::amp_weights(yolo.net, true);
         }
         // mixed precision: a fixed loss scale (training uses a dynamic one)
-        let scale = if yolo_core::blocks::amp_enabled() { 1024.0 } else { 1.0 };
+        let scale = if yolo_core::blocks::amp_enabled() && yolo_core::blocks::amp_dtype() == burn::tensor::FloatDType::F16 { 1024.0 } else { 1.0 };
         let loss_scale = yolo_kernels::optim::LossScale::new(scale);
         let mut optim = if yolo_kernels::optim::fused_optimizer_enabled() {
             yolo_kernels::optim::FusedAdamW::default().with_loss_scale(loss_scale.clone()).init(None)
