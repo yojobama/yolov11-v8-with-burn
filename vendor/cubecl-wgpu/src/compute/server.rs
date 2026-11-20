@@ -521,6 +521,8 @@ impl<C: WgpuCompiler> Server for WgpuServer<C> {
             // Reuse a pooled buffer to avoid allocating on every launch; it returns to the pool
             // automatically when the guard drops.
             let mut shared_inputs = server.shared_bindings_pool.acquire();
+            let mut local_pins = SharedMemoryBindings::default();
+            let pin_local = crate::compute::schedule::pin_until_submit();
             // Pin the memory of every input that lives on another stream (released in `WgpuStream::flush`).
             args.resources.iter().for_each(|resource| match resource {
                 KernelResource::Buffer(b) => {
@@ -529,6 +531,8 @@ impl<C: WgpuCompiler> Server for WgpuServer<C> {
                         .extend(server.scheduler.streams_to_align(b));
                     if b.stream != stream_id {
                         shared_inputs.push(b.memory.clone());
+                    } else if pin_local {
+                        local_pins.push(b.memory.clone());
                     }
                 }
                 KernelResource::TensorMap(_) => {
@@ -555,6 +559,7 @@ impl<C: WgpuCompiler> Server for WgpuServer<C> {
                 count,
                 resources,
                 shared_inputs,
+                local_pins,
             };
 
             server

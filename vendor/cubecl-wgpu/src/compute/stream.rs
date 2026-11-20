@@ -106,6 +106,8 @@ pub struct WgpuStream {
     /// Kept alive here until the next `flush` ties their release to the submission's completion.
     /// See [`ScheduleTask::Execute::pins`](crate::schedule::ScheduleTask).
     shared_bindings: SharedMemoryBindings,
+    /// Local patch (burn-test): this stream's own bindings pinned until the next submission (see `local_pins`).
+    local_pins: SharedMemoryBindings,
     /// Reusable per-launch info uniforms (kernel shapes/strides/scalars), keyed
     /// by the exact info words they were built from — same scheme as the CUDA
     /// and HIP servers. A hit reuses the already-uploaded uniform buffer, so a
@@ -239,6 +241,7 @@ impl WgpuStream {
             submission_load: SubmissionLoad::default(),
             pending_write_count: 0,
             shared_bindings: SharedMemoryBindings::default(),
+            local_pins: SharedMemoryBindings::default(),
             // Tighter entry cap than the default policy: the uniforms pool is
             // bucketed exclusive pages with a 32 KiB minimum, so every cached
             // entry pins a whole page (512 × 32 KiB ≈ 16 MiB worst case) —
@@ -346,6 +349,7 @@ impl WgpuStream {
                 count,
                 resources,
                 mut shared_inputs,
+                mut local_pins,
             } => {
                 // The capture lifecycle drives the info cache: while a graph is
                 // prepared or recording, every buffer is cached, none is
@@ -371,6 +375,7 @@ impl WgpuStream {
                 self.shared_bindings
                     .bindings
                     .append(&mut shared_inputs.bindings);
+                self.local_pins.bindings.append(&mut local_pins.bindings);
                 let (resources, custom_handles, addresses, uses) = resources.into_resources(self);
                 self.register_pipeline(pipeline, &resources, &custom_handles, &uses, addresses, &count);
             }
@@ -892,6 +897,7 @@ impl WgpuStream {
     fn submit_tasks(&mut self) {
         if self.tasks_count == 0 {
             self.shared_bindings.clear();
+            self.local_pins.clear();
             return;
         }
 
@@ -911,8 +917,10 @@ impl WgpuStream {
 
         // This will _first_ fire off all pending write_buffer work.
         let index = self.queue.submit([tasks_encoder.finish()]);
-        // Local patch (burn-test): a new command buffer, see `ranges.rs`.
+        // Local patch (burn-test): a new command buffer, see `ranges.rs`. Memory of this stream's pinned bindings
+        // may now be reused: wgpu orders the next command buffer after this one.
         self.ranges.submitted();
+        self.local_pins.clear();
 
         // Release cross-stream input pins.
         if !self.shared_bindings.is_empty() {

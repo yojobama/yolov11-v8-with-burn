@@ -1100,3 +1100,34 @@ queue anyway clear every buffer's record, not just the one that conflicted.
 **Mistake: a no-barrier mode (removed).** A timing-only mode without barriers was tried as a ceiling. It caused GPU
 page faults and two ring resets: kernels read index buffers before they were written. Do not measure ceilings that
 way.
+
+### Round 19: no memory reuse within a command buffer
+
+Round 18's dependency log showed that much of the barrier count is not data flow. The memory pool hands memory freed
+earlier in a command buffer to a later dispatch of the same one, and that write-after-read/write hazard needs a
+barrier.
+
+**The change** (local `cubecl-wgpu` patch; `CUBECL_WGPU_PIN_UNTIL_SUBMIT=0` turns it off). Each launch now keeps
+clones of its own bindings' memory handles until the command buffer is submitted, the same mechanism that already
+pins inputs shared with other streams. This only makes memory live longer, so it cannot cause early reuse. Round 14's
+lazy-coalescing patch, which faulted, changed what reuse is allowed.
+
+| | YOLOv8n | YOLO11n |
+|---|---|---|
+| dispatches with a barrier | 78 % -> 69 % | 77 % -> 70 % |
+| process CPU time, 1000 steps | -6 % | -8 % |
+| peak VRAM | +100 MiB | +50 MiB |
+| AMP train step, b8, 6 interleaved runs | 28.0 -> 28.2-28.4 ms | 34.1-34.6 -> 31.7-32.6 ms |
+| African Wildlife, 40 epochs, b16, seed 1: epochs 3-40 | 157.3 -> 160.5 s | 193.1 -> 167.7 s |
+| same runs, final mAP50-95 | 0.644 -> 0.651 | 0.622 -> 0.640 |
+
+- YOLO11n is partly host-bound, so its step falls with the host work: fewer barriers and less pool work.
+- YOLOv8n is GPU-bound and loses ~1 %, probably because new allocations land on colder memory.
+- YOLO11n's gain is much larger, so pinning is on by default.
+
+Reordering (round 18) was tried again on top of pinning. Barriers fell to 65 %, but steps were slower than with
+pinning alone (YOLOv8n 28.3-28.5 ms, YOLO11n 32.2-35.9 ms), so it stays out.
+
+Checks:
+- GPU test suite 71/71 with pinning on.
+- No GPU faults in the kernel log during the four training runs.

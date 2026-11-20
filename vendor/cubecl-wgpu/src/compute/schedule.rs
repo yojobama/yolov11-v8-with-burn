@@ -43,7 +43,17 @@ pub enum ScheduleTask {
         /// Pooled buffer returned to the [`LeasePool`](cubecl_common::pool::LeasePool)
         /// when this task is drained and the handle drops.
         shared_inputs: LeaseHandle<SharedMemoryBindings>,
+        /// Local patch (burn-test): this stream's own bindings, kept reserved until the command buffer that uses them
+        /// is submitted (on by default; `CUBECL_WGPU_PIN_UNTIL_SUBMIT=0` turns it off), so the memory pool cannot hand their memory to a later
+        /// dispatch of the same command buffer (a write-after-read/write hazard, i.e. a barrier).
+        local_pins: SharedMemoryBindings,
     },
+}
+
+/// Local patch (burn-test): whether launches pin their own bindings until submission (see `local_pins`).
+pub(crate) fn pin_until_submit() -> bool {
+    static ON: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
+    *ON.get_or_init(|| std::env::var("CUBECL_WGPU_PIN_UNTIL_SUBMIT").map_or(true, |v| v != "0"))
 }
 
 impl core::fmt::Debug for ScheduleTask {
