@@ -1241,3 +1241,53 @@ Enabling the features changes nothing by itself (YOLO11n AMP step 31.6-32.1 ms e
 - What the profile does show is that loading takes half the loop and never overlaps the MMA. This kernel is
   single-stage. cubek-matmul has double-buffered global matmuls (`multi_stage/ordered`, `specialized`), but the
   convolutions only use `simple_sync`. That is the lever this points to, not split barriers.
+
+### Round 23: Vulkan extensions, part 2: what the gates said
+
+Each remaining item of the extension plan started with a measurement that decides whether to build it.
+
+**Mixed-precision dot product (`dot_mix_acc32`, round 22): no kernel to use it in.**
+- The AMP step's non-matrix-unit kernels with f16 multiply-accumulate add up to well under the 5 % gate.
+- Per-kernel profile, `CUBECL_DEBUG_OPTION=profile`, steady step (profiled sums):
+  - YOLO11n: implicit GEMM 46 %; the BatchNorm kernels ~15 %; the depthwise weight gradient 2.2 %; the first-layer
+    direct conv 1.4 %.
+  - YOLOv8n: implicit GEMM 58 %.
+- The depthwise and first-layer convs run in f32 (grouped convs stay f32 unless `YOLO_DW_F16`; the input is f32).
+- The BatchNorm reductions are memory-bound, so a single dot instruction would save ALU work that is not the limit.
+- The op stays available.
+
+**bfloat16 mixed precision: blocked by bf16 arithmetic.**
+- The switch (`YOLO_AMP_DTYPE=bf16`: bf16 weights and activations, no loss scaling, its own autotune database) was
+  written, but a bf16 training step fails at its first small matmul (m 8192, k 32, n 32): "All autotune operations
+  failed".
+- Vulkan offers bf16 only for conversion, storage, dot products and cooperative matrices (`SPV_KHR_bfloat16`), so
+  CubeCL registers no bf16 arithmetic, and every non-matrix-unit candidate declines.
+- Making it work needs a compiler pass that promotes bf16 arithmetic to f32 (convert, compute, convert back) and then
+  registers bf16 as an arithmetic type: a generic but large change. The f16 path already trains with dynamic loss
+  scaling, and bf16 brings no speed on RDNA4 (same matrix-unit rate), so it is not pursued for now.
+- The switch is kept in a git stash.
+
+**fp8 (e4m3) matrix units: 5 % on the compute side.**
+- `CUBEK_F32_STAGE=e4m3` (stashed experiment) rounds f32 conv inputs to e4m3 in shared memory and feeds the
+  e4m3×e4m3→f32 matrix units. The ISA confirms `v_wmma_f32_16x16x16_fp8_fp8` in every GEMM; accuracy was not looked
+  at, since there is no scaling.
+- YOLOv8n f32 forward, fresh autotune: 13.2 ms with f16 staging, 12.5 ms with e4m3 (-5 %).
+- That fits round 22's clock profile: these GEMMs spend ~half of each loop loading and a quarter in MMA, so a faster
+  MMA alone moves little.
+- The other half of fp8's promise, halving the bytes loaded, would need fp8 tensors in memory: quantising
+  activations with scales and dequantising everywhere they are not a GEMM input. That is not measured, and is far
+  larger work.
+
+**Device-generated commands: the host-side measurement already exists.** Round 13's `perf` profile put the RADV
+driver at 1 % of host samples, so Vulkan command recording and submission are not where host time goes. With the spec
+result of round 22 (no ordering between compute sequences), there is nothing for DGC to save.
+
+**Net result of the extension plan:**
+- `read_device_clock`: built; it located the GEMM's real bottleneck.
+- `dot_mix_acc32`: built, no user yet.
+- expect/assume and DGC: ruled out.
+- bf16: blocked on a compiler pass.
+- fp8: 5 % compute-side ceiling.
+
+The lever the clock profile points to is overlapping the convolution GEMM's loads with its MMA: double-buffered or
+specialised global matmuls for the convolutions, which only use the single-stage `simple_sync` today.
