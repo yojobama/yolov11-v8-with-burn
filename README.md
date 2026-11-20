@@ -876,3 +876,44 @@ ROCm is faster for f16 inference (about 1.4-1.5x) and equal in f32; Vulkan is fa
 especially YOLO11n (-31 % step time), and compiles its kernels far faster. Vulkan's first-step times include stored
 tuning/compile results from earlier runs; ROCm had none, so they overstate its steady-state start-up. Numerical parity
 between the backends was not checked.
+
+### Why ROCm is faster at f16 forward, and what did not close the gap (profile, nothing fixed)
+
+YOLOv8n `bench --f16`, b8, 640 px: Vulkan 14.5 ms, ROCm 10.3 ms (YOLO11n 16.5 vs 10.8). Kernel profile of one steady
+forward pass (`CUBECL_DEBUG_OPTION=profile`, repeating kernel sequence taken from the log, so autotune and weight
+initialisation are excluded; Mesa 26.2.4 RADV, HIP 7.15):
+
+| per pass | Vulkan | ROCm |
+|---|---|---|
+| implicit-GEMM / matmul kernels (63 convs) | 9.3 ms | 5.0 ms |
+| element-wise fused kernels (72) | 8.2 ms | 10.6 ms |
+| direct conv | 1.2 ms (3) | 0.9 ms (1) |
+
+The profiler serialises kernels and adds per-launch time, so the element-wise totals (and the sums, which exceed the real
+step) are inflated; the convolution kernels are long enough to compare. Layer by layer the same cubek plane-matmul runs
+1.5-2.5x slower on Vulkan (the 128-channel 3x3 convs at 40x40: 123 us against 60 us), and the two 16->16 convs at 160x160
+fall back to the direct kernel on Vulkan (330 us each, 118 us as a matrix-unit kernel on ROCm). That 4 ms accounts for the
+whole difference; the rest of the graph costs about the same.
+
+Dumping the RADV ISA (`MESA_SHADER_CACHE_DISABLE=true RADV_DEBUG=shaders`) shows the Vulkan kernels do use
+`v_wmma_f32_16x16x16_f16`, with no register spills, long runs of independent WMMAs and double-buffered fragment loads.
+RADV compiles them as **wave64** (the adapter reports 32-64; `subgroupSize` is 64), so each lane holds 4 halves of an
+operand (`ds_load_b64`) against 8 on ROCm's wave32 (`<8 x half>` loads in the HIP IR). SPIR-V vectors are capped at 4
+components here (`max_vector_size: 4`, no long-vector extension on RADV).
+
+Tried, none helped (fresh autotune cache each time, 100 timed steps, YOLOv8n f16 forward; default 14.3-14.7 ms):
+
+| | forward |
+|---|---|
+| wave32 for every compute pipeline (`VkPipelineShaderStageRequiredSubgroupSizeCreateInfo`, size 32, via a local wgpu-hal patch, plus plane size 32 in cubecl-wgpu; all WMMA kernels confirmed wave32 in the ISA) | 18.3 ms |
+| `RADV_PERFTEST=cswave32` (only the non-matrix kernels become wave32; WMMA kernels stay wave64) with plane 32 | 16.3 ms (and wrong plane size for the WMMA kernels) |
+| cooperative-matrix loads declared `Aligned 16` instead of 8 (local cubecl-spirv patch) | ISA unchanged (`ds_load_b64`, the wave64 fragment size) |
+| `CUBECL_AUTOTUNE_LEVEL=balanced / extensive` | 14.3-14.5 / 15.2-16.7 ms |
+| forced global plane tilings `CUBEK_PLANE_TILING=4,4,4,2 / 4,2,4,2 / 2,4,4,2 / 4,4,2,2 / 4,2,4,4` | 16.7 / 16.9 / 17.0 / 18.7 / 17.6 ms |
+
+So the gap is in how the SPIR-V path is compiled and scheduled (RADV/ACO, wave64 matrix operands) rather than in a tile
+choice or a missing kernel; the patches above are not kept. Other things to know: one fresh-autotune run gave 11.7 ms
+and could not be reproduced (three repeats, 14.1-14.7 ms), so autotune can occasionally find a much better kernel mix
+for these layers; and a standalone f16 matmul benchmark is a poor proxy on Vulkan (2048^3 goes through a non-matrix-unit
+kernel at ~10 TFLOP/s, against ~40 TFLOP/s on ROCm) because the plain matmul path and the convolution path pick different
+kernels.
