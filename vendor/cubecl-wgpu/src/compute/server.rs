@@ -165,10 +165,11 @@ impl<C: WgpuCompiler> WgpuServer<C> {
                 // Local patch (burn-test): kernels compiled without partial redundancy elimination (the default
                 // of the local cubecl-spirv patch) get their own cache, so neither setting is served the other's.
                 format!(
-                    "spirv_{}_{}{}",
+                    "spirv_{}_{}{}{}",
                     adapter_info.vendor,
                     adapter_info.device,
-                    if cubecl_spirv::compiler::pre_enabled() { "" } else { "_nopre" }
+                    if cubecl_spirv::compiler::pre_enabled() { "" } else { "_nopre" },
+                    local_codegen_suffix()
                 ),
             ),
             #[cfg(feature = "spirv")]
@@ -901,4 +902,22 @@ impl<C: WgpuCompiler> ServerStorage for WgpuServer<C> {
             binding.offset_end,
         )?)
     }
+}
+
+/// Local patch (burn-test): switches that change generated code without changing a kernel's id get their own SPIR-V
+/// cache, so a run with one setting is never served kernels compiled with another.
+fn local_codegen_suffix() -> String {
+    let mut suffix = String::new();
+    for (var, tag) in [
+        ("CUBECL_WGPU_MIXED_DOT", "_nomixdot"),
+        ("CUBECL_WGPU_DEVICE_CLOCK", "_noclock"),
+    ] {
+        if std::env::var(var).is_ok_and(|v| v == "0") {
+            suffix.push_str(tag);
+        }
+    }
+    if std::env::var("CUBEK_CLOCK_PROFILE").is_ok_and(|v| v != "0") {
+        suffix.push_str("_clkprof");
+    }
+    suffix
 }

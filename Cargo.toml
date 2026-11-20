@@ -26,3 +26,4 @@ burn-autodiff = { path = "vendor/burn-autodiff" }
 cubecl-wgpu = { path = "vendor/cubecl-wgpu" }
 cubecl-core = { path = "vendor/cubecl-core" }
 cubecl-spirv = { path = "vendor/cubecl-spirv" }
+cubecl-ir = { path = "vendor/cubecl-ir" }

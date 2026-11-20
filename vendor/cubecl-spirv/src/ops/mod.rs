@@ -6,6 +6,8 @@ pub mod builtin;
 pub mod cmp;
 pub mod convert;
 pub mod general;
+// Local patch (burn-test): device clock and mixed-precision dot product.
+pub mod local;
 pub mod math;
 pub mod matrix;
 pub mod memory;

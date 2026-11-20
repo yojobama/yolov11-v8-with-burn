@@ -1201,3 +1201,43 @@ Nothing created under the mode may be kept, since its launches never ran. Two th
 - Training: 3 epochs of African Wildlife are not bit-reproducible run to run even without the pass (two runs: final
   mAP50-95 0.056 / 0.032). With the pass it was 0.054, inside that spread.
 - GPU test suite 72/72. Not checked on the ROCm build.
+
+### Round 22: Vulkan extensions, part 1: device clock and mixed-precision dot product
+
+The round 21 survey listed Vulkan extensions this GPU offers that CubeCL does not use. Two of them can be ruled out
+from their specifications:
+- `VK_KHR_shader_expect_assume` does nothing on RADV. Mesa's `spirv_to_nir` drops `OpAssumeTrueKHR` and turns
+  `OpExpectKHR` into a copy; NIR has no assume or expect intrinsic.
+- `VK_EXT_device_generated_commands` cannot replace this workload's command recording. For compute, the sequences
+  of one execute call are always unordered, and there is no barrier token. 69 % of dispatches need a barrier, so a
+  barrier-free run is ~1.4 dispatches long.
+
+Two new shader operations (local `cubecl-ir`, `cubecl-core`, `cubecl-spirv`, `cubecl-wgpu` patches):
+- **`read_device_clock() -> u64`** (`VK_KHR_shader_clock`, `OpReadClockKHR` at device scope). On this GPU it is a
+  constant 100 MHz counter.
+- **`dot_mix_acc32(a, b, acc) -> f32`** computes `acc + a·b` for 2 × f16 or 2 × bf16 (or 4 × fp8) in one instruction
+  (`VK_VALVE_shader_mixed_float_dot_product`). The ISA shows `v_dot2_f32_f16` / `v_dot2_f32_bf16`.
+
+Each op is lowered to plain code where the device lacks the extension: the clock reads 0, and the dot product becomes
+converts and fmas (`v_fmac_f32`). `CUBECL_WGPU_DEVICE_CLOCK=0` / `CUBECL_WGPU_MIXED_DOT=0` force the fallback. The
+on-disk SPIR-V cache name records both settings. Test: `crates/yolo-kernels/tests/vk_ext.rs`. Its clock deltas grow
+100× with 100× the work, and the dot products are within 1e-7 (relative) of the exact sum, native and fallback.
+Enabling the features changes nothing by itself (YOLO11n AMP step 31.6-32.1 ms either way).
+
+**First use of the clock: where the convolution GEMM spends its time.**
+- `CUBEK_CLOCK_PROFILE=1` (diagnostic, compiled out otherwise) makes the first unit of every 61st workgroup of the
+  `simple_sync` matmul loop time the loop's four phases and print the totals through Vulkan debug printf. Run it under
+  `VK_INSTANCE_LAYERS=VK_LAYER_KHRONOS_validation VK_LAYER_PRINTF_ONLY_PRESET=1 VK_LAYER_PRINTF_TO_STDOUT=1` with
+  `YOLO_NO_KERNEL_CACHE=1`.
+- YOLOv8n f16 forward, 2549 sampled workgroups:
+
+  | wait for the previous MMA (barrier) | global → shared load | wait for the load (barrier) | MMA |
+  |---|---|---|---|
+  | 13 % | 53 % | 10 % | 24 % |
+
+  Short-k layers (< 4 loop iterations, 58 % of samples) spend 58 % loading and 18 % computing.
+- The barrier waits are a quarter of what one thread sees, yet removing them saved only 1-2 % (round 21's ceiling):
+  other waves fill those gaps.
+- What the profile does show is that loading takes half the loop and never overlaps the MMA. This kernel is
+  single-stage. cubek-matmul has double-buffered global matmuls (`multi_stage/ordered`, `specialized`), but the
+  convolutions only use `simple_sync`. That is the lever this points to, not split barriers.

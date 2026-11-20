@@ -492,6 +492,23 @@ fn register_features(
         comp_options.vulkan.supports_float8 = true;
     }
 
+    // Local patch (burn-test): device clock and mixed-precision dot product (`cubecl_ir::dialect::local`).
+    // `CUBECL_WGPU_DEVICE_CLOCK=0` / `CUBECL_WGPU_MIXED_DOT=0` compile the fallbacks instead (A/B, tests).
+    let off = |var: &str| std::env::var(var).is_ok_and(|v| v == "0");
+    if let Some(clock) = &extended_feat.shader_clock
+        && !off("CUBECL_WGPU_DEVICE_CLOCK")
+    {
+        comp_options.vulkan.supports_device_clock = clock.shader_device_clock == TRUE;
+    }
+    if let Some(dot) = &extended_feat.mixed_dot
+        && !off("CUBECL_WGPU_MIXED_DOT")
+    {
+        comp_options.vulkan.supports_mixed_dot_f16 = dot.shader_mixed_float_dot_product_float16_acc_float32 == TRUE;
+        comp_options.vulkan.supports_mixed_dot_bf16 = dot.shader_mixed_float_dot_product_b_float16_acc == TRUE;
+        comp_options.vulkan.supports_mixed_dot_fp8 = dot.shader_mixed_float_dot_product_float8_acc_float32 == TRUE;
+        log::info!("VK_VALVE_shader_mixed_float_dot_product: {dot:?}");
+    }
+
     if let Some(wg_explicit_layout) = &extended_feat.wg_explicit_layout
         && wg_explicit_layout.workgroup_memory_explicit_layout == TRUE
     {

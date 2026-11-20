@@ -172,11 +172,39 @@ where
 
         let mut b_fragments = init_b_fragments::<MP, SP::Scope>(stage_shared);
 
+        // Local patch (burn-test), diagnostic: `CUBEK_CLOCK_PROFILE=1` (read when the kernel is compiled) times the
+        // loop's four phases with the device clock (`read_device_clock`, VK_KHR_shader_clock) from the first unit
+        // of every 61st cube, and prints the totals with `debug_print!` (Vulkan debug printf: run under the
+        // validation layer with printf enabled). Off, none of it is compiled.
+        let profile = comptime!(std::env::var("CUBEK_CLOCK_PROFILE").is_ok_and(|v| v != "0"));
+        let mut p_wait1 = 0u64;
+        let mut p_load = 0u64;
+        let mut p_wait2 = 0u64;
+        let mut p_mma = 0u64;
+        let mut p_t = 0u64;
+        if comptime!(profile) {
+            p_t = read_device_clock();
+        }
         for _ in 0..num_loops {
             sync_cube();
+            if comptime!(profile) {
+                let t = read_device_clock();
+                p_wait1 += t - p_t;
+                p_t = t;
+            }
             lhs_reader.load_stage(&barrier, config.lhs_reader_config);
             rhs_reader.load_stage(&barrier, config.rhs_reader_config);
+            if comptime!(profile) {
+                let t = read_device_clock();
+                p_load += t - p_t;
+                p_t = t;
+            }
             LL::SyncStrategy::sync::<MP>(&barrier, config);
+            if comptime!(profile) {
+                let t = read_device_clock();
+                p_wait2 += t - p_t;
+                p_t = t;
+            }
             acc.mma_partition::<
                 LhsSE<MP>, LhsSS<MP>, LhsRE<MP>,
                 RhsSE<MP>, RhsSS<MP>, RhsRE<MP>,
@@ -192,6 +220,23 @@ where
             );
             lhs_reader.advance_view();
             rhs_reader.advance_view();
+            if comptime!(profile) {
+                let t = read_device_clock();
+                p_mma += t - p_t;
+                p_t = t;
+            }
+        }
+        if comptime!(profile) {
+            if UNIT_POS == 0 && CUBE_POS % 61 == 0 {
+                debug_print!(
+                    "CLKPROF loops=%u wait1=%lu load=%lu wait2=%lu mma=%lu\n",
+                    num_loops as u32,
+                    p_wait1,
+                    p_load,
+                    p_wait2,
+                    p_mma
+                );
+            }
         }
 
         // Frees the input stages for reuse. The `sync_cube` is required to ensure other planes

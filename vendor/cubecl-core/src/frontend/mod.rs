@@ -23,6 +23,8 @@ mod list;
 mod operation;
 mod options;
 mod plane;
+// Local patch (burn-test): device clock and mixed-precision dot product.
+mod local;
 pub mod polyfills;
 mod ranges;
 mod runtime_option;
@@ -50,6 +52,7 @@ pub use operation::*;
 pub use options::*;
 pub use pending::{Pending, PendingExpand, PendingValue};
 pub use plane::*;
+pub use local::*;
 pub use ranges::*;
 pub use runtime_option::*;
 pub use scalar::*;

@@ -23,6 +23,14 @@ pub struct VulkanCompilationOptions {
     /// `VK_KHR_shader_non_semantic_info`).
     pub supports_non_semantic_info: bool,
 
+    /// Local patch (burn-test): `VK_KHR_shader_clock` `shaderDeviceClock` (`read_device_clock` is native).
+    pub supports_device_clock: bool,
+    /// Local patch (burn-test): `VK_VALVE_shader_mixed_float_dot_product`, f16 / bf16 / fp8 inputs with an f32
+    /// accumulator (`dot_mix_acc32` is one instruction).
+    pub supports_mixed_dot_f16: bool,
+    pub supports_mixed_dot_bf16: bool,
+    pub supports_mixed_dot_fp8: bool,
+
     pub max_spirv_version: (u8, u8),
     pub max_vector_size: usize,
     pub push_constant_size: usize,
