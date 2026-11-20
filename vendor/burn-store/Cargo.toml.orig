@@ -1,0 +1,88 @@
+[package]
+authors = ["Dilshod Tadjibaev (@antimora)"]
+categories = ["science", "no-std", "embedded", "wasm"]
+description = "Storage and serialization infrastructure for Burn"
+documentation = "https://docs.rs/burn-store"
+edition.workspace = true
+keywords = [
+    "deep-learning",
+    "machine-learning",
+    "tensor",
+    "storage",
+    "serialization",
+]
+license.workspace = true
+name = "burn-store"
+readme = "README.md"
+repository = "https://github.com/tracel-ai/burn/tree/main/crates/burn-store"
+version.workspace = true
+
+[lints]
+workspace = true
+
+[features]
+default = ["std", "pytorch", "safetensors", "memmap"]
+memmap = ["std", "dep:memmap2"]
+std = [
+    "dep:memmap2",
+    "safetensors/std",
+    "burn-core/std",
+    "burn-pack/std",
+    "dep:regex",
+    "byteorder/std",
+]
+
+cuda = ["burn-core/cuda"]
+wgpu-msl = ["wgpu", "burn-core/wgpu-msl"]
+wgpu = ["burn-core/wgpu"]
+
+safetensors = ["dep:safetensors"]
+
+pytorch = ["std", "dep:pytorch-reader"]
+
+[dependencies]
+burn-core = { workspace = true }
+burn-pack = { workspace = true }
+pytorch-reader = { workspace = true, optional = true }
+
+# External dependencies
+byteorder = { workspace = true, default-features = false }
+bytes = { workspace = true }
+ciborium = { workspace = true, optional = true }
+half = { workspace = true }
+hashbrown = { workspace = true, features = ["serde"] }
+memmap2 = { workspace = true, optional = true }
+regex = { workspace = true, optional = true }
+textdistance = { workspace = true }
+
+# Workaround to force broken minor version to update
+
+safetensors = { workspace = true, optional = true }
+
+[dev-dependencies]
+# burn-import = { path = "../burn-import", version = "0.23.0-pre.1" } # disabled (circular dep in publish, only for bench)
+burn-core = { workspace = true, features = ["flex"] }
+burn-nn = { workspace = true }
+
+divan = "0.1"
+tempfile = { workspace = true }
+
+[[bench]]
+harness = false
+name = "resnet18_loading"
+
+[[bench]]
+harness = false
+name = "unified_loading"
+
+[[bench]]
+harness = false
+name = "unified_saving"
+
+[[bench]]
+harness = false
+name = "zero_copy_loading"
+
+# Enable extra-platforms for bytes on targets without native atomics (e.g., thumbv6m-none-eabi)
+[target.'cfg(not(target_has_atomic = "ptr"))'.dependencies]
+bytes = { workspace = true, features = ["extra-platforms"] }

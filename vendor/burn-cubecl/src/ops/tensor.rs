@@ -469,6 +469,14 @@ impl FloatTensorOps<Self> for CubeBackend {
     }
 
     fn float_sum(tensor: FloatTensor<Self>) -> FloatTensor<Self> {
+        // Local patch (burn-test): the chained full-tensor sum keeps its partial sums in the output dtype, which for
+        // fp8 (3 or 2 mantissa bits) loses the result to rounding; sum an f32 copy and round once.
+        if matches!(tensor.dtype, DType::F8E4M3 | DType::F8E5M2) {
+            let dtype = tensor.dtype;
+            let wide = kernel::cast(tensor, DType::F32);
+            let sum = reduce::sum_fallback(wide, Default::default()).unwrap();
+            return kernel::cast(sum, dtype);
+        }
         reduce::sum_fallback(tensor, Default::default()).unwrap()
     }
 

@@ -1382,3 +1382,36 @@ Test: `crates/yolo-kernels/tests/minifloat_arith.rs`. A kernel with a runtime-de
 computes `x·y + x`, max, `exp(x/4)` and a compare-select on 4096 values, at vector widths 1 and 4. Results match the
 host's f32 results rounded to the type after each operation, exactly (exp within one unit in the last place), for
 bf16, e4m3 and e5m2. GPU test suite 76/76.
+
+### Round 26: fp8 plan, phase 1: fp8 tensor dtypes in Burn
+
+`DType::F8E4M3` / `DType::F8E5M2` and the matching `FloatDType` values now exist (local patches). Tensors can be
+cast to and from fp8, and fp8 tensors flow through fusion, the data-movement ops and autodiff like f16 does.
+
+**Changes:**
+- **`burn-std`** (newly vendored): the enum variants with size, finfo and name; `e4m3`/`e5m2` (CubeCL's host types)
+  as Burn elements, through f32 for host arithmetic; TensorData conversion, random, full, compare and Display.
+- **`burn-backend`**: the CubeCL dtype mapping (`E4M3`/`E5M2`); sort dispatch.
+- **`burn-cubecl-fusion`**:
+  - `FuseType::F8E4M3/F8E5M2`, stored as fp8 and computed in f32 (`FuseType::compute`); the reduce paths
+    accumulate them in f32.
+  - Locals of these types have their own f32 registries and are rounded to fp8 when written, so a fused chain keeps
+    unfused semantics. Two bugs were caught by the test while doing this: an unrounded local, and two fp8 locals
+    sharing a slot with f32 locals, which swapped two fused casts' outputs.
+- **`burn-tensor`**, **`burn-instrument`**, **`burn-store`** (safetensors `F8_E4M3`/`F8_E5M2`): their exhaustive
+  matches.
+- **`burn-cubecl`**: the full-tensor sum of an fp8 tensor runs on an f32 copy. The chained sum keeps partial sums in
+  the output dtype, which in fp8 lost the result: 0.0625 for an exact −0.295.
+
+Test `crates/yolo-kernels/tests/fp8_dtype.rs` (fusion device, both types), against f32 references on the same values:
+- casts;
+- a fused chain reading fp8 and computing in f32;
+- add; cat, narrow and permute (exact);
+- nearest 2× upsample and 3×3 max pool (exact);
+- the sum;
+- autodiff through an fp8 cast.
+
+GPU test suite 78/78. The f16 AMP step is unchanged (YOLOv8n 28.4/28.9 vs 28.4/28.5 ms).
+
+A side note found while writing the test: a lazily generated `Tensor::random` read through two consumers is not
+one draw under fusion, so tests build their inputs from host data.

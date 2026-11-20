@@ -28,3 +28,9 @@ cubecl-core = { path = "vendor/cubecl-core" }
 cubecl-spirv = { path = "vendor/cubecl-spirv" }
 cubecl-ir = { path = "vendor/cubecl-ir" }
 cubek-convolution = { path = "vendor/cubek-convolution" }
+burn-std = { path = "vendor/burn-std" }
+burn-backend = { path = "vendor/burn-backend" }
+burn-cubecl-fusion = { path = "vendor/burn-cubecl-fusion" }
+burn-tensor = { path = "vendor/burn-tensor" }
+burn-instrument = { path = "vendor/burn-instrument" }
+burn-store = { path = "vendor/burn-store" }
