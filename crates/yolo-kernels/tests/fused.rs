@@ -205,6 +205,64 @@ fn bn_accepts_nhwc_buffers_for_input_and_gradient() {
     }
 }
 
+/// The one-dispatch NHWC reductions (last-arrival): channel counts that are not a multiple of the 64-channel block,
+/// a single block, many blocks, one and many slices; run three times in a row so a counter that is not reset to
+/// zero would give wrong results on the second round.
+#[test]
+fn bn_nhwc_fused_reductions_over_many_shapes() {
+    let dev = Device::vulkan(Default::default()).autodiff();
+    for round in 0..3 {
+        for shape in [[1, 1, 3, 3], [2, 3, 5, 7], [2, 48, 10, 10], [2, 65, 9, 9], [4, 100, 20, 20], [2, 257, 6, 6], [1, 640, 4, 5], [8, 16, 80, 80]] {
+            let c = shape[1];
+            let x = nhwc_view(&dev, shape, 3.0, 2.0).require_grad();
+            let (_, g, b) = inputs(&dev, shape);
+            let (g, b) = (g.require_grad(), b.require_grad());
+            let w = nhwc_view(&dev, shape, 0.0, 1.0);
+            let (y, stats) = batch_norm_silu_train(x.clone(), g.clone(), b.clone(), 1e-5);
+            let g1 = (y.clone() * w.clone()).sum().backward();
+            let g2 = (bn_reference(x.clone(), g.clone(), b.clone(), 1e-5) * w).sum().backward();
+            let (mean, var) = bn_stats(&x.clone().detach());
+            let dm = max_diff(stats.clone().narrow(0, 0, 1).reshape([c]), mean.reshape([c]));
+            let dv = max_diff(stats.narrow(0, 1, 1).reshape([c]), var.reshape([c]));
+            let dy = max_diff(y.detach(), bn_reference(x.clone().detach(), g.clone().detach(), b.clone().detach(), 1e-5));
+            let rel = |a: Tensor<4>, r: Tensor<4>| max_diff(a, r.clone()) / r.abs().max().into_scalar::<f32>().max(1.0);
+            let rel1 = |a: Tensor<1>, r: Tensor<1>| max_diff(a, r.clone()) / r.abs().max().into_scalar::<f32>().max(1.0);
+            let dx = rel(x.grad(&g1).unwrap(), x.grad(&g2).unwrap());
+            let dg = rel1(g.grad(&g1).unwrap(), g.grad(&g2).unwrap());
+            let db = rel1(b.grad(&g1).unwrap(), b.grad(&g2).unwrap());
+            assert!(dm < 1e-4 && dv < 1e-3 && dy < 1e-4, "round {round} {shape:?}: mean {dm} var {dv} y {dy}");
+            assert!(dx < 1e-3 && dg < 1e-3 && db < 1e-3, "round {round} {shape:?}: dx {dx} dgamma {dg} dbeta {db}");
+        }
+    }
+}
+
+/// Two BatchNorms whose outputs are concatenated: the gradient each one gets back is a channel slice of the cat's
+/// gradient. With an NHWC gradient buffer that slice is a pitched view, which the backward reads in place (no copy).
+#[test]
+fn bn_backward_reads_cat_gradient_slices_in_place() {
+    let dev = Device::vulkan(Default::default()).autodiff();
+    for (c1, c2, h, w) in [(16, 16, 20, 20), (5, 11, 7, 9), (64, 32, 10, 10)] {
+        let n = 2;
+        let x1 = nhwc_view(&dev, [n, c1, h, w], 0.5, 2.0).require_grad();
+        let x2 = nhwc_view(&dev, [n, c2, h, w], -1.0, 1.0).require_grad();
+        let (_, g1, b1) = inputs(&dev, [n, c1, h, w]);
+        let (_, g2, b2) = inputs(&dev, [n, c2, h, w]);
+        // NHWC weight: the cat's gradient is NHWC, so each slice is pitched; NCHW weight: the old copying path
+        for wt in [nhwc_view(&dev, [n, c1 + c2, h, w], 0.0, 1.0), Tensor::<4>::random([n, c1 + c2, h, w], Distribution::Normal(0.0, 1.0), &dev)] {
+            let (y1, _) = batch_norm_silu_train(x1.clone(), g1.clone(), b1.clone(), 1e-5);
+            let (y2, _) = batch_norm_silu_train(x2.clone(), g2.clone(), b2.clone(), 1e-5);
+            let ga = (Tensor::cat(vec![y1, y2], 1) * wt.clone()).sum().backward();
+            let r1 = bn_reference(x1.clone(), g1.clone(), b1.clone(), 1e-5);
+            let r2 = bn_reference(x2.clone(), g2.clone(), b2.clone(), 1e-5);
+            let gb = (Tensor::cat(vec![r1, r2], 1) * wt).sum().backward();
+            let rel = |a: Tensor<4>, r: Tensor<4>| max_diff(a, r.clone()) / r.abs().max().into_scalar::<f32>().max(1.0);
+            let d1 = rel(x1.grad(&ga).unwrap(), x1.grad(&gb).unwrap());
+            let d2 = rel(x2.grad(&ga).unwrap(), x2.grad(&gb).unwrap());
+            assert!(d1 < 1e-3 && d2 < 1e-3, "({c1}, {c2}, {h}, {w}): dx1 {d1} dx2 {d2}");
+        }
+    }
+}
+
 /// Mixed precision: f16 activations (NCHW and NHWC buffers) with f32 parameters, with and without SiLU, against the
 /// composed f32 BatchNorm on the same (f16-representable) values; also the fused running-statistics update.
 #[test]

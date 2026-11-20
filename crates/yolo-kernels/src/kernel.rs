@@ -21,8 +21,18 @@ fn plain_layout(x: CubeTensor) -> (CubeTensor, bool) {
 }
 
 /// `t` as a linearly readable buffer in the given layout (a copy only if its layout differs).
+///
+/// A "pitched" view (rows contiguous, a larger row stride: a channel slice of an NHWC buffer, which is what the
+/// gradient of a concatenation is) is returned as it is: `LinearView` reads it through a strided layout, which saves
+/// a copy of every gradient that flows back through a `cat`. `YOLO_BN_PITCHED_GRAD=0` copies as before.
 fn in_layout(t: CubeTensor, nhwc: bool) -> CubeTensor {
-    if nhwc { into_contiguous(permute_nchw_to_nhwc(t)) } else { into_contiguous(t) }
+    let v = if nhwc { permute_nchw_to_nhwc(t) } else { t };
+    static PITCHED: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
+    let pitched_ok = *PITCHED.get_or_init(|| std::env::var("YOLO_BN_PITCHED_GRAD").map(|v| v != "0").unwrap_or(true));
+    if pitched_ok && !v.meta.is_tiled() && cubecl::std::tensor::is_contiguous_pitched(v.meta.shape(), v.meta.strides()) {
+        return v;
+    }
+    into_contiguous(v)
 }
 
 /// A new output tensor of NCHW shape `shape`; returns `(buffer to write linearly, tensor to return)`. In NHWC mode
@@ -246,6 +256,251 @@ fn bn_silu_apply<A: Float, F: Float>(
     }
 }
 
+// ---------------------------------------------------------------------------------------------
+// One-dispatch channel reductions for NHWC buffers ("last arrival"): the grid is (channel blocks, slices); each
+// workgroup reduces its slice of rows for `CW` channels in shared memory, publishes the result, and counts itself in
+// on its channel block's counter. The last workgroup of a block to arrive combines the slices' partials and writes
+// the final result, then sets the counter back to zero. This replaces the separate stage-2 dispatch (and the
+// barrier before it). The counters live in one persistent buffer that is always left holding zeros.
+// ---------------------------------------------------------------------------------------------
+
+/// Sum over the `CUBE_DIM_Y` rows of `sm[(ry, tx)]` (`cw` columns) into row 0; every unit must call it.
+#[cube]
+fn rows_sum<F: Float>(sm: &mut Shared<[F]>, #[comptime] cw: u32) {
+    sync_cube();
+    let ry = UNIT_POS_Y;
+    let mut half = CUBE_DIM_Y / 2; // == rows / 2 (a runtime value: a comptime one cannot be halved in the loop)
+    while half > 0 {
+        if ry < half {
+            let other = sm[(UNIT_POS + half * cw) as usize];
+            sm[UNIT_POS as usize] += other;
+        }
+        sync_cube();
+        half /= 2;
+    }
+}
+
+/// Fused [`channel_stats_partial`] + [`channel_stats_final`] for an NHWC buffer of `m` rows by `channels`.
+#[cube(launch_unchecked, address_type = "dynamic")]
+fn channel_stats_fused<A: Float, F: Float>(
+    x: LinearView<'_, A>,
+    running_mean: LinearView<'_, F>,
+    running_var: LinearView<'_, F>,
+    partial: &mut [F],
+    counters: &mut [Atomic<u32>],
+    mut stats: LinearViewMut<'_, F>,
+    mut new_mean: LinearViewMut<'_, F>,
+    mut new_var: LinearViewMut<'_, F>,
+    m: u32,
+    channels: u32,
+    momentum: f32,
+    #[comptime] cw: u32,
+    #[comptime] rows: u32,
+    #[define(A, F)] _dtypes: [ElemType; 2],
+) {
+    let tx = UNIT_POS_X;
+    let ry = UNIT_POS_Y;
+    let block = CUBE_POS_X;
+    let slice = CUBE_POS_Y;
+    let slices = CUBE_COUNT_Y;
+    let c = block * cw + tx;
+    let valid = c < channels;
+    let cu = c as usize;
+    let chans = channels as usize;
+    let mut s1 = F::new(0.0);
+    let mut s2 = F::new(0.0);
+    let mut k0 = F::new(0.0);
+    if valid {
+        // shift by the channel's first element (numerically stable variance when the mean is large)
+        k0 = F::cast_from(x.read(cu));
+        let mut row = slice * rows + ry;
+        while row < m {
+            let d = F::cast_from(x.read(row as usize * chans + cu)) - k0;
+            s1 += d;
+            s2 += d * d;
+            row += slices * rows;
+        }
+    }
+    let mut sm1 = Shared::<[F]>::new_slice(comptime!((cw * rows) as usize));
+    let mut sm2 = Shared::<[F]>::new_slice(comptime!((cw * rows) as usize));
+    sm1[UNIT_POS as usize] = s1;
+    sm2[UNIT_POS as usize] = s2;
+    rows_sum::<F>(&mut sm1, cw);
+    rows_sum::<F>(&mut sm2, cw);
+    let plane = (slices as usize) * chans;
+    if ry == 0 && valid {
+        partial[slice as usize * chans + cu] = sm1[tx as usize];
+        partial[plane + slice as usize * chans + cu] = sm2[tx as usize];
+    }
+    let mut arrived = Shared::<u32>::new();
+    // release this workgroup's partials, then count in
+    sync_storage();
+    if UNIT_POS == 0 {
+        *arrived = counters[block as usize].fetch_add(1u32);
+    }
+    // acquire what the workgroups before published (and share `arrived` with the cube)
+    sync_storage();
+    if *arrived == slices - 1 {
+        let mut a1 = F::new(0.0);
+        let mut a2 = F::new(0.0);
+        if valid {
+            let mut s = ry;
+            while s < slices {
+                a1 += partial[s as usize * chans + cu];
+                a2 += partial[plane + s as usize * chans + cu];
+                s += rows;
+            }
+        }
+        sm1[UNIT_POS as usize] = a1;
+        sm2[UNIT_POS as usize] = a2;
+        rows_sum::<F>(&mut sm1, cw);
+        rows_sum::<F>(&mut sm2, cw);
+        if ry == 0 && valid {
+            let mf = F::cast_from(m);
+            let mean_shifted = sm1[tx as usize] / mf;
+            let mut var = sm2[tx as usize] / mf - mean_shifted * mean_shifted;
+            if var < F::new(0.0) {
+                var = F::new(0.0);
+            }
+            let mean = k0 + mean_shifted;
+            stats.write(cu, mean);
+            stats.write(chans + cu, var);
+            let mo = F::cast_from(momentum);
+            new_mean.write(cu, running_mean.read(cu) * (F::new(1.0) - mo) + mean * mo);
+            new_var.write(cu, running_var.read(cu) * (F::new(1.0) - mo) + var * mo);
+        }
+        if UNIT_POS == 0 {
+            counters[block as usize].store(0u32);
+        }
+    }
+}
+
+/// Fused [`bn_silu_bwd_partial`] + [`bn_silu_bwd_final`] for NHWC buffers: `red = [dgamma (C); dbeta (C)]`.
+#[cube(launch_unchecked, address_type = "dynamic")]
+fn bn_silu_bwd_fused<A: Float, F: Float>(
+    x: LinearView<'_, A>,
+    grad: LinearView<'_, A>,
+    grad2: LinearView<'_, A>,
+    gamma: LinearView<'_, F>,
+    beta: LinearView<'_, F>,
+    stats: LinearView<'_, F>,
+    partial: &mut [F],
+    counters: &mut [Atomic<u32>],
+    mut red: LinearViewMut<'_, F>,
+    m: u32,
+    channels: u32,
+    eps: f32,
+    #[comptime] act: bool,
+    #[comptime] two: bool,
+    #[comptime] cw: u32,
+    #[comptime] rows: u32,
+    #[define(A, F)] _dtypes: [ElemType; 2],
+) {
+    let tx = UNIT_POS_X;
+    let ry = UNIT_POS_Y;
+    let block = CUBE_POS_X;
+    let slice = CUBE_POS_Y;
+    let slices = CUBE_COUNT_Y;
+    let c = block * cw + tx;
+    let valid = c < channels;
+    let cu = c as usize;
+    let chans = channels as usize;
+    let mut sum_dz = F::new(0.0);
+    let mut sum_dz_xhat = F::new(0.0);
+    if valid {
+        let mean = stats.read(cu);
+        let invstd = F::new(1.0) / F::sqrt(stats.read(chans + cu) + F::cast_from(eps));
+        let g_c = gamma.read(cu);
+        let b_c = beta.read(cu);
+        let mut row = slice * rows + ry;
+        while row < m {
+            let i = row as usize * chans + cu;
+            let xhat = (F::cast_from(x.read(i)) - mean) * invstd;
+            let dz = act_grad::<F>(read_grad::<A, F>(&grad, &grad2, i, two), xhat * g_c + b_c, act);
+            sum_dz += dz;
+            sum_dz_xhat += dz * xhat;
+            row += slices * rows;
+        }
+    }
+    let mut sm1 = Shared::<[F]>::new_slice(comptime!((cw * rows) as usize));
+    let mut sm2 = Shared::<[F]>::new_slice(comptime!((cw * rows) as usize));
+    sm1[UNIT_POS as usize] = sum_dz;
+    sm2[UNIT_POS as usize] = sum_dz_xhat;
+    rows_sum::<F>(&mut sm1, cw);
+    rows_sum::<F>(&mut sm2, cw);
+    let plane = (slices as usize) * chans;
+    if ry == 0 && valid {
+        partial[slice as usize * chans + cu] = sm1[tx as usize];
+        partial[plane + slice as usize * chans + cu] = sm2[tx as usize];
+    }
+    let mut arrived = Shared::<u32>::new();
+    sync_storage();
+    if UNIT_POS == 0 {
+        *arrived = counters[block as usize].fetch_add(1u32);
+    }
+    sync_storage();
+    if *arrived == slices - 1 {
+        let mut a1 = F::new(0.0);
+        let mut a2 = F::new(0.0);
+        if valid {
+            let mut s = ry;
+            while s < slices {
+                a1 += partial[s as usize * chans + cu];
+                a2 += partial[plane + s as usize * chans + cu];
+                s += rows;
+            }
+        }
+        sm1[UNIT_POS as usize] = a1;
+        sm2[UNIT_POS as usize] = a2;
+        rows_sum::<F>(&mut sm1, cw);
+        rows_sum::<F>(&mut sm2, cw);
+        if ry == 0 && valid {
+            red.write(cu, sm2[tx as usize]); // dgamma
+            red.write(chans + cu, sm1[tx as usize]); // dbeta
+        }
+        if UNIT_POS == 0 {
+            counters[block as usize].store(0u32);
+        }
+    }
+}
+
+/// Number of arrival counters in the persistent buffer (one per block of `CW` channels).
+const MAX_COUNTERS: usize = 4096;
+
+/// The persistent, zero-holding arrival counters of `like`'s device.
+fn arrival_counters(like: &CubeTensor) -> CubeTensor {
+    static COUNTERS: std::sync::Mutex<Vec<CubeTensor>> = std::sync::Mutex::new(Vec::new());
+    let mut all = COUNTERS.lock().unwrap();
+    if let Some(t) = all.iter().find(|t| t.device == like.device) {
+        return t.clone();
+    }
+    let t = burn_cubecl::ops::numeric::zeros_client(
+        like.client.clone(),
+        like.device.clone(),
+        burn::tensor::Shape::new([MAX_COUNTERS]),
+        burn::tensor::DType::U32,
+    );
+    all.push(t.clone());
+    t
+}
+
+/// Launch geometry of the fused reductions: `(cw, rows, channel blocks, slices)`.
+fn fused_geometry(channels: usize, m: usize) -> (u32, u32, u32, u32) {
+    let cw = channels.next_power_of_two().clamp(1, 64);
+    let rows = 256 / cw;
+    let blocks = channels.div_ceil(cw);
+    // ~128 workgroups in all (as many threads as the two-stage version), at least `rows` rows per slice
+    let slices = 128usize.div_ceil(blocks).min(m.div_ceil(rows)).max(1);
+    (cw as u32, rows as u32, blocks as u32, slices as u32)
+}
+
+/// Whether the one-dispatch reductions are used (`YOLO_BN_FUSED_STATS=0` turns them off).
+fn fused_stats_enabled(channels: usize) -> bool {
+    static ON: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
+    *ON.get_or_init(|| std::env::var("YOLO_BN_FUSED_STATS").map(|v| v != "0").unwrap_or(true))
+        && channels.div_ceil(64) <= MAX_COUNTERS
+}
+
 /// Number of threads per channel in stage 1: enough total threads to fill the GPU, bounded by the work per channel.
 fn threads_per_channel(channels: usize, per_channel_elems: usize) -> usize {
     (32768 / channels).clamp(32, 512).min(per_channel_elems.max(1))
@@ -293,6 +548,43 @@ pub(crate) fn batch_norm_act_train(
     let cd3 = CubeDim::new(&client, total);
     let cc3 = calculate_cube_count_elemwise(&client, total, cd3);
     let dts = [dtype_to_storage_type(adt), dtype_to_storage_type(pdt)];
+
+    if nhwc && fused_stats_enabled(channels) {
+        let m = n * hw;
+        let (cw, rows, blocks, slices) = fused_geometry(channels, m);
+        let partial = alloc(burn::tensor::Shape::new([2, slices as usize, channels]));
+        let counters = arrival_counters(&x);
+        unsafe {
+            channel_stats_fused::launch_unchecked(
+                &client,
+                CubeCount::Static(blocks, slices, 1),
+                CubeDim::new_2d(cw, rows),
+                addr(&[&x, &partial, &stats]),
+                x.clone().into_linear_view(),
+                running_mean.into_linear_view(),
+                running_var.into_linear_view(),
+                partial.into_buffer_arg(),
+                counters.into_buffer_arg(),
+                stats.clone().into_linear_view(),
+                new_mean.clone().into_linear_view(),
+                new_var.clone().into_linear_view(),
+                m as u32, channels as u32, momentum, cw, rows,
+                dts,
+            );
+            bn_silu_apply::launch_unchecked(
+                &client, cc3, cd3,
+                addr(&[&x, &out_buf]),
+                x.into_linear_view(),
+                gamma.into_linear_view(),
+                beta.into_linear_view(),
+                stats.clone().into_linear_view(),
+                out_buf.into_linear_view(),
+                hw_e, channels as u32, eps, act,
+                dts,
+            );
+        }
+        return (output, stats, new_mean, new_var);
+    }
 
     unsafe {
         channel_stats_partial::launch_unchecked(
@@ -507,7 +799,6 @@ pub(crate) fn batch_norm_act_backward(
     let hw_e = if nhwc { 1 } else { hw as u32 };
     let addr = |ts: &[&CubeTensor]| ts.iter().map(|t| t.required_address_type()).max().unwrap_or_default();
 
-    let partial = empty_device_dtype(client.clone(), x.device.clone(), burn::tensor::Shape::new([2, channels, p]), pdt);
     let red = empty_device_dtype(client.clone(), x.device.clone(), burn::tensor::Shape::new([2, channels]), pdt);
     let (dx_buf, dx) = alloc_like(&x, &shape, nhwc);
 
@@ -521,7 +812,33 @@ pub(crate) fn batch_norm_act_backward(
     let cc3 = calculate_cube_count_elemwise(&client, total, cd3);
     let dts = [dtype_to_storage_type(adt), dtype_to_storage_type(pdt)];
 
-    unsafe {
+    if nhwc && fused_stats_enabled(channels) {
+        let m = n * hw;
+        let (cw, rows, blocks, slices) = fused_geometry(channels, m);
+        let partial = empty_device_dtype(client.clone(), x.device.clone(), burn::tensor::Shape::new([2, slices as usize, channels]), pdt);
+        let counters = arrival_counters(&x);
+        unsafe {
+            bn_silu_bwd_fused::launch_unchecked(
+                &client,
+                CubeCount::Static(blocks, slices, 1),
+                CubeDim::new_2d(cw, rows),
+                addr(&[&x, &grad, &grad2, &partial]),
+                x.clone().into_linear_view(),
+                grad.clone().into_linear_view(),
+                grad2.clone().into_linear_view(),
+                gamma.clone().into_linear_view(),
+                beta.clone().into_linear_view(),
+                stats.clone().into_linear_view(),
+                partial.into_buffer_arg(),
+                counters.into_buffer_arg(),
+                red.clone().into_linear_view(),
+                m as u32, channels as u32, eps, act, two, cw, rows,
+                dts,
+            );
+        }
+    } else {
+        unsafe {
+            let partial = empty_device_dtype(client.clone(), x.device.clone(), burn::tensor::Shape::new([2, channels, p]), pdt);
         bn_silu_bwd_partial::launch_unchecked(
             &client, cc1, cd1,
             addr(&[&x, &grad, &grad2, &partial]),
@@ -543,6 +860,9 @@ pub(crate) fn batch_norm_act_backward(
             channels as u32, p as u32,
             dtype_to_storage_type(pdt),
         );
+        }
+    }
+    unsafe {
         bn_silu_bwd_dx::launch_unchecked(
             &client, cc3, cd3,
             addr(&[&x, &grad, &grad2, &dx_buf]),

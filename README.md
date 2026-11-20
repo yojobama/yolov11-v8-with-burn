@@ -1008,3 +1008,47 @@ comparing code generation.)
 repeats); YOLO11n f32 is level. The Vulkan profile cannot resolve it (see above); the kernel mix differs (Vulkan runs 24
 `im2col` kernels there, ROCm 10 plus 4 unit-matmul kernels), so the likely cause is a different autotune choice for some f32
 convolutions, not tried yet.
+
+### Round 17: fewer dispatches in BatchNorm
+
+`bench --train`, b8, 640 px, AMP, 1000 iterations, one warm directory, interleaved (3-4 rounds each):
+
+| | YOLOv8n | YOLO11n |
+|---|---|---|
+| before | 29.3-29.5 ms | 33.3-33.7 ms |
+| one-dispatch BatchNorm statistics | 28.0-28.2 ms | 32.7-34.1 ms |
+| + gradient slices read in place | 27.9-28.0 ms | 32.9-34.0 ms |
+
+**One-dispatch statistics** (`YOLO_BN_FUSED_STATS=0` turns them off).
+- The per-channel statistics of the forward pass and the `dgamma`/`dbeta` sums of the backward pass were two kernels each:
+  partial sums, then a second dispatch to combine them. For NHWC buffers this is now one kernel.
+- Each workgroup reduces a slice of rows for up to 64 channels in shared memory and publishes its partials. It then
+  counts itself in on its channel block's atomic counter, after a device-scope `sync_storage`. The last workgroup to
+  arrive combines the partials, writes the result and sets the counter back to zero.
+- The counters are one persistent buffer that is always left at zero, so there is no clearing dispatch.
+- This removes ~110 dispatches and barriers per step.
+
+**Gradient slices read in place** (`YOLO_BN_PITCHED_GRAD=0` turns it off).
+- The gradient of a `cat` is a channel slice of an NHWC buffer: contiguous rows with a larger row stride.
+- The BatchNorm backward copied it first. It now reads it through `LinearView`'s strided layout.
+
+**Ceilings measured before building the rest** (timing-only switches that skipped the work entirely and produced
+wrong results; removed again):
+
+| | YOLOv8n | YOLO11n |
+|---|---|---|
+| no statistics pass at all (the most that statistics in the convolution epilogue could save) | -1.0 ms | none |
+| no concat copies at all (the most that producers writing straight into the concat buffer could save) | -1.0 ms | -0.3 ms |
+
+- Neither was built. Both are large changes for at most ~3.5 %:
+  - The epilogue route needs cubek-convolution vendored, an optional statistics output in cubek-matmul's
+    `TensorOutput`, and a separate autotune set (tuning candidates would otherwise all add into one buffer).
+  - The direct-write route needs a write-into-slice path through the model, the custom ops and autodiff, and cannot
+    cover concat inputs from residual adds, pooling or upsampling.
+- YOLO11n does not respond to these GPU-side changes; as in round 14, it is partly host-bound.
+
+Checks:
+- GPU test suite 71/71 with the Ultralytics reference data. Two new tests in `fused.rs`: odd channel counts over three
+  rounds, which catches a counter not reset to zero; and BatchNorm gradients through a `cat`.
+- Both new paths were also tested switched off.
+- African Wildlife, YOLOv8n, 40 epochs, AMP, seed 1: mAP50-95 0.657 (0.651 before); no NaN; 3.9 s per epoch.
