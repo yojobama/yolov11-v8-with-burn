@@ -444,6 +444,13 @@ fn register_features(
     comp_options.supports_u64 = extended_feat.core.shader_int64 == TRUE;
     comp_options.vulkan.max_spirv_version = extended_feat.max_spirv_version;
     comp_options.vulkan.max_vector_size = 4;
+    // Local patch (burn-test): kernels may pick lines of up to 8 components, so an f16 line is 128 bits wide as it
+    // is on HIP. The compiler still emits at most 4-component vectors: `UnrollPass` splits wider values into parts.
+    // `CUBECL_WGPU_MAX_VECTOR=4` restores the previous limit.
+    props.hardware.max_vector_size = std::env::var("CUBECL_WGPU_MAX_VECTOR")
+        .ok()
+        .and_then(|v| v.parse::<usize>().ok())
+        .unwrap_or(8);
     comp_options.vulkan.push_constant_size = properties.limits.max_push_constants_size as usize;
     comp_options.vulkan.supports_dp4a = extended_feat
         .shader_integer_dot_product

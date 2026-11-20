@@ -578,6 +578,13 @@ pub fn configure_cubecl(fresh_autotune: bool) {
     {
         cfg.environment.name = format!("{}-f32stage-{stage}", cfg.environment.name);
     }
+    // The Vulkan runtime lets kernels use 8-component lines by default (local cubecl-wgpu patch, narrowed with
+    // `CUBECL_WGPU_MAX_VECTOR=4`). Choices tuned for 4-component lines are not valid for those kernels, so any other
+    // width gets its own database; the name for 4 is the one earlier runs stored.
+    let width = std::env::var("CUBECL_WGPU_MAX_VECTOR").unwrap_or_else(|_| "8".into());
+    if width != "4" {
+        cfg.environment.name = format!("{}-vec{width}", cfg.environment.name);
+    }
     // Mixed-precision runs (YOLO_AMP) tune different kernels for the same layers; keep their stored choices apart.
     if std::env::var_os("YOLO_AMP").is_some_and(|v| v != "0") {
         cfg.environment.name = format!("{}-amp", cfg.environment.name);

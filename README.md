@@ -917,3 +917,43 @@ and could not be reproduced (three repeats, 14.1-14.7 ms), so autotune can occas
 for these layers; and a standalone f16 matmul benchmark is a poor proxy on Vulkan (2048^3 goes through a non-matrix-unit
 kernel at ~10 TFLOP/s, against ~40 TFLOP/s on ROCm) because the plain matmul path and the convolution path pick different
 kernels.
+
+### Round 15: 8-component lines on Vulkan (closes part of the f16 gap to ROCm)
+
+The previous section left one difference: ROCm's kernels use 8-wide f16 lines (`lhs_size_8`, 128-bit accesses), while the
+Vulkan runtime reported `max_vector_size` 4, so kernels were selected with 4-wide lines. To see how much that costs,
+`cubecl-hip` was patched to cap ROCm at 4 (`max_vector_size` from an environment variable, local experiment, not kept),
+five interleaved pairs, fresh autotune, f16 forward: YOLOv8n 10.1 -> 11.4 ms (+13 %), YOLO11n 10.6 -> 11.7 ms (+10 %). So
+line width is worth up to ~1.3 ms of the 4.4 ms gap, a third of it, and the rest is elsewhere.
+
+**Change** (`vendor/README.md`): the Vulkan runtime now reports `max_vector_size` 8, and the compiler's `UnrollPass` splits
+wider values into 4-component parts as before. That needed unroll rules for the horizontal sum/dot reductions and for
+`cube.copy` on wide vectors (kernels failed to compile without them). `CUBECL_WGPU_MAX_VECTOR=4` restores the old limit,
+and the stored autotune database for 8-wide lines is separate (`-vec8` suffix), so the first run of each setting re-tunes.
+
+What it does in the ISA (`RADV_DEBUG=shaders`, YOLOv8n f16 forward): the shared-memory stores become `ds_store_b128`
+(15 -> 249; the `ds_store_b64` ones disappear), global accesses stay two 64-bit instructions each (`global_store_b64`
+607 -> 1194, `global_load_b64` 518 -> 535) because RADV cannot prove the 16-byte alignment, and the WMMA count is unchanged.
+
+| b8, 640 px, interleaved, fresh autotune, medians | 4-wide (before) | 8-wide |
+|---|---|---|
+| YOLOv8n f16 forward | 14.4-14.6 ms | 13.2-13.3 ms (-9 %) |
+| YOLO11n f16 forward | 15.9 ms | 15.2 ms (-4 %) |
+| YOLOv8n f32 forward | 25.8 ms | 25.2-25.8 ms (no change) |
+| YOLOv8n train step, `CUBEK_F32_STAGE=f16 YOLO_AMP=1` | 34.8 ms (230 img/s) | 29.9 ms (268 img/s, -14 %) |
+| YOLO11n train step, same | 40.2 ms | 38.7 ms (-4 %) |
+| YOLOv8n f32 train step | 76.9 ms | 76.8 ms |
+
+A last run of the final build (4 rounds, f16 forward) gave 16.6 -> 14.4 ms (YOLOv8n) and 16.4 -> 15.2 ms (YOLO11n) in every
+round, but its 4-wide baseline was ~2 ms slower than in the runs above, so the -9 % / -4 % figures are the ones to trust.
+One 8-wide run reached 9.9 ms and was not reproducible (like the 11.7 ms mentioned above).
+
+Checked: the workspace test suite (69 tests, all eight Ultralytics forward-parity and both loss-parity tests with real
+reference data, which are silently skipped without `YOLO_REF_DIR`) passes; f16 forward outputs of YOLOv8n and YOLO11n
+are bit-identical with 4- and 8-wide lines and within 0.0064 of the Ultralytics reference. `bn_f16_activations_with_and_without_silu`
+is flaky independently of this change (3 of 30 runs fail with 4-wide lines, 2 of 30 with 8-wide; it misses a 1e-3 tolerance
+by a hair on random inputs).
+
+Tried and dropped: declaring the first half of a split access `Aligned 16` so RADV could fuse the two 64-bit global
+accesses (13.2 vs 13.4 ms, no gain; its ISA was not inspected, so the global accesses remain an open lever); a 16-byte
+allocation alignment (no effect on speed or f32, not needed without the hint).
