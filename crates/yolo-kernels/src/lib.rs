@@ -34,6 +34,25 @@ pub trait YoloKernels: Backend {
     #[fusion(dtype = x, shape = x)]
     fn channel_bias_add(x: FloatTensor<Self>, bias: FloatTensor<Self>) -> FloatTensor<Self>;
 
+    /// fp8 inference: `act(conv(x, w) * scale[c] + shift[c])` (square kernel, `stride`, `pad`, groups 1; `x` and `w`
+    /// e4m3, or f16 for the first layer), the convolution with an f16 output, the rest fused, written as e4m3
+    /// (`out_fp8`) or f16. Not differentiable (inference only).
+    #[fusion(meta = |x, w, _scale, _shift, stride, pad, _act, out_fp8| {
+        let (ho, wo) = ((x.shape[2] + 2 * *pad - w.shape[2]) / *stride + 1, (x.shape[3] + 2 * *pad - w.shape[3]) / *stride + 1);
+        TensorSpec::new(Shape::new([x.shape[0], w.shape[0], ho, wo]), if *out_fp8 { burn::tensor::DType::F8E4M3 } else { burn::tensor::DType::F16 })
+    })]
+    #[allow(clippy::too_many_arguments)]
+    fn conv_affine_act(
+        x: FloatTensor<Self>,
+        w: FloatTensor<Self>,
+        scale: FloatTensor<Self>,
+        shift: FloatTensor<Self>,
+        stride: usize,
+        pad: usize,
+        act: bool,
+        out_fp8: bool,
+    ) -> FloatTensor<Self>;
+
     /// Sum over N, H, W of an NCHW tensor, as `[C]`. Not differentiable.
     #[fusion(meta = |x| TensorSpec::new(Shape::new([x.shape[1]]), x.dtype))]
     fn channel_sum(x: FloatTensor<Self>) -> FloatTensor<Self>;
@@ -200,6 +219,14 @@ impl YoloKernels for burn_cubecl::CubeBackend {
     }
 
     #[allow(clippy::too_many_arguments)]
+    fn conv_affine_act(
+        x: FloatTensor<Self>, w: FloatTensor<Self>, scale: FloatTensor<Self>, shift: FloatTensor<Self>, stride: usize,
+        pad: usize, act: bool, out_fp8: bool,
+    ) -> FloatTensor<Self> {
+        kernel::conv_affine_act(x, w, scale, shift, stride, pad, act, out_fp8)
+    }
+
+    #[allow(clippy::too_many_arguments)]
     fn adamw_step(
         p: FloatTensor<Self>, g: FloatTensor<Self>, m: FloatTensor<Self>, v: FloatTensor<Self>, flag: FloatTensor<Self>,
         lr: f32, beta1: f32, beta2: f32, eps: f32, decay: f32, bc1: f32, bc2: f32, max_norm: f32, grad_scale: f32,
@@ -309,6 +336,16 @@ impl<B: Backend + YoloKernels, C: CheckpointStrategy> YoloKernels for Autodiff<B
 
     fn channel_sum(x: FloatTensor<Self>) -> FloatTensor<Self> {
         FloatTensor::<Self>::new(B::channel_sum(x.into_primitive()))
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    fn conv_affine_act(
+        x: FloatTensor<Self>, w: FloatTensor<Self>, scale: FloatTensor<Self>, shift: FloatTensor<Self>, stride: usize,
+        pad: usize, act: bool, out_fp8: bool,
+    ) -> FloatTensor<Self> {
+        FloatTensor::<Self>::new(B::conv_affine_act(
+            x.into_primitive(), w.into_primitive(), scale.into_primitive(), shift.into_primitive(), stride, pad, act, out_fp8,
+        ))
     }
 
     fn channel_bias_add(x: FloatTensor<Self>, bias: FloatTensor<Self>) -> FloatTensor<Self> {
@@ -520,6 +557,15 @@ pub fn detection_loss(
 }
 
 /// Fused `silu(x * scale[c] + shift[c])`. `x`: `[N, C, H, W]`, `scale`/`shift`: `[C]`.
+/// fp8 inference ConvBlock: `act(conv(x, w) * scale[c] + shift[c])` with the convolution output in f16 and the result
+/// in e4m3 (`out_fp8`) or f16. See [`YoloKernels::conv_affine_act`].
+#[allow(clippy::too_many_arguments)]
+pub fn conv_affine_act(x: Tensor<4>, w: Tensor<4>, scale: Tensor<1>, shift: Tensor<1>, stride: usize, pad: usize, act: bool, out_fp8: bool) -> Tensor<4> {
+    Tensor::from_dispatch(<Dispatch as YoloKernels>::conv_affine_act(
+        x.into_dispatch(), w.into_dispatch(), scale.into_dispatch(), shift.into_dispatch(), stride, pad, act, out_fp8,
+    ))
+}
+
 pub fn scale_shift_silu(x: Tensor<4>, scale: Tensor<1>, shift: Tensor<1>) -> Tensor<4> {
     Tensor::from_dispatch(<Dispatch as YoloKernels>::scale_shift_silu(x.into_dispatch(), scale.into_dispatch(), shift.into_dispatch()))
 }
@@ -566,6 +612,13 @@ pub fn channel_bias_add(x: Tensor<4>, bias: Tensor<1>) -> Tensor<4> {
 /// `f` must not read a tensor back (its values are garbage) and must not keep anything it creates: run it on clones
 /// of the model and optimiser and drop the results. Kernels that only show up later (data-dependent paths) still
 /// compile when they are first launched. Returns how many kernels it queued.
+static IN_COMPILE_PASS: std::sync::atomic::AtomicBool = std::sync::atomic::AtomicBool::new(false);
+
+/// Whether a [`compile_pass`] is running: its launches are discarded, so nothing computed now may be cached.
+pub fn in_compile_pass() -> bool {
+    IN_COMPILE_PASS.load(std::sync::atomic::Ordering::Relaxed)
+}
+
 pub fn compile_pass(device: &burn::tensor::Device, what: &str, f: impl FnOnce()) -> u64 {
     if std::env::var("YOLO_PRECOMPILE").is_ok_and(|v| v == "0") {
         return 0;
@@ -578,7 +631,9 @@ pub fn compile_pass(device: &burn::tensor::Device, what: &str, f: impl FnOnce())
             return 0;
         }
     };
+    IN_COMPILE_PASS.store(true, std::sync::atomic::Ordering::Relaxed);
     f();
+    IN_COMPILE_PASS.store(false, std::sync::atomic::Ordering::Relaxed);
     match guard.close() {
         Ok(s) => {
             let c = s.compilation;

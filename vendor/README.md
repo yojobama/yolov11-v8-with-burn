@@ -40,5 +40,6 @@ Every change is marked `Local patch (burn-test)` in the source.
 | `burn-instrument` | 0.23.0-pre.2 | **fp8 dtypes**, `src/peaks.rs`: fp8 probes as matrix-unit dtypes like f16/bf16. |
 | `burn-store` | 0.23.0-pre.2 | **fp8 dtypes**, `src/safetensors/store.rs`: `F8_E4M3`/`F8_E5M2` both ways. |
 | `burn-cubecl` | 0.23.0-pre.2 | **fp8**, `src/ops/tensor.rs` `float_sum`: fp8 tensors are summed through an f32 copy (the chained sum keeps partials in the output dtype). |
+| `burn-cubecl` | 0.23.0-pre.2 | **fp8 inference**, `src/kernel/conv/forward/out_dtype.rs` (new), `forward/tune.rs` (`conv_key` shared): `conv_forward_out_dtype`, an autotuned implicit-GEMM forward convolution with the caller's output dtype (e4m3 in, f16 out), over the matrix-unit kernel and its tiling variants. Used by `yolo_kernels::conv_affine_act` (`YOLO_FP8=1`). Test: `crates/yolo-kernels/tests/fp8_infer.rs`. |
 
 To update Burn, drop the copies, bump the versions, and re-apply the changes (or check whether upstream fixed them).

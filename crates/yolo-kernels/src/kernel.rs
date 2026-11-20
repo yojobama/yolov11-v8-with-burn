@@ -1307,3 +1307,88 @@ fn sumsq_partial<G: Float, F: Float>(
     }
 }
 
+
+// ---------------------------------------------------------------------------------------------
+// fp8 inference: convolution (fp8 or f16 in, f16 out) + per-channel affine (+ SiLU) written in any dtype.
+// ---------------------------------------------------------------------------------------------
+
+/// `out = act(x * scale[c] + shift[c])` over an NHWC buffer (`c = i % channels`) or an NCHW one
+/// (`c = (i / hw) % channels`), computed in f32, written in `O` (e.g. e4m3).
+#[cube(launch_unchecked, address_type = "dynamic")]
+fn affine_act_kernel<A: Float, F: Float, O: Float>(
+    x: LinearView<'_, A>,
+    scale: LinearView<'_, F>,
+    shift: LinearView<'_, F>,
+    mut output: LinearViewMut<'_, O>,
+    hw: u32,
+    channels: u32,
+    #[comptime] nhwc: bool,
+    #[comptime] act: bool,
+    #[define(A, F, O)] _dtypes: [ElemType; 3],
+) {
+    if !output.is_in_bounds(ABSOLUTE_POS) {
+        terminate!();
+    }
+    let c = if comptime!(nhwc) {
+        (ABSOLUTE_POS as u32 % channels) as usize
+    } else {
+        ((ABSOLUTE_POS as u32 / hw) % channels) as usize
+    };
+    let z = f32::cast_from(x.read(ABSOLUTE_POS)) * f32::cast_from(scale.read(c)) + f32::cast_from(shift.read(c));
+    let a = if comptime!(act) { z / (1.0f32 + f32::exp(-z)) } else { z };
+    output.write(ABSOLUTE_POS, O::cast_from(a));
+}
+
+/// Inference ConvBlock for fp8 activations: the convolution of `x` and `w` (same dtype: e4m3, or f16 for the first
+/// layer; groups 1, square kernel), computed with an f16 output, then `act(y * scale[c] + shift[c])` (BatchNorm folded,
+/// f32 `scale`/`shift`) written as e4m3 (`out_fp8`) or f16. NCHW views of NHWC buffers in and out.
+#[allow(clippy::too_many_arguments)]
+pub(crate) fn conv_affine_act(
+    x: CubeTensor,
+    w: CubeTensor,
+    scale: CubeTensor,
+    shift: CubeTensor,
+    stride: usize,
+    pad: usize,
+    act: bool,
+    out_fp8: bool,
+) -> CubeTensor {
+    use burn::tensor::DType;
+    let opts = burn::tensor::ops::ConvOptions::new([stride, stride], [pad, pad], [1, 1], 1);
+    let y = burn_cubecl::kernel::conv::conv_forward_out_dtype::<2>(x, w, opts, DType::F16);
+    let shape = y.shape();
+    let (y, nhwc) = plain_layout(y);
+    let out_dtype = if out_fp8 { DType::F8E4M3 } else { DType::F16 };
+    let (client, device) = (y.client.clone(), y.device.clone());
+    let (buf, view) = if nhwc {
+        let buf = empty_device_dtype(client, device, burn::tensor::Shape::new([shape[0], shape[2], shape[3], shape[1]]), out_dtype);
+        (buf.clone(), permute_nhwc_to_nchw(buf))
+    } else {
+        let buf = empty_device_dtype(client, device, shape.clone(), out_dtype);
+        (buf.clone(), buf)
+    };
+    let (scale, shift) = (into_contiguous(scale), into_contiguous(shift));
+    let n = shape.num_elements();
+    let cube_dim = CubeDim::new(&y.client, n);
+    let cube_count = calculate_cube_count_elemwise(&y.client, n, cube_dim);
+    let address = [y.required_address_type(), buf.required_address_type()].into_iter().max().unwrap_or_default();
+    let dts = [dtype_to_storage_type(y.dtype), dtype_to_storage_type(scale.dtype), dtype_to_storage_type(out_dtype)];
+    unsafe {
+        affine_act_kernel::launch_unchecked(
+            &y.client,
+            cube_count,
+            cube_dim,
+            address,
+            y.clone().into_linear_view(),
+            scale.into_linear_view(),
+            shift.into_linear_view(),
+            buf.into_linear_view(),
+            (shape[2] * shape[3]) as u32,
+            shape[1] as u32,
+            nhwc,
+            act,
+            dts,
+        );
+    }
+    view
+}

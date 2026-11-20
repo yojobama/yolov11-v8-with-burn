@@ -254,6 +254,16 @@ pub fn create_conv_input<const N: usize>(
 fn create_key<const N: usize>(
     (input, weights, bias, options): &(CubeTensor, CubeTensor, Option<CubeTensor>, ConvOptions<N>),
 ) -> CubeAutotuneKey {
+    conv_key::<N>(input, weights, bias.is_some(), options)
+}
+
+/// Local patch (burn-test): the key of [`create_key`], shared with the output-dtype convolution (`out_dtype.rs`).
+pub(crate) fn conv_key<const N: usize>(
+    input: &CubeTensor,
+    weights: &CubeTensor,
+    has_bias: bool,
+    options: &ConvOptions<N>,
+) -> CubeAutotuneKey {
     let dtype = input.dtype;
     let rank = input.meta.shape().num_dims();
     let dim_c = rank - 1;
@@ -298,7 +308,7 @@ fn create_key<const N: usize>(
         out_channels,
         in_shape,
         batch_size,
-        bias.is_some(),
+        has_bias,
         dtype,
         lhs_shape_align,
         lhs_stride_align,

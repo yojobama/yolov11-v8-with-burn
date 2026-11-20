@@ -114,7 +114,15 @@ impl Branch {
                 let y = if y.dtype() != bias.dtype() { y.cast(burn::tensor::FloatDType::F32) } else { y };
                 yolo_kernels::channel_bias_add(y, bias.val())
             }
-            _ => self.out.forward(x),
+            _ => {
+                // fp8 inference: the head's final convolution reads its input in the weight's dtype
+                let x = if x.dtype() == burn::tensor::DType::F8E4M3 {
+                    x.cast(burn::tensor::FloatDType::from(self.out.weight.dtype()))
+                } else {
+                    x
+                };
+                self.out.forward(x)
+            }
         }
     }
 }

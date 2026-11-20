@@ -24,6 +24,9 @@ pub(crate) use im2col::*;
 pub use base::*;
 /// Local patch (burn-test): fp8 storage experiment.
 pub use forward::implicit_gemm::conv_forward_probe;
+/// Local patch (burn-test): fp8 activations.
+#[cfg(feature = "autotune")]
+pub use forward::out_dtype::conv_forward_out_dtype;
 pub use conv_transpose2d::{ConvTranspose2dStrategy, conv_transpose2d};
 pub use conv_transpose3d::{ConvTranspose3dStrategy, conv_transpose3d};
 

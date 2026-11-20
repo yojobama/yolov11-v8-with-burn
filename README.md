@@ -1415,3 +1415,57 @@ GPU test suite 78/78. The f16 AMP step is unchanged (YOLOv8n 28.4/28.9 vs 28.4/2
 
 A side note found while writing the test: a lazily generated `Tensor::random` read through two consumers is not
 one draw under fusion, so tests build their inputs from host data.
+
+### Round 27: fp8 plan, phase 2: fp8 inference (`YOLO_FP8=1`)
+
+Inference (`val`, `predict`, `bench`; not validation during training) can keep activations in e4m3 between
+ConvBlocks.
+
+**How it works:**
+- **Dense ConvBlocks** run `yolo_kernels::conv_affine_act`:
+  - the e4m3 input times an e4m3 copy of the weight on the e4m3 matrix units;
+  - the convolution output in f16 (it is not normalised, so it does not fit unscaled fp8);
+  - then BatchNorm, folded into a per-channel affine, and SiLU in one kernel that writes e4m3.
+- **The convolution** is a new autotuned entry point (`burn_cubecl::kernel::conv::conv_forward_out_dtype`, local
+  patch: the matrix-unit kernel under the tiling variants), because Burn's convolution always outputs its input's
+  dtype.
+- **Weights** get one scale per output channel, putting the channel's largest weight at 8, which the affine
+  undoes. They are converted once per process and cached by parameter id. Values computed inside a compile pass are
+  not cached, since that pass's launches are discarded; that mistake made a first version return mAP 0.
+- **Concatenations, splits, nearest upsampling, max pooling and residual adds** run on e4m3 tensors (phase 1).
+- **Other layers:**
+  - The first layer (3 input channels) takes Burn's own f16 convolution, with the cast to e4m3 fused into its
+    BatchNorm and SiLU. The implicit GEMM took 6× longer there.
+  - Depthwise convolutions run as before and store e4m3.
+  - The attention block (C2PSA) runs in f16.
+  - The head's final convolutions read their input in the weight's dtype.
+
+**Two lessons from getting the accuracy right:**
+- **Storing activations as unscaled e4m3 is nearly free.** e4m3 activations with f16 weights gave mAP50-95 0.653 vs
+  0.656.
+- **Weight scaling was where it went wrong.** Scaling each channel's weights so the largest sat at 240, the top of
+  e4m3's range, multiplied the f16 convolution output by the same factor and overflowed it: mAP 0.25.
+  - e4m3's relative step is the same over its whole normal range, so the scale only has to keep a channel's weights
+    out of the subnormals.
+  - A per-tensor scale left small channels there.
+  - Scaling to 8 does both.
+
+| 40-epoch African Wildlife weights, `val --half` | f32 | f16 | fp8 |
+|---|---|---|---|
+| YOLOv8n mAP50-95 | 0.6557 | 0.6563 | 0.6519 (−0.44 points) |
+| YOLO11n mAP50-95 | 0.6399 | 0.6406 | 0.6342 (−0.64 points) |
+| YOLOv8n forward, b8 640 px, 3 interleaved rounds | | 10.3-10.5 ms | **8.5-8.6 ms (−18 %)** |
+| YOLO11n forward | | 10.3-10.4 ms | **8.7-8.9 ms (−15 %)** |
+
+**Where the time went** (YOLOv8n, per-kernel profile, before the first-layer fix):
+- The BatchNorm/SiLU passes shrank from ~6 ms of f16 fusion kernels to 1.3 ms of the fp8-writing affine kernel.
+- The GEMMs did not get faster. With f16 inputs, the new conv entry point is itself ~10 % slower than Burn's
+  autotune (7.85 vs 7.08 ms; Burn also offers im2col and other kernels that win some layers), and fp8 inputs gained
+  nothing within it (7.82 ms).
+- The 1.36× of round 24's probe did not carry over. Its absolute times were also about twice the model's for
+  similar convolutions, so that probe needs revisiting before training work leans on it (plan gate G2).
+
+Tests:
+- `crates/yolo-kernels/tests/fp8_infer.rs`: the op against an f32 convolution + affine + SiLU of the same values,
+  rounded to e4m3. 0.3 % of values are one e4m3 step off, from the f16 rounding in between.
+- GPU suite 79/79.
