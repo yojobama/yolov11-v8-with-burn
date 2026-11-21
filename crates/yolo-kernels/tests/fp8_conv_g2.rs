@@ -74,4 +74,15 @@ fn g2() {
         let _ = run();
     }
     let _ = burn_cubecl::ops::into_data_sync(run());
+    // wall clock with `client.sync()` (a discarded `into_data_sync` does not wait for the GPU): back-to-back launches
+    let client = run().client.clone();
+    for _ in 0..3 {
+        let t = std::time::Instant::now();
+        let n = 20;
+        for _ in 0..n {
+            let _ = run();
+        }
+        burn_cubecl::cubecl::future::block_on(client.sync()).unwrap();
+        eprintln!("WALL_US {:.1}", t.elapsed().as_secs_f64() / n as f64 * 1e6);
+    }
 }

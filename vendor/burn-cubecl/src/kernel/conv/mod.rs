@@ -36,7 +36,7 @@ pub(crate) use tune_key::*;
 /// beside the selector's own, as changes relative to it. Its one heuristic fits few of the shapes a CNN
 /// trains on, and none of these wins everywhere (see the repository README, RDNA4 tile tuning).
 #[cfg(feature = "autotune")]
-pub(crate) const PLANE_TILING_VARIANTS: [(&str, cubek::matmul::multi_level::routines::PlaneTilingHint); 8] = {
+pub(crate) const PLANE_TILING_VARIANTS: [(&str, cubek::matmul::multi_level::routines::PlaneTilingHint); 11] = {
     use cubek::matmul::multi_level::routines::PlaneTilingHint as H;
     const D: H = H::DEFAULT;
     [
@@ -48,6 +48,11 @@ pub(crate) const PLANE_TILING_VARIANTS: [(&str, cubek::matmul::multi_level::rout
         ("simple_sync_cmma_nhalf_k8", H { part_n_div: 2, part_k: 8, ..D }),
         ("simple_sync_cmma_rows4_n2x", H { rows_mul: 4, part_n_mul: 2, ..D }),
         ("simple_sync_cmma_rows2_n4x", H { rows_mul: 2, part_n_mul: 4, ..D }),
+        // a half-size k stage (round 30): half the shared memory per workgroup, so more workgroups fit a compute unit
+        // (SQTT: the default stage's 26 KB of the unit's 64 KB held residency to two waves per SIMD)
+        ("simple_sync_cmma_k2", H { part_k: 2, ..D }),
+        ("simple_sync_cmma_rows4_k2", H { rows_mul: 4, part_k: 2, ..D }),
+        ("simple_sync_cmma_n2x_k2", H { part_n_mul: 2, part_k: 2, ..D }),
     ]
 };
 

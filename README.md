@@ -1638,6 +1638,47 @@ The select fix (e4m3 padding selects through f32) was costing the inference GEMM
 
 **Open.** The serialised load/math phases are a ~40 % GEMM ceiling. Getting it needs loads in flight across the
 math *with* bounds masking deferred past the wait (a raw masked view read in cubecl-std, applied at the store), or
-a different loop structure (producer/consumer planes). For wave-level evidence of what a stalled wave waits on, an
-SQTT capture (`MESA_VK_TRACE=rgp`) read with a third-party tool such as OpenRGP was the plan; building that tool
-here was declined by the sandbox, so it has not been done.
+a different loop structure (producer/consumer planes). Part 2 below has the wave-level evidence (a GPU trace).
+
+#### Round 30, part 2: a GPU trace (SQTT) of the GEMM, and why the micro-timings disagreed
+
+Captured with `MESA_VK_TRACE=rgp MESA_VK_TRACE_PER_SUBMIT=1 RADV_THREAD_TRACE_BUFFER_SIZE=268435456` (Mesa 26.2,
+RADV; the capture lands in `/tmp`) on `fp8_conv_g2` (64→64 3×3, 128 px, batch 8, f16), and read with
+[OpenRGP](https://github.com/FireBurn/OpenRGP)'s CLI (built with `-DOPENRGP_GUI=OFF`; it needs `llvm-objdump` on the
+`PATH` for kernel identification; `openrgp kernels|cycles|dispatches|occupancy` and `export waves|dispatches|occupancy`).
+
+- **Residency is two waves per SIMD.** Every compute unit runs exactly two workgroups at a time (slots 0 and 1; the
+  next starts as one ends, no idle gap): the kernel uses 26.6 KB of the unit's 64 KB LDS, and 240 VGPRs. A wave
+  lives ~27 µs and has one other wave on its SIMD to overlap with. That is why load and math serialise (part 1),
+  and why round 24's "other waves already hide the load latency" was wrong.
+- **Instruction mix** (`openrgp cycles`, per-instruction cycles summed over the traced waves): `v_wmma` 27 %; integer
+  index arithmetic (`v_mul_lo/hi_u32`, adds, shifts, `v_sub`, `v_cndmask`, `v_cmp`, `v_bfe`, ...) ≈ 52 %; LDS 13 %;
+  `s_wait_loadcnt` 1.9 %; global loads 1.2 %. The im2col gather recomputes its coordinates with magic-number
+  divisions for every vector of every iteration; this is the "uniform K decode" AMD's RDNA4 conv PR removes.
+  `CUBECL_SPIRV_PRE=1` (partial redundancy elimination) cuts the static integer instructions by 12 % but the time
+  is unchanged (686 vs 687 µs), so the count is not the limit by itself.
+- **The shader clock under load is ~1.7 GHz**, not the 2677 MHz maximum the capture reports: the GEMM window is
+  1.156 M cycles, which is 680 µs at 1.7 GHz (profile mode and a synchronised wall clock say 680-718 µs).
+  Convert SQTT cycles with the real clock.
+- **Smaller tiles are mostly worse** (`CUBEK_PLANE_TILING=rows,stage_m,part_n,part_k` overrides): only a half-size k
+  stage (`part_k=2`, 12 KB) helped (64→64 3×3: 687 → 594 µs). The autotune set (`PLANE_TILING_VARIANTS`) now has
+  `k2`, `rows4_k2` and `n2x_k2`. Training step, 3 interleaved rounds of 400 iterations, warm tune databases:
+  v8n 28.5 → 27.9 ms, v11n 31.5 → 31.1 ms (f16; fp8 within 0.1-0.5 ms of f16 both before and after).
+
+**Why the micro-timings disagreed.**
+- `let _ = into_data_sync(x)` does **not** wait for the GPU: the read is lazy. Timing a loop of matmuls with it
+  measured the enqueue (4096³ in 30 µs, 4,000 TFLOP/s). Consuming the result, or `block_on(client.sync())`, is
+  the way (`gemm_probe.rs` shows the difference).
+- With `client.sync()`, the wall clock matches the kernel profiler within 10 %:
+
+  | shape (b8) | profile mode | wall, `client.sync()` |
+  |---|---|---|
+  | 64→64 3×3, 128 px | 680 µs | 718 |
+  | 128→128 3×3, 64 px | 611 | 646 |
+  | 256→128 1×1, 64 px | 187 | 163 |
+  | 64→128 1×1, 128 px | 229 | 248 |
+
+  The profiler's per-kernel sum for a training step (45 ms) exceeds the step's wall time (28.5 ms) because kernels
+  overlap their ramp-up and tail when run back to back.
+- The 52 TFLOP/s `wmma_rate` figure is a *loop-limited* peak (one dependent chain per wave), not the card's matrix
+  peak.
