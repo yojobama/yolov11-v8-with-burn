@@ -80,6 +80,18 @@ pub fn conv_forward_out_dtype<const N: usize>(
             "out_dtype_simple_sync_cmma",
             |(input, weight, options, out_dtype)| launch_out::<N>(input, weight, options, out_dtype),
         ));
+        // Burn's other convolution algorithms, on f16 copies of fp8 inputs (they compute in the input dtype, and the
+        // output must be `out_dtype`): what the f16 model tunes over, so the fp8 path is never worse for want of them
+        set = set
+            .with(Tunable::new("out_dtype_direct", |(input, weight, options, out_dtype)| {
+                via(input, weight, options, out_dtype, |i, w, o| crate::kernel::conv::conv_direct::<N>(i, w, None, o))
+            }))
+            .with(Tunable::new("out_dtype_im2col_1x1", |(input, weight, options, out_dtype)| {
+                via(input, weight, options, out_dtype, |i, w, o| crate::kernel::conv::conv_im2col_1x1::<N>(i, w, None, o))
+            }))
+            .with(Tunable::new("out_dtype_im2col_gather", |(input, weight, options, out_dtype)| {
+                via(input, weight, options, out_dtype, |i, w, o| crate::kernel::conv::conv_im2col::<N>(i, w, None, o))
+            }));
         for (name, hint) in crate::kernel::conv::PLANE_TILING_VARIANTS {
             set = set.with(Tunable::new(name, move |(input, weight, options, out_dtype)| {
                 cubek::matmul::multi_level::routines::with_plane_tiling(hint, || {
@@ -91,6 +103,18 @@ pub fn conv_forward_out_dtype<const N: usize>(
     });
     let out = TUNER.execute(&tune_id, &client, tunables, (input, weight, options, out_dtype));
     permute_nhwc_to_nchw(out)
+}
+
+/// `f` on `input` and `weight` cast to `out_dtype` (no copy when they already are).
+fn via<const N: usize>(
+    input: CubeTensor,
+    weight: CubeTensor,
+    options: ConvOptions<N>,
+    out_dtype: DType,
+    f: impl FnOnce(CubeTensor, CubeTensor, ConvOptions<N>) -> Result<CubeTensor, ConvSetupError>,
+) -> Result<CubeTensor, ConvSetupError> {
+    let to = |t: CubeTensor| if t.dtype == out_dtype { t } else { crate::kernel::cast(t, out_dtype) };
+    f(to(input), to(weight), options)
 }
 
 type Inputs<const N: usize> = (CubeTensor, CubeTensor, ConvOptions<N>, DType);

@@ -1469,3 +1469,51 @@ Tests:
 - `crates/yolo-kernels/tests/fp8_infer.rs`: the op against an f32 convolution + affine + SiLU of the same values,
   rounded to e4m3. 0.3 % of values are one e4m3 step off, from the f16 rounding in between.
 - GPU suite 79/79.
+
+### Round 28: why fp8 convolutions were not faster in the model; Burn's other kernels for fp8 inputs
+
+**Gate G2, per convolution.** `crates/yolo-kernels/tests/fp8_conv_g2.rs` (ignored; `G2_CONFIG`, `G2_SHAPE`) runs one
+shape per process the way the model does: the activation an NCHW view of an NHWC buffer, the weight an NCHW
+parameter. GPU times come from the kernel profiler. Batch 8:
+
+| conv, µs | Burn's f16 autotune | `conv_forward_out_dtype`, f16 in | same, e4m3 in | round 24 probe f16 | probe e4m3 |
+|---|---|---|---|---|---|
+| 64→64 3×3, 80 px | 308 | 311 | 299 | 473 | 627 |
+| 64→128 3×3 s2, 80 px | 149 | 243 | 115 | 163 | 180 |
+| 128→64 1×1, 80 px | 106 | 105 | 101 | 274 | 238 |
+
+- **These convolutions are not bandwidth-bound.**
+  - 64→64 3×3 at 80 px is 3.8 GFLOP on 6.5 MB of input, run at ~12 TFLOP/s.
+  - That is far from the matrix units (52 f16 / 103 e4m3 TFLOP/s) and from DRAM bandwidth, and the data fits in the
+    32 MB cache.
+  - Halving the bytes gains 3-5 % at the same tiling (more on the stride-2 convolution). The limit is the kernel's
+    efficiency (latency, occupancy), as round 22's clock profile suggested.
+- **Round 24's probe misled.** It ran the default tiling, 1.5-2.6× slower than the tuned kernels, and its 1.36×
+  compared best-of-variants on that slower baseline.
+- (Run to run, in-process autotune can pick different winners for one shape: out_f16 on 64→64 read 311 µs in one
+  process and 407 µs in another. Single-shape numbers carry that noise.)
+
+**Burn's other algorithms for fp8 inputs.** `conv_forward_out_dtype` (local burn-cubecl patch) now also offers
+the direct, im2col-gather and 1×1-im2col convolutions, run on f16 copies of e4m3 inputs. The f16 model tunes over
+these, so the fp8 path is never worse for lack of them. End to end, it changed little because the e4m3
+matrix-unit kernels already won nearly every layer:
+
+| forward, b8 640 px, 3 interleaved rounds | f16 | fp8 (round 27) | fp8, with the extra candidates |
+|---|---|---|---|
+| YOLOv8n | 10.2-10.4 ms | 8.5-8.6 ms | 8.6 ms |
+| YOLO11n | 10.3-10.5 ms | 8.7-9.4 ms | 8.6-9.0 ms |
+
+(A first try at this measurement ran while another application's GPU process was active: f16 read 11-21 ms. Timings
+need an otherwise idle GPU.)
+
+**Why fp8 values are computed in f32 rather than in packed f16** (RDNA has double-rate `v_pk_*` f16 math):
+- The f32 compute is only in the elementwise kernels: the BatchNorm-affine + SiLU kernel and fused chains. Per value
+  they read 2 bytes, do ~5 operations and write 1 byte, so they are bandwidth-bound, not ALU-bound.
+- The convolutions run on the e4m3 matrix units with f32 accumulation and use neither.
+- RDNA4's fp8 conversions convert to and from f32 (`v_cvt_*_fp8` with f32 operands, not yet confirmed in this GPU's
+  shader dump), so f16 would add a conversion each way.
+- BatchNorm's affine, SiLU's `exp` and reductions are safer in f32.
+- If the affine kernel ever turns ALU-bound in a profile, packed f16 there is a contained change.
+
+So fp8's value is in the bytes it removes from the bandwidth-bound kernels around the convolutions (BatchNorm,
+activations, gradients), which is where fp8 training (phase 3) should aim.

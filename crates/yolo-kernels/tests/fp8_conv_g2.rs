@@ -1,0 +1,68 @@
+// SPDX-License-Identifier: AGPL-3.0-or-later
+//! Why fp8 convolutions were not faster inside the model (README round 27): one convolution shape, run the way the
+//! model runs it, under one configuration per process (`G2_CONFIG`), for `CUBECL_DEBUG_OPTION=profile` to time.
+//! `G2_SHAPE=ci,co,k,s,hw` (batch 8). A measurement: `cargo test --release --test fp8_conv_g2 -- --ignored`.
+//!
+//! Configurations: `burn_f16` (Burn's autotuned convolution, what the f16 model uses), `out_f16` / `out_fp8`
+//! (`conv_forward_out_dtype` with f16 or e4m3 inputs, f16 output, what fp8 inference uses), `probe_f16` /
+//! `probe_fp8` (round 24's probe, NHWC inputs, default tiling).
+use burn::backend::ops::FloatTensorOps;
+use burn::tensor::{DType, TensorData, ops::ConvOptions};
+use burn_cubecl::{CubeBackend, CubeDevice, kernel::conv, tensor::CubeTensor};
+
+fn up(dev: &CubeDevice, v: Vec<f32>, shape: [usize; 4], dtype: DType) -> CubeTensor {
+    burn_cubecl::kernel::cast(CubeBackend::float_from_data(TensorData::new(v, shape), dev), dtype)
+}
+
+fn vals(n: usize, seed: u64, scale: f32) -> Vec<f32> {
+    let mut s = seed;
+    (0..n)
+        .map(|_| {
+            s = s.wrapping_mul(6364136223846793005).wrapping_add(1442695040888963407);
+            (((s >> 40) as f32 / (1u64 << 24) as f32) * 2.0 - 1.0) * scale
+        })
+        .collect()
+}
+
+#[test]
+#[ignore]
+fn g2() {
+    let cfg = std::env::var("G2_CONFIG").unwrap_or_else(|_| "out_fp8".into());
+    let shape: Vec<usize> =
+        std::env::var("G2_SHAPE").unwrap_or_else(|_| "64,64,3,1,80".into()).split(',').map(|v| v.parse().unwrap()).collect();
+    let (ci, co, k, s, hw) = (shape[0], shape[1], shape[2], shape[3], shape[4]);
+    let b = 8;
+    let dev = CubeDevice::vulkan(Default::default()).expect("vulkan device");
+    let opt = ConvOptions::new([s, s], [k / 2, k / 2], [1, 1], 1);
+    let dt = if cfg.ends_with("fp8") { DType::F8E4M3 } else { DType::F16 };
+    // as in the model: the activation is an NHWC buffer viewed as NCHW, the weight an NCHW parameter
+    let x_nhwc = up(&dev, vals(b * hw * hw * ci, 1, 2.0), [b, hw, hw, ci], dt);
+    let x = burn_cubecl::ops::permute_nhwc_to_nchw(x_nhwc.clone());
+    let w = up(&dev, vals(co * ci * k * k, 2, 4.0), [co, ci, k, k], dt);
+    let run = || -> CubeTensor {
+        match cfg.as_str() {
+            "burn_f16" => conv::conv_forward(x.clone(), w.clone(), None, opt.clone(), conv::ConvStrategy::Autotune).unwrap(),
+            "out_f16" | "out_fp8" => conv::conv_forward_out_dtype::<2>(x.clone(), w.clone(), opt.clone(), DType::F16),
+            "probe_f16" | "probe_fp8" => {
+                let w_nhwc = burn_cubecl::kernel::into_contiguous(burn_cubecl::ops::permute_nchw_to_nhwc(w.clone()));
+                let (xx, ww) = if dt == DType::F8E4M3 {
+                    // the probe reads e4m3 bytes from U8 tensors
+                    let re = |t: CubeTensor| CubeTensor { dtype: DType::U8, ..t };
+                    (re(x_nhwc.clone()), re(w_nhwc))
+                } else {
+                    (x_nhwc.clone(), w_nhwc)
+                };
+                conv::conv_forward_probe::<2>(xx, ww, opt.clone(), DType::F16, dt == DType::F8E4M3, false).unwrap()
+            }
+            other => panic!("unknown G2_CONFIG {other}"),
+        }
+    };
+    // tune / compile, then the timed launches (the profiler times each kernel)
+    for _ in 0..3 {
+        let _ = burn_cubecl::ops::into_data_sync(run());
+    }
+    for _ in 0..20 {
+        let _ = run();
+    }
+    let _ = burn_cubecl::ops::into_data_sync(run());
+}
