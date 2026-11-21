@@ -262,6 +262,13 @@ fn wgrad_autotune_mixed<const N: usize>(
             .with(Tunable::new("mixed_simple_sync_cmma", |(input, grad, shape, options)| {
                 wgrad_gemm_simple_sync(input, grad, shape, options, AcceleratedTileKind::Cmma)
             }))
+            // the split-K kernel on the fp8 input directly (widened while staged)
+            .with(Tunable::new("mixed_split_implicit_native", |(input, grad, shape, options): WgradInputs<N>| {
+                wgrad_split_implicit::<N>(input, grad, shape, options, PartialColumnOrder::ChannelsLast)
+            }))
+            .with(Tunable::new("mixed_split_implicit_spatial_last_native", |(input, grad, shape, options): WgradInputs<N>| {
+                wgrad_split_implicit::<N>(input, grad, shape, options, PartialColumnOrder::SpatialLast)
+            }))
             .with(Tunable::new("mixed_split_implicit", |(input, grad, shape, options): WgradInputs<N>| {
                 let d = grad.dtype;
                 wgrad_split_implicit::<N>(up(input, d), grad, shape, options, PartialColumnOrder::ChannelsLast)

@@ -1517,3 +1517,71 @@ need an otherwise idle GPU.)
 
 So fp8's value is in the bytes it removes from the bandwidth-bound kernels around the convolutions (BatchNorm,
 activations, gradients), which is where fp8 training (phase 3) should aim.
+
+### Round 29: fp8 training (phase 3a), and why it was slower than f16
+
+**What it is.** `YOLO_FP8=1` with `YOLO_AMP=1` (for `train` and `bench --train`) stores activations as e4m3 between
+ConvBlocks, while weights and gradients stay f16:
+- **ConvBlock.** A dense ConvBlock convolves its e4m3 input with its f16 weight (`yolo_kernels::conv_mixed`: the
+  e4m3 operand is widened to f16 while the GEMM stages it). Its fused BatchNorm + SiLU writes e4m3.
+- **Gradients.** The backward keeps them f16: the data gradient is Burn's (f16 × f16), and the weight gradient
+  reads the e4m3 activation (e4m3 × f16).
+- **f16 boundaries.** The first layer, depthwise convolutions, C2PSA and the head's final convolutions run in
+  f16. They are crossed with `yolo_kernels::storage_cast`, whose gradient stays f16; Burn's cast would give an e4m3
+  tensor an e4m3 gradient, which a scaled loss overflows.
+- **Validation.** While fp8 training is on, the fp8 inference path is off, because it caches converted weights by
+  parameter id. Validation during training runs in f16.
+- **Tests.** `fp8_mixed_conv.rs` checks the mixed convolutions against the direct f32 kernels. `fp8_train_ops.rs`
+  checks an autodiff graph with fusion on (`storage_cast`, add / max pool / cat on e4m3, `conv_mixed`, BatchNorm
+  writing e4m3, upsample): its gradients are f16 and match f32 to ~6e-4.
+
+**Bugs found on the way:**
+- **Weight gradient: NaN in every second output channel.** cubek's implicit-GEMM weight gradient takes the output
+  gradient as its lhs and the input as its rhs. Its dtype labels, layout correction, vector sizes and channel
+  alignment said the opposite. This only shows when the two dtypes differ.
+- **fp8 gradients from pooling and upsampling.** Max-pool and nearest-upsample backward gave the gradient the
+  *input's* dtype (burn-cubecl, and burn-ir for the fused graph). They now keep the gradient's dtype.
+
+**Why the first version was slower** (v8n +5-17 %, v11n +15-29 %; GPU utilisation ~70 % vs ~90 %):
+- **Not a CPU stall.** gdb stack samples of the steady state show every thread waiting on the GPU (fence waits,
+  readback); the high CPU % in `top` is spin-waiting.
+- **The kernel profile showed where the time went.** ~2.3 ms more kernel time per v8n step: matmuls +1.3 ms, and
+  ~63 extra standalone casts per step.
+- **The autotune database showed why.** The same named kernel with an e4m3 × f16 input was 17-29 % slower (median,
+  45 shapes) than with f16 × f16. The weight-gradient tuner therefore preferred "cast to f16, then the f16 split-K
+  kernel", which is where the extra casts came from.
+- **RADV's shader dump (`RADV_DEBUG=shaders`) showed the cause.**
+  - The mixed kernel had ~500 more instructions, including *narrowing* conversions (`v_cvt_pk_fp8_f32`) and 128
+    `v_minimummaximum` clamps.
+  - The im2col reader zeroes out-of-bounds (padding) elements with a select in the operand's dtype.
+    `PromoteMinifloat` (round 25) promoted that select like arithmetic: widen to f32, select, then a saturating
+    narrowing back to e4m3, and only then the widening for the f16 stage.
+- **Fix** (`vendor/cubecl-core/src/post_processing/promote.rs`). A select on bf16/e4m3/e5m2 now runs on the
+  same-width unsigned integers (reinterpreted, exact, no instructions). The mixed GEMM is now only the expected
+  widening longer (+108 instructions).
+  - This also affected every fp8 kernel with a select, including round 27's e4m3 × e4m3 inference GEMMs, so those
+    numbers include that overhead.
+  - The SPIR-V cache name gains a codegen version (`_lp2`), so stale kernels are not served.
+- **The split-K weight gradient** (cubek `split.rs`, burn-cubecl `split_implicit.rs`) now accepts an fp8 input next
+  to a half-precision output gradient. It runs on the e4m3 input directly and wins on 48 of 59 shapes.
+
+**After the fixes**, same-shape kernel times (profiler, steady state, batch 8): the mixed forward is within ±5 % of
+f16 at the same tiling, and the mixed split-K weight gradient is +4-5 %. Training step, 3 interleaved rounds of 500
+iterations, warm tune database, idle GPU:
+
+| train step, b8 640 px | AMP f16 | fp8 (phase 3a) |
+|---|---|---|
+| YOLOv8n | 28.4-28.5 ms | 28.5 ms |
+| YOLO11n | 31.4-31.5 ms | 31.9-32.3 ms |
+
+**Conclusion.**
+- The slowdown is gone, but fp8 activations do not make training faster here.
+- The GEMMs are latency-bound (round 28), so halving one operand's bytes saves nothing.
+- The BatchNorm apply kernel writing 1 byte instead of 2 measured the same (39.1 vs 39.2 ms over the profiled run).
+- v11n keeps ~2 % of extra casts at its f16 boundaries (depthwise, C2PSA).
+- Accuracy runs are not worth doing until a phase shows a speed gain.
+
+**A note on the tune database.** It is a Turso file (`~/.cache/cubecl/*.db`, with Turso's own `-tshm` WAL index).
+Editing it with the C sqlite library (a checkpoint, then deletes) left the `-tshm` pointing at WAL frames that no
+longer existed. CubeCL then opened the file read-only, silently: nothing new was saved, and every run re-tuned.
+Removing that `-tshm` (with an empty WAL) fixed it. Read copies of the file instead.

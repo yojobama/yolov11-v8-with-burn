@@ -907,7 +907,9 @@ impl<C: WgpuCompiler> ServerStorage for WgpuServer<C> {
 /// Local patch (burn-test): switches that change generated code without changing a kernel's id get their own SPIR-V
 /// cache, so a run with one setting is never served kernels compiled with another.
 fn local_codegen_suffix() -> String {
-    let mut suffix = String::new();
+    // bumped when a local patch changes the code generated for existing kernel ids (v2: minifloat selects on
+    // integers, `PromoteMinifloat`)
+    let mut suffix = String::from("_lp2");
     for (var, tag) in [
         ("CUBECL_WGPU_MIXED_DOT", "_nomixdot"),
         ("CUBECL_WGPU_DEVICE_CLOCK", "_noclock"),

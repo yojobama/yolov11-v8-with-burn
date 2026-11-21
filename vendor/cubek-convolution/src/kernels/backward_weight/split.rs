@@ -235,8 +235,18 @@ where
         half::f16::elem_type_native(),
         half::bf16::elem_type_native(),
     ];
-    if !supported.contains(&dtypes.lhs_global)
-        || !supported.contains(&dtypes.rhs_global)
+    // Local patch (burn-test): an fp8 operand is accepted next to a half-precision one (fp8 training: e4m3 input,
+    // f16 output gradient); cubek-matmul's `adjust_dtypes_with_tf32` stages it in the other's type
+    let fp8 = [
+        cubecl::ir::ElemType::Float(cubecl::ir::FloatKind::E4M3),
+        cubecl::ir::ElemType::Float(cubecl::ir::FloatKind::E5M2),
+    ];
+    let half = [half::f16::elem_type_native(), half::bf16::elem_type_native()];
+    let operand_ok = |t: cubecl::ir::ElemType, other: cubecl::ir::ElemType| {
+        supported.contains(&t) || (fp8.contains(&t) && half.contains(&other))
+    };
+    if !operand_ok(dtypes.lhs_global, dtypes.rhs_global)
+        || !operand_ok(dtypes.rhs_global, dtypes.lhs_global)
         || !supported.contains(&output_dtype)
     {
         return Err(ConvSetupError::Unknown);

@@ -26,9 +26,13 @@ pub(crate) fn wgrad_split_implicit<const N: usize>(
     if options.groups != 1 {
         return Err(ConvSetupError::Groups(options.groups));
     }
-    if ![input.dtype, out_grad.dtype]
-        .into_iter()
-        .all(|dtype| matches!(dtype, DType::F16 | DType::BF16 | DType::F32))
+    // Local patch (burn-test): or an fp8 input with a half-precision output gradient (fp8 training; cubek widens
+    // the fp8 operand while staging it)
+    let mixed_fp8 = matches!(input.dtype, DType::F8E4M3 | DType::F8E5M2) && matches!(out_grad.dtype, DType::F16 | DType::BF16);
+    if !mixed_fp8
+        && ![input.dtype, out_grad.dtype]
+            .into_iter()
+            .all(|dtype| matches!(dtype, DType::F16 | DType::BF16 | DType::F32))
     {
         return Err(ConvSetupError::Unknown);
     }

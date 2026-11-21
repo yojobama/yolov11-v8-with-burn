@@ -15,7 +15,7 @@ use alloc::vec::Vec;
 use cubecl_ir::{
     NamedRewrite, Scope,
     dialect::{
-        general::{CastOp, CopyOp, ReinterpretCastOp},
+        general::{CastOp, CopyOp, ReinterpretCastOp, SelectOp},
         local::DotMixAcc32Op,
     },
     interfaces::{MaterializableOp, side_effects::MemoryEffectsOp},
@@ -27,7 +27,8 @@ use cubecl_ir::{
 };
 use pliron::{opts::dce::SideEffects, r#type::TypeHandle};
 
-use crate::frontend::cast_value;
+use crate::frontend::{cast_value, reinterpret_value};
+use pliron::builtin::types::{IntegerType, Signedness};
 use crate::{self as cubecl, prelude::*};
 
 pub type PromoteMinifloatPass = MatchRewritePass<PromoteMinifloat>;
@@ -47,6 +48,29 @@ fn promoted(ctx: &Context, ty: TypeHandle) -> Option<TypeHandle> {
     }
     let vector = ty.deref(ctx).downcast_ref::<VectorType>().copied()?;
     is_minifloat(vector.inner).then(|| VectorType::get(ctx, Float32Type::get(ctx).into(), vector.vectorization).into())
+}
+
+/// `ty` (a minifloat scalar or a vector of one) as the unsigned integer of the same width: a select only moves bits,
+/// so it runs on those (exact and free) instead of round-tripping through f32, which on fp8 is a widening, the select
+/// and a saturating narrowing per element (the im2col readers' padding select in fp8 GEMMs cost 20-30 %).
+fn same_width_uint(ctx: &Context, ty: TypeHandle) -> Option<TypeHandle> {
+    let uint = |t: TypeHandle| -> Option<TypeHandle> {
+        let d = t.deref(ctx);
+        let bits = if d.is::<BFloat16Type>() {
+            16
+        } else if d.is::<Float8E4M3Type>() || d.is::<Float8E5M2Type>() {
+            8
+        } else {
+            return None;
+        };
+        drop(d);
+        Some(IntegerType::get(ctx, bits, Signedness::Unsigned).into())
+    };
+    if let Some(u) = uint(ty) {
+        return Some(u);
+    }
+    let vector = ty.deref(ctx).downcast_ref::<VectorType>().copied()?;
+    uint(vector.inner).map(|u| VectorType::get(ctx, u, vector.vectorization).into())
 }
 
 impl MatchRewrite for PromoteMinifloat {
@@ -73,18 +97,21 @@ impl MatchRewrite for PromoteMinifloat {
     }
 
     fn rewrite(&mut self, ctx: &mut Context, rewriter: &mut MatchRewriter, op: Ptr<Operation>) -> Result<()> {
+        // a select moves bits: on the same-width integers, reinterpreted (see `same_width_uint`)
+        let bits_only = op.is_op::<SelectOp>(ctx);
         let scope = Scope::from_context_and_inserter(ctx, rewriter);
+        let widen = |ty: TypeHandle| if bits_only { same_width_uint(scope.ctx(), ty) } else { promoted(scope.ctx(), ty) };
         let operands: Vec<Value> = op.deref(scope.ctx()).operands().collect();
         let operands: Vec<Value> = operands
             .into_iter()
-            .map(|v| match promoted(scope.ctx(), v.get_type(scope.ctx())) {
+            .map(|v| match widen(v.get_type(scope.ctx())) {
+                Some(wide) if bits_only => reinterpret_value(&scope, v, wide),
                 Some(wide) => cast_value(&scope, v, wide),
                 None => v,
             })
             .collect();
         let narrow_results: Vec<TypeHandle> = op.deref(scope.ctx()).results().map(|r| r.get_type(scope.ctx())).collect();
-        let wide_results: Vec<TypeHandle> =
-            narrow_results.iter().map(|&t| promoted(scope.ctx(), t).unwrap_or(t)).collect();
+        let wide_results: Vec<TypeHandle> = narrow_results.iter().map(|&t| widen(t).unwrap_or(t)).collect();
         let attributes = op.deref(scope.ctx()).attributes.clone();
         let new_op = {
             let ctx = scope.ctx_mut();
@@ -100,7 +127,13 @@ impl MatchRewrite for PromoteMinifloat {
         let results: Vec<Value> = (0..narrow_results.len())
             .map(|i| {
                 let value = new_op.deref(scope.ctx()).get_result(i);
-                if wide_results[i] == narrow_results[i] { value } else { cast_value(&scope, value, narrow_results[i]) }
+                if wide_results[i] == narrow_results[i] {
+                    value
+                } else if bits_only {
+                    reinterpret_value(&scope, value, narrow_results[i])
+                } else {
+                    cast_value(&scope, value, narrow_results[i])
+                }
             })
             .collect();
         rewriter.replace_operation_with_values(ctx, op, results);

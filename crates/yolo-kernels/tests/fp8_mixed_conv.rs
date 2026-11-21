@@ -59,6 +59,12 @@ fn e4m3_activation_with_f16_weight_and_gradient() {
         let e = rel(&to_vec(y), &y_ref);
         assert!(e < 2e-3, "{ci}->{co} {k}x{k} s{s}: forward rel error {e}");
 
+        // the split-K kernel directly (no fallback)
+        let dw = burn_cubecl::kernel::conv::conv_weight_backward_split(x8.clone(), g16.clone(), ws.into(), opt.clone())
+            .unwrap_or_else(|e| panic!("{ci}->{co} {k}x{k} s{s}: split weight gradient rejected: {e:?}"));
+        assert_eq!(dw.dtype, DType::F16);
+        let e = rel(&to_vec(dw), &dw_ref);
+        assert!(e < 2e-3, "{ci}->{co} {k}x{k} s{s} split: weight gradient rel error {e}");
         // the implicit GEMM directly, then whatever the autotuner picks (what the training op calls)
         for (name, strategy) in [("implicit", ConvStrategy::ImplicitGemm), ("autotune", ConvStrategy::Autotune)] {
             let dw = conv_weight_backward(x8.clone(), g16.clone(), ws.into(), opt.clone(), strategy)
