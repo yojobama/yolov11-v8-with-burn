@@ -102,12 +102,61 @@ impl Layout for Im2colLayout {
     type SourceCoordinates = NhwcCoords;
 
     fn to_source_pos(&self, pos: Self::Coordinates) -> NhwcCoords {
+        // DIAGNOSTIC ablation (`CUBEK_NO_DECODE=1`): no coordinate decode, a few bit operations instead. Wrong data;
+        // valid only for a 2-D forward problem on a 128 x 128 input with 64 channels (times the rest of the GEMM).
+        if comptime!(std::env::var("CUBEK_NO_DECODE").is_ok_and(|v| v == "1")) {
+            let (_, view_m, view_k) = pos;
+            let mut cheap = Sequence::<i32>::new();
+            cheap.push(((view_m >> 7) & 127) as i32);
+            cheap.push((view_m & 127) as i32);
+            NhwcCoords { batch: 0, spatial: cheap, channel: view_k & 63 }
+        } else {
+            self.to_source_pos_full(pos)
+        }
+    }
+
+    fn shape(&self) -> Self::Coordinates {
+        (1, self.rows, self.cols)
+    }
+
+    fn to_source_pos_checked(&self, pos: Self::Coordinates) -> (NhwcCoords, bool) {
+        (self.to_source_pos(pos), self.is_in_bounds(pos))
+    }
+
+    fn is_in_bounds(&self, pos: Self::Coordinates) -> bool {
+        let (_, view_m, view_k) = pos;
+        // Shouldn't be relied on because it doesn't check spatial
+        let m_in_bounds = !self.config.check_row_bounds || view_m < self.rows;
+        let k_in_bounds = !self.config.check_col_bounds || view_k < self.cols;
+        m_in_bounds && k_in_bounds && self.stride_is_valid(pos)
+    }
+}
+
+#[cube]
+impl Im2colLayout {
+    /// The full coordinate decode of [`Layout::to_source_pos`].
+    fn to_source_pos_full(&self, pos: BatchedCoords) -> NhwcCoords {
         let params = self.params.comptime();
         let (_, view_m, view_k) = pos;
 
-        let (batch, out_offs) = div_mod_seq(view_m, &self.shape_out);
+        // DIAGNOSTIC ablations: `CUBEK_NO_DECODE=m` skips the m decode (bit operations instead), `=k` skips the k decode
+        // (wrong data; shapes as above)
+        let skip_m = comptime!(std::env::var("CUBEK_NO_DECODE").is_ok_and(|v| v == "m"));
+        let skip_k = comptime!(std::env::var("CUBEK_NO_DECODE").is_ok_and(|v| v == "k"));
+        let (batch, out_offs) = if comptime!(skip_m) {
+            let mut o = Sequence::<u32>::new();
+            o.push((view_m >> 7) & 127);
+            o.push(view_m & 127);
+            (0u32, o)
+        } else {
+            div_mod_seq(view_m, &self.shape_out)
+        };
 
-        let (mut rem, channel) = self.padded_channels.div_mod(view_k);
+        let (mut rem, channel) = if comptime!(skip_k) {
+            ((view_k >> 6) % 9, view_k & 63)
+        } else {
+            self.padded_channels.div_mod(view_k)
+        };
 
         let spatial_dims = params.dimensionality.num_dims();
         let mut in_pos = Sequence::<i32>::new();
@@ -142,22 +191,6 @@ impl Layout for Im2colLayout {
             spatial: in_pos,
             channel,
         }
-    }
-
-    fn shape(&self) -> Self::Coordinates {
-        (1, self.rows, self.cols)
-    }
-
-    fn to_source_pos_checked(&self, pos: Self::Coordinates) -> (NhwcCoords, bool) {
-        (self.to_source_pos(pos), self.is_in_bounds(pos))
-    }
-
-    fn is_in_bounds(&self, pos: Self::Coordinates) -> bool {
-        let (_, view_m, view_k) = pos;
-        // Shouldn't be relied on because it doesn't check spatial
-        let m_in_bounds = !self.config.check_row_bounds || view_m < self.rows;
-        let k_in_bounds = !self.config.check_col_bounds || view_k < self.cols;
-        m_in_bounds && k_in_bounds && self.stride_is_valid(pos)
     }
 }
 

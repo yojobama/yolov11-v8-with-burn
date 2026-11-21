@@ -117,7 +117,11 @@ pub fn launch_backwards_weight<const N: usize>(
         return Err(ConvSetupError::Groups(options.groups));
     }
 
-    let out_dtype = out_grad.dtype;
+    // Local patch (burn-test): the weight gradient of an fp8 (e5m2) output gradient is f16
+    let out_dtype = match out_grad.dtype {
+        burn_backend::DType::F8E5M2 | burn_backend::DType::F8E4M3 => burn_backend::DType::F16,
+        other => other,
+    };
 
     let weight_grad = empty_device_dtype(
         input.client.clone(),

@@ -921,6 +921,9 @@ fn local_codegen_suffix() -> String {
     if std::env::var("CUBEK_CLOCK_PROFILE").is_ok_and(|v| v != "0") {
         suffix.push_str("_clkprof");
     }
+    if let Ok(v) = std::env::var("CUBEK_NO_DECODE") {
+        suffix.push_str(&format!("_nodecode{v}"));
+    }
     for (var, tag) in [("CUBEK_SKIP_LOAD", "_noload"), ("CUBEK_SKIP_MMA", "_nomma")] {
         if std::env::var(var).is_ok_and(|v| v != "0") {
             suffix.push_str(tag);

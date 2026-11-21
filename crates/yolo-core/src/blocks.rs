@@ -148,7 +148,7 @@ impl ConvBlock {
                 return self.forward_fp8_train(x);
             }
             let y = if x.dtype() == self.conv.weight.dtype() { self.conv.forward(x) } else { self.half_conv(x) };
-            return self.fused_train(y, false);
+            return self.fused_train(y, false, None);
         }
         let y = self.conv.forward(x);
         let y = self.bn.forward(y);
@@ -188,12 +188,19 @@ impl ConvBlock {
         if !is_fp8(&x) {
             // the first layer (the f16 image): Burn's convolution, the BatchNorm writing e4m3
             let y = if x.dtype() == self.conv.weight.dtype() { self.conv.forward(x) } else { self.half_conv(x) };
-            return self.fused_train(y, true);
+            return self.fused_train(y, true, None);
         }
         let PaddingConfig2d::Explicit(pt, pl, pb, pr) = &self.conv.padding else { panic!("ConvBlock uses explicit padding") };
         assert!(pt == pb && pl == pr && pt == pl && self.conv.stride[0] == self.conv.stride[1], "square ConvBlock");
+        // e4m3 x e4m3 matrix units (2x the f16 rate, half the shared memory): the weight is stored as e4m3 scaled per output
+        // channel by a power of two and the BatchNorm undoes the scale (`YOLO_FP8_CONV=0`: the mixed e4m3 x f16 path)
+        static FP8_CONV: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
+        if *FP8_CONV.get_or_init(|| std::env::var("YOLO_FP8_CONV").map(|v| v != "0").unwrap_or(true)) {
+            let (y, scale) = yolo_kernels::conv_fp8(x, self.conv.weight.val(), self.conv.stride[0], *pt);
+            return self.fused_train(y, true, Some(scale));
+        }
         let y = yolo_kernels::conv_mixed(x, self.conv.weight.val(), self.conv.stride[0], *pt);
-        self.fused_train(y, true)
+        self.fused_train(y, true, None)
     }
 
     fn fp8_conv(&self, fp8_in: bool) -> Fp8Conv {
@@ -253,7 +260,7 @@ impl ConvBlock {
 
     /// Training-mode BatchNorm (+ SiLU) in fused kernels, including the running-statistics update of
     /// `BatchNorm::forward`. The output keeps the dtype of `y`, or is e4m3 (`out_fp8`).
-    fn fused_train(&self, y: Tensor<4>, out_fp8: bool) -> Tensor<4> {
+    fn fused_train(&self, y: Tensor<4>, out_fp8: bool, wscale: Option<Tensor<1>>) -> Tensor<4> {
         let bn = &self.bn;
         let device = y.device();
         let (out, _stats, running_mean, running_var) = yolo_kernels::batch_norm_act_train(
@@ -266,6 +273,7 @@ impl ConvBlock {
             bn.momentum as f32,
             self.act,
             out_fp8,
+            wscale,
         );
         bn.running_mean.update(running_mean.detach());
         bn.running_var.update(running_var.detach());

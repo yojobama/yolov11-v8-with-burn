@@ -29,6 +29,10 @@ pub fn dgrad_autotune<const N: usize>(
     input_shape: Shape,
     options: ConvOptions<N>,
 ) -> CubeTensor {
+    // Local patch (burn-test): fp8 training's e5m2 output gradient with an e4m3 weight (or any dtype mismatch)
+    if out_grad.dtype != weights.dtype {
+        return dgrad_autotune_mixed::<N>(out_grad, weights, input_shape, options);
+    }
     let client = out_grad.client.clone();
 
     static TUNER: LocalTuner<CubeAutotuneKey, CubeTuneId> = local_tuner!();
@@ -233,6 +237,64 @@ pub fn dgrad_autotune<const N: usize>(
         tunables,
         (out_grad, weights, input_shape, options),
     )
+}
+
+type DgradInputs<const N: usize> = (CubeTensor, CubeTensor, Shape, ConvOptions<N>);
+
+/// Local patch (burn-test): the data gradient of an `out_grad` whose dtype differs from the weight's (fp8 training:
+/// e5m2 gradient, e4m3 weight; the input gradient is f16), with its own tuner (the key holds only the gradient's
+/// dtype): the implicit GEMM on the fp8 operands directly (e5m2 x e4m3 matrix units; stride 1) under the selector's
+/// tiling and the plane tilings, and the usual candidates on f16 copies of both operands.
+fn dgrad_autotune_mixed<const N: usize>(
+    out_grad: CubeTensor,
+    weights: CubeTensor,
+    input_shape: Shape,
+    options: ConvOptions<N>,
+) -> CubeTensor {
+    let client = out_grad.client.clone();
+    static TUNER: LocalTuner<CubeAutotuneKey, CubeTuneId> = local_tuner!("mixed");
+    let tune_id = CubeTuneId::new(&out_grad.client, &out_grad.device);
+    let tunables = TUNER.init(&tune_id, || {
+        // both operands as f16 (no copy when they already are)
+        fn halves(g: CubeTensor, w: CubeTensor) -> (CubeTensor, CubeTensor) {
+            let f16 = burn_backend::DType::F16;
+            let to = |t: CubeTensor| if t.dtype == f16 { t } else { crate::kernel::cast(t, f16) };
+            (to(g), to(w))
+        }
+        let mut set = TunableSet::new(create_key::<N>, create_dgrad_input::<N>)
+            .with(Tunable::new("mixed_simple_sync_cmma", |(g, w, shape, options): DgradInputs<N>| {
+                dgrad_gemm_simple_sync(g, w, shape, options, AcceleratedTileKind::Cmma)
+            }))
+            .with(Tunable::new("mixed_f16_simple_sync_cmma", |(g, w, shape, options): DgradInputs<N>| {
+                let (g, w) = halves(g, w);
+                dgrad_gemm_simple_sync(g, w, shape, options, AcceleratedTileKind::Cmma)
+            }))
+            .with(Tunable::new("mixed_f16_stride_phases", |(g, w, shape, options): DgradInputs<N>| {
+                let (g, w) = halves(g, w);
+                dgrad_stride_phases::<N>(g, w, shape, options)
+            }))
+            .with(Tunable::new("mixed_f16_im2col_1x1", |(g, w, shape, options): DgradInputs<N>| {
+                let (g, w) = halves(g, w);
+                dgrad_im2col_1x1::<N>(g, w, shape, options)
+            }))
+            .with(Tunable::new("mixed_f16_im2col_gather", |(g, w, shape, options): DgradInputs<N>| {
+                let (g, w) = halves(g, w);
+                dgrad_im2col::<N>(g, w, shape, options)
+            }))
+            .with(Tunable::new("mixed_f16_fallback", |(g, w, shape, options): DgradInputs<N>| {
+                let (g, w) = halves(g, w);
+                conv_data_backward_fallback::<N>(g, w, shape, options)
+            }));
+        for (name, hint) in crate::kernel::conv::PLANE_TILING_VARIANTS {
+            set = set.with(Tunable::new(name, move |(a, b, c, d)| {
+                cubek::matmul::multi_level::routines::with_plane_tiling(hint, || {
+                    dgrad_gemm_simple_sync(a, b, c, d, AcceleratedTileKind::Cmma)
+                })
+            }));
+        }
+        set
+    });
+    TUNER.execute(&tune_id, &client, tunables, (out_grad, weights, input_shape, options))
 }
 
 pub fn create_dgrad_input<const N: usize>(

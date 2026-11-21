@@ -251,18 +251,24 @@ fn wgrad_autotune_mixed<const N: usize>(
     options: ConvOptions<N>,
 ) -> CubeTensor {
     let client = input.client.clone();
+    // the key holds only the input's dtype: an fp8 gradient (e5m2, fp8 training's backward) has its own tuner
     static TUNER: LocalTuner<CubeAutotuneKey, CubeTuneId> = local_tuner!("mixed");
+    static TUNER_FP8_GRAD: LocalTuner<CubeAutotuneKey, CubeTuneId> = local_tuner!("mixed_fp8_grad");
+    let fp8_grad = matches!(out_grad.dtype, burn_backend::DType::F8E4M3 | burn_backend::DType::F8E5M2);
+    let tuner = if fp8_grad { &TUNER_FP8_GRAD } else { &TUNER };
     let tune_id = CubeTuneId::new(&input.client, &input.device);
-    let tunables = TUNER.init(&tune_id, || {
-        // `input` cast to the output gradient's dtype
-        fn up(input: CubeTensor, dtype: burn_backend::DType) -> CubeTensor {
-            crate::kernel::cast(input, dtype)
+    let tunables = tuner.init(&tune_id, || {
+        // both operands as f16 (no copy when they already are): for the candidates that need one dtype
+        fn halves(input: CubeTensor, grad: CubeTensor) -> (CubeTensor, CubeTensor) {
+            let f16 = burn_backend::DType::F16;
+            let to = |t: CubeTensor| if t.dtype == f16 { t } else { crate::kernel::cast(t, f16) };
+            (to(input), to(grad))
         }
         let mut set = TunableSet::new(create_key::<N>, create_wgrad_input::<N>)
-            .with(Tunable::new("mixed_simple_sync_cmma", |(input, grad, shape, options)| {
+            .with(Tunable::new("mixed_simple_sync_cmma", |(input, grad, shape, options): WgradInputs<N>| {
                 wgrad_gemm_simple_sync(input, grad, shape, options, AcceleratedTileKind::Cmma)
             }))
-            // the split-K kernel on the fp8 input directly (widened while staged)
+            // the split-K kernel on the fp8 input directly (widened while staged, or fp8 x fp8)
             .with(Tunable::new("mixed_split_implicit_native", |(input, grad, shape, options): WgradInputs<N>| {
                 wgrad_split_implicit::<N>(input, grad, shape, options, PartialColumnOrder::ChannelsLast)
             }))
@@ -270,28 +276,28 @@ fn wgrad_autotune_mixed<const N: usize>(
                 wgrad_split_implicit::<N>(input, grad, shape, options, PartialColumnOrder::SpatialLast)
             }))
             .with(Tunable::new("mixed_split_implicit", |(input, grad, shape, options): WgradInputs<N>| {
-                let d = grad.dtype;
-                wgrad_split_implicit::<N>(up(input, d), grad, shape, options, PartialColumnOrder::ChannelsLast)
+                let (input, grad) = halves(input, grad);
+                wgrad_split_implicit::<N>(input, grad, shape, options, PartialColumnOrder::ChannelsLast)
             }))
             .with(Tunable::new("mixed_split_implicit_spatial_last", |(input, grad, shape, options): WgradInputs<N>| {
-                let d = grad.dtype;
-                wgrad_split_implicit::<N>(up(input, d), grad, shape, options, PartialColumnOrder::SpatialLast)
+                let (input, grad) = halves(input, grad);
+                wgrad_split_implicit::<N>(input, grad, shape, options, PartialColumnOrder::SpatialLast)
             }))
             .with(Tunable::new("mixed_im2col_1x1_split", |(input, grad, shape, options): WgradInputs<N>| {
-                let d = grad.dtype;
-                wgrad_im2col_1x1_split::<N>(up(input, d), grad, shape, options)
+                let (input, grad) = halves(input, grad);
+                wgrad_im2col_1x1_split::<N>(input, grad, shape, options)
             }))
             .with(Tunable::new("mixed_im2col_1x1", |(input, grad, shape, options): WgradInputs<N>| {
-                let d = grad.dtype;
-                wgrad_im2col_1x1::<N>(up(input, d), grad, shape, options)
+                let (input, grad) = halves(input, grad);
+                wgrad_im2col_1x1::<N>(input, grad, shape, options)
             }))
             .with(Tunable::new("mixed_im2col_gather", |(input, grad, shape, options): WgradInputs<N>| {
-                let d = grad.dtype;
-                wgrad_im2col::<N>(up(input, d), grad, shape, options)
+                let (input, grad) = halves(input, grad);
+                wgrad_im2col::<N>(input, grad, shape, options)
             }))
             .with(Tunable::new("mixed_fallback", |(input, grad, shape, options): WgradInputs<N>| {
-                let d = grad.dtype;
-                conv_weight_backward_fallback::<N>(up(input, d), grad, shape, options)
+                let (input, grad) = halves(input, grad);
+                conv_weight_backward_fallback::<N>(input, grad, shape, options)
             }));
         for (name, hint) in crate::kernel::conv::PLANE_TILING_VARIANTS {
             set = set.with(Tunable::new(name, move |(a, b, c, d)| {
@@ -302,7 +308,7 @@ fn wgrad_autotune_mixed<const N: usize>(
         }
         set
     });
-    TUNER.execute(&tune_id, &client, tunables, (input, out_grad, weight_shape, options))
+    tuner.execute(&tune_id, &client, tunables, (input, out_grad, weight_shape, options))
 }
 
 pub fn create_wgrad_input<const N: usize>(

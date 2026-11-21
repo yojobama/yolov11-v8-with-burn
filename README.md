@@ -1682,3 +1682,56 @@ RADV; the capture lands in `/tmp`) on `fp8_conv_g2` (64→64 3×3, 128 px, batch
   overlap their ramp-up and tail when run back to back.
 - The 52 TFLOP/s `wmma_rate` figure is a *loop-limited* peak (one dependent chain per wave), not the card's matrix
   peak.
+
+### Round 31: fp8 training with an e4m3 forward GEMM and e5m2 gradients (paused)
+
+**Status: paused by the user; opt-in (`YOLO_FP8=1` with `YOLO_AMP=1`), inference (`YOLO_FP8=1` without it) is untouched.**
+Training measurements below were taken while the GPU clock was dropping to ~1.5 GHz on some runs, so treat the step
+times as indicative.
+
+**Kernel level** (`fp8_conv_g2`, profile mode, µs, batch 8; the tuned kernels in one process each):
+
+| GEMM | f16 | fp8 | change |
+|---|---|---|---|
+| forward, e4m3 × e4m3 → f16 (64→64 3×3 128 px / 128→128 3×3 64 px / 256→128 1×1 / 64→128 1×1) | 672 / 482 / 166 / 211 | 464 / 322 / 108 / 153 | -31 … -36 % |
+| data gradient, e5m2 gradient × e4m3 weight → f16 | 692 / 717 / 216 / 346 | 496 / 509 / 128 / 252 | -28 … -41 % |
+| weight gradient, e4m3 activation × e5m2 gradient → f16 (split-K) | 1075 / 703 / 150 / 317 | 1035 / 639 / 138 / 307 | -4 … -9 % |
+
+The mixed e4m3 × f16 kernel of round 29 gets none of it (it widens to f16 in shared memory, so it keeps f16's LDS use
+and matrix rate); a one-byte stage with widening on fragment load does not work (`cmma::load` does not convert).
+
+**What is implemented:**
+- `yolo_kernels::conv_fp8` (autodiff op): the weight is stored as e4m3, scaled per output channel by a power of two
+  (`fp8_weight_prep`: one kernel, writes the NHWC order the convolutions read); the forward is the e4m3 × e4m3 GEMM
+  with an f16 output `y = scale[co] * conv(x, w)`.
+- `batch_norm_act_train(..., wscale)`: the BatchNorm after it is exact for the scaled output. The stats kernels store
+  `var + eps * (scale² - 1)` (so every later kernel's `var + eps` is the true one) and convert the running statistics
+  back (test: `fp8_forward_convolution_matches_f32`, running variance within 1 %).
+- Gradients: the BN backward writes the gradient of the convolution output as e5m2 (`dx_fp8`, `YOLO_FP8_GRAD=0` keeps
+  f16); `conv_fp8_backward` runs the data gradient on e5m2 × e4m3 and the weight gradient on e4m3 × e5m2, then
+  rescales the weight gradient by the channel scale (`scale_rows`, one kernel). Gradients of x and w match f32
+  within ~6 % (2-bit mantissa); with f16 gradients 2-3 %.
+- burn-cubecl: mixed / fp8 data-gradient tuner (`dgrad_autotune_mixed`) and an fp8-gradient weight-gradient tuner
+  (separate tuners: the key holds one dtype only); both write an f16 gradient for an fp8 output gradient.
+  `YOLO_FP8_CONV=0` falls back to round 29's mixed convolution.
+
+**Training step** (b8, 640 px, interleaved rounds, warm databases, before the clock problem):
+
+| | f16 AMP | fp8, f16 gradients | fp8, e5m2 gradients |
+|---|---|---|---|
+| YOLOv8n | 28.0 ms | 27.6-27.7 | **26.3-26.5 (-6 %)** |
+| YOLOv11n | 31.0-31.6 ms | 34.0-34.8 | 33.0-33.7 (+6 %) |
+
+v8n is GPU-bound (96 % busy either way) and gains; v11n is not: its GPU busy time falls from 93 % to 85 % with fp8
+(more small kernels, ~180 more launches per step: prep, rescale, casts for stride-2 data gradients), so the CPU
+enqueue side limits it. Not yet done: fold the weight prep into the optimiser's weight write, a stride-2 data-gradient
+path on fp8, accuracy runs (40 epochs, vs f16 AMP).
+
+**Task A (gather-index hoisting), measured but not implemented.** `CUBEK_NO_DECODE=1|m|k` (diagnostic, wrong data)
+replaces the im2col coordinate decode: 64→64 3×3 at 128 px: 680 µs normal, 549 none (-19 %), 608 without the
+`m` decode (-10 %, loop-invariant output-pixel decode), 659 without the `k` decode (-3 %). Hoisting the `m` decode
+needs per-task state that survives the k loop (the layouts are stateless functions), which the loaders do not offer.
+
+**The GPU clock.** The shader clock varies (1.5 to 2.7 GHz) with load and power state; compare only interleaved runs
+and check the clock first.
+

@@ -37,6 +37,7 @@ fn g2() {
     let dev = CubeDevice::vulkan(Default::default()).expect("vulkan device");
     let opt = ConvOptions::new([s, s], [k / 2, k / 2], [1, 1], 1);
     let dt = if cfg.ends_with("fp8") || cfg.ends_with("mixed") || cfg == "out_mixed_to8" { DType::F8E4M3 } else { DType::F16 };
+    // for `bw_wgrad_fp8` the activation is e4m3 (`dt`); `bw_dgrad_*` builds its own operands
     // as in the model: the activation is an NHWC buffer viewed as NCHW, the weight an NCHW parameter
     let x_nhwc = up(&dev, vals(b * hw * hw * ci, 1, 2.0), [b, hw, hw, ci], dt);
     let x = burn_cubecl::ops::permute_nhwc_to_nchw(x_nhwc.clone());
@@ -58,10 +59,28 @@ fn g2() {
                 };
                 conv::conv_forward_probe::<2>(xx, ww, opt.clone(), DType::F16, dt == DType::F8E4M3, false).unwrap()
             }
+            // backward GEMMs through the autotuner: `bw_dgrad_f16` (f16 gradient and weight), `bw_dgrad_fp8` (e5m2 gradient,
+            // e4m3 weight), `bw_wgrad_f16`, `bw_wgrad_fp8` (e4m3 activation, e5m2 gradient)
+            "bw_dgrad_f16" | "bw_dgrad_fp8" => {
+                let ho = (hw + 2 * (k / 2) - k) / s + 1;
+                let (gdt, wdt) = if cfg.ends_with("fp8") { (DType::F8E5M2, DType::F8E4M3) } else { (DType::F16, DType::F16) };
+                let g = up(&dev, vals(b * co * ho * ho, 3, 1.0), [b, co, ho, ho], gdt);
+                let w = up(&dev, vals(co * ci * k * k, 2, 4.0), [co, ci, k, k], wdt);
+                conv::conv_data_backward::<2>(g, w, [b, ci, hw, hw].into(), opt.clone(), conv::ConvStrategy::Autotune).unwrap()
+            }
+            "bw_wgrad_f16" | "bw_wgrad_fp8" => {
+                let ho = (hw + 2 * (k / 2) - k) / s + 1;
+                let gdt = if cfg.ends_with("fp8") { DType::F8E5M2 } else { DType::F16 };
+                let g = up(&dev, vals(b * co * ho * ho, 3, 1.0), [b, co, ho, ho], gdt);
+                conv::conv_weight_backward::<2>(x.clone(), g, [co, ci, k, k].into(), opt.clone(), conv::ConvStrategy::Autotune).unwrap()
+            }
             "wgrad_f16" | "wgrad_mixed" => {
                 let ho = (hw + 2 * (k / 2) - k) / s + 1;
-                let g = up(&dev, vals(b * co * ho * ho, 3, 1.0), [b, co, ho, ho], DType::F16);
-                conv::conv_weight_backward_split::<2>(x.clone(), g, [co, ci, k, k].into(), opt.clone()).unwrap()
+                // G2_GRAD=e5m2: the gradient is e5m2 (fp8 training), else f16
+                let gdt = if std::env::var("G2_GRAD").is_ok_and(|v| v == "e5m2") { DType::F8E5M2 } else { DType::F16 };
+                let g = up(&dev, vals(b * co * ho * ho, 3, 1.0), [b, co, ho, ho], gdt);
+                conv::conv_weight_backward_split::<2>(x.clone(), g, [co, ci, k, k].into(), opt.clone())
+                    .unwrap_or_else(|e| panic!("split-K weight gradient rejected: {e:?}"))
             }
             other => panic!("unknown G2_CONFIG {other}"),
         }

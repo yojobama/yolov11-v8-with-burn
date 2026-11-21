@@ -33,14 +33,15 @@ fn rel(got: &[f32], want: &[f32]) -> f64 {
 }
 
 struct Grads {
+    running: (Vec<f32>, Vec<f32>),
     x: (DType, Vec<f32>),
     w: (DType, Vec<f32>),
     gamma: Vec<f32>,
     beta: Vec<f32>,
 }
 
-/// The graph, in fp8 (`fp8`) or in f32.
-fn run(dev: &Device, fp8: bool, k: usize, s: usize) -> Grads {
+/// The graph, in fp8 (`fp8`) or in f32; with `conv8` the convolution is the e4m3 x e4m3 one with a scaled e4m3 weight.
+fn run(dev: &Device, fp8: bool, conv8: bool, k: usize, s: usize) -> Grads {
     let (b, ci, co, hw) = (2, 16, 24, 12);
     let p = k / 2;
     let xv: Vec<f32> = host(b * ci * hw * hw, 1, 3.0).into_iter().map(|v| e4m3::from_f32(v).to_f32()).collect();
@@ -62,12 +63,17 @@ fn run(dev: &Device, fp8: bool, k: usize, s: usize) -> Grads {
         assert_eq!(a.dtype(), DType::F8E4M3);
     }
     let c = Tensor::cat(vec![a.clone() + a.clone(), pool.forward(a)], 1);
-    let y = if fp8 {
+    let mut wscale = None;
+    let y = if fp8 && conv8 {
+        let (y, scale) = yolo_kernels::conv_fp8(c, w.clone(), s, p);
+        wscale = Some(scale);
+        y
+    } else if fp8 {
         yolo_kernels::conv_mixed(c, w.clone(), s, p)
     } else {
         burn::tensor::module::conv2d(c, w.clone(), None, burn::tensor::ops::ConvOptions::new([s, s], [p, p], [1, 1], 1))
     };
-    let (z, _, _, _) = yolo_kernels::batch_norm_act_train(y, gamma.clone(), beta.clone(), rm, rv, 1e-3, 0.03, true, fp8);
+    let (z, _, new_rm, new_rv) = yolo_kernels::batch_norm_act_train(y, gamma.clone(), beta.clone(), rm, rv, 1e-3, 0.1, true, fp8, wscale);
     if fp8 {
         assert_eq!(z.dtype(), DType::F8E4M3, "BatchNorm output stored as e4m3");
     }
@@ -79,6 +85,7 @@ fn run(dev: &Device, fp8: bool, k: usize, s: usize) -> Grads {
     let gx = x.grad(&g).expect("x gradient");
     let gw = w.grad(&g).expect("w gradient");
     Grads {
+        running: (vals(new_rm), vals(new_rv)),
         x: (gx.dtype(), vals(gx)),
         w: (gw.dtype(), vals(gw)),
         gamma: vals(gamma.grad(&g).unwrap()),
@@ -90,8 +97,8 @@ fn run(dev: &Device, fp8: bool, k: usize, s: usize) -> Grads {
 fn fp8_storage_through_autodiff_keeps_f16_gradients() {
     let dev = Device::vulkan(Default::default()).autodiff();
     for (k, s) in [(3, 1), (3, 2), (1, 1)] {
-        let f = run(&dev, true, k, s);
-        let r = run(&dev, false, k, s);
+        let f = run(&dev, true, false, k, s);
+        let r = run(&dev, false, false, k, s);
         assert_eq!(f.x.0, DType::F16, "{k}x{k} s{s}: input gradient dtype");
         assert_eq!(f.w.0, DType::F16, "{k}x{k} s{s}: weight gradient dtype");
         for (name, got, want) in [("x", &f.x.1, &r.x.1), ("w", &f.w.1, &r.w.1), ("gamma", &f.gamma, &r.gamma), ("beta", &f.beta, &r.beta)] {
@@ -99,6 +106,32 @@ fn fp8_storage_through_autodiff_keeps_f16_gradients() {
             let e = rel(got, want);
             eprintln!("{k}x{k} s{s}: {name} gradient rel error {e:.2e}");
             assert!(e < 1e-2, "{k}x{k} s{s}: {name} gradient rel error {e}");
+        }
+    }
+}
+
+/// The fp8 convolution: the e4m3 weight (scaled per output channel by a power of two) and the e4m3 output of the
+/// BatchNorm add rounding, so the tolerances are those of 3 mantissa bits; the BatchNorm sees the scaled output and
+/// must still produce the unscaled running statistics and gradients.
+#[test]
+fn fp8_forward_convolution_matches_f32() {
+    let dev = Device::vulkan(Default::default()).autodiff();
+    for (k, s) in [(3, 1), (3, 2), (1, 1)] {
+        let f = run(&dev, true, true, k, s);
+        let r = run(&dev, false, false, k, s);
+        assert_eq!(f.x.0, DType::F16, "{k}x{k} s{s}: input gradient dtype");
+        assert_eq!(f.w.0, DType::F16, "{k}x{k} s{s}: weight gradient dtype");
+        // running statistics are of the unscaled convolution output (momentum 0.1)
+        for (name, got, want) in [("running mean", &f.running.0, &r.running.0), ("running var", &f.running.1, &r.running.1)] {
+            let e = rel(got, want);
+            eprintln!("{k}x{k} s{s}: {name} rel error {e:.2e}");
+            assert!(e < 8e-2, "{k}x{k} s{s}: {name} rel error {e}");
+        }
+        for (name, got, want) in [("x", &f.x.1, &r.x.1), ("w", &f.w.1, &r.w.1), ("gamma", &f.gamma, &r.gamma), ("beta", &f.beta, &r.beta)] {
+            assert!(got.iter().all(|v| v.is_finite()), "{k}x{k} s{s}: {name} gradient not finite");
+            let e = rel(got, want);
+            eprintln!("{k}x{k} s{s}: {name} gradient rel error {e:.2e}");
+            assert!(e < 8e-2, "{k}x{k} s{s}: {name} gradient rel error {e}");
         }
     }
 }

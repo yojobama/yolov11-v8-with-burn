@@ -192,10 +192,13 @@ fn channel_stats_final<F: Float>(
     mut stats: LinearViewMut<'_, F>,
     mut new_mean: LinearViewMut<'_, F>,
     mut new_var: LinearViewMut<'_, F>,
+    wscale: LinearView<'_, F>,
     channels: u32,
     p: u32,
     m: u32,
     momentum: f32,
+    eps: f32,
+    #[comptime] scaled: bool,
     #[define(F)] _dtype: ElemType,
 ) {
     let c = CUBE_POS;
@@ -224,11 +227,23 @@ fn channel_stats_final<F: Float>(
             var = F::new(0.0);
         }
         let mean = k0 + mean_shifted;
+        // `x` is `wscale[c]` times the true value (fp8 weights, see `scaled_stats`): the running statistics are the
+        // true ones, the stored variance carries the eps correction
+        let mut mean_true = mean;
+        let mut var_true = var;
+        let mut var_stat = var;
+        if comptime!(scaled) {
+            let sc = wscale.read(c);
+            let inv = F::new(1.0) / sc;
+            mean_true = mean * inv;
+            var_true = var * inv * inv;
+            var_stat = var + F::cast_from(eps) * (sc * sc - F::new(1.0));
+        }
         stats.write(c, mean);
-        stats.write(channels as usize + c, var);
+        stats.write(channels as usize + c, var_stat);
         let mo = F::cast_from(momentum);
-        new_mean.write(c, running_mean.read(c) * (F::new(1.0) - mo) + mean * mo);
-        new_var.write(c, running_var.read(c) * (F::new(1.0) - mo) + var * mo);
+        new_mean.write(c, running_mean.read(c) * (F::new(1.0) - mo) + mean_true * mo);
+        new_var.write(c, running_var.read(c) * (F::new(1.0) - mo) + var_true * mo);
     }
 }
 
@@ -297,11 +312,14 @@ fn channel_stats_fused<A: Float, F: Float>(
     mut stats: LinearViewMut<'_, F>,
     mut new_mean: LinearViewMut<'_, F>,
     mut new_var: LinearViewMut<'_, F>,
+    wscale: LinearView<'_, F>,
     m: u32,
     channels: u32,
     momentum: f32,
+    eps: f32,
     #[comptime] cw: u32,
     #[comptime] rows: u32,
+    #[comptime] scaled: bool,
     #[define(A, F)] _dtypes: [ElemType; 2],
 ) {
     let tx = UNIT_POS_X;
@@ -369,11 +387,21 @@ fn channel_stats_fused<A: Float, F: Float>(
                 var = F::new(0.0);
             }
             let mean = k0 + mean_shifted;
+            let mut mean_true = mean;
+            let mut var_true = var;
+            let mut var_stat = var;
+            if comptime!(scaled) {
+                let sc = wscale.read(cu);
+                let inv = F::new(1.0) / sc;
+                mean_true = mean * inv;
+                var_true = var * inv * inv;
+                var_stat = var + F::cast_from(eps) * (sc * sc - F::new(1.0));
+            }
             stats.write(cu, mean);
-            stats.write(chans + cu, var);
+            stats.write(chans + cu, var_stat);
             let mo = F::cast_from(momentum);
-            new_mean.write(cu, running_mean.read(cu) * (F::new(1.0) - mo) + mean * mo);
-            new_var.write(cu, running_var.read(cu) * (F::new(1.0) - mo) + var * mo);
+            new_mean.write(cu, running_mean.read(cu) * (F::new(1.0) - mo) + mean_true * mo);
+            new_var.write(cu, running_var.read(cu) * (F::new(1.0) - mo) + var_true * mo);
         }
         if UNIT_POS == 0 {
             counters[block as usize].store(0u32);
@@ -529,7 +557,14 @@ pub(crate) fn batch_norm_act_train(
     momentum: f32,
     act: bool,
     out_fp8: bool,
+    wscale: Option<CubeTensor>,
 ) -> (CubeTensor, CubeTensor, CubeTensor, CubeTensor) {
+    // `x` is `wscale[c]` times the convolution output the BatchNorm is defined on (fp8 weights scaled by powers of
+    // two per output channel): the batch statistics are of `x`, the stored variance gets `eps * (s^2 - 1)` added so
+    // that every later kernel's `var + eps` is `var(x) + eps * s^2` (exactly the true normalisation), and the
+    // running statistics are converted back. `None`: unscaled.
+    let scaled = wscale.is_some();
+    let wscale = into_contiguous(wscale.unwrap_or_else(|| gamma.clone()));
     let (x, nhwc) = plain_layout(x);
     let gamma = into_contiguous(gamma);
     let beta = into_contiguous(beta);
@@ -581,7 +616,8 @@ pub(crate) fn batch_norm_act_train(
                 stats.clone().into_linear_view(),
                 new_mean.clone().into_linear_view(),
                 new_var.clone().into_linear_view(),
-                m as u32, channels as u32, momentum, cw, rows,
+                wscale.clone().into_linear_view(),
+                m as u32, channels as u32, momentum, eps, cw, rows, scaled,
                 dts,
             );
             bn_silu_apply::launch_unchecked(
@@ -617,7 +653,8 @@ pub(crate) fn batch_norm_act_train(
             stats.clone().into_linear_view(),
             new_mean.clone().into_linear_view(),
             new_var.clone().into_linear_view(),
-            channels as u32, p as u32, (n * hw) as u32, momentum,
+            wscale.into_linear_view(),
+            channels as u32, p as u32, (n * hw) as u32, momentum, eps, scaled,
             dtype_to_storage_type(pdt),
         );
         bn_silu_apply::launch_unchecked(
@@ -753,7 +790,7 @@ fn bn_silu_bwd_final<F: Float>(
 }
 
 #[cube(launch_unchecked, address_type = "dynamic")]
-fn bn_silu_bwd_dx<A: Float, F: Float>(
+fn bn_silu_bwd_dx<A: Float, F: Float, O: Float>(
     x: LinearView<'_, A>,
     grad: LinearView<'_, A>,
     grad2: LinearView<'_, A>,
@@ -761,14 +798,14 @@ fn bn_silu_bwd_dx<A: Float, F: Float>(
     beta: LinearView<'_, F>,
     stats: LinearView<'_, F>,
     red: LinearView<'_, F>,
-    mut dx: LinearViewMut<'_, A>,
+    mut dx: LinearViewMut<'_, O>,
     hw: u32,
     channels: u32,
     m: u32,
     eps: f32,
     #[comptime] act: bool,
     #[comptime] two: bool,
-    #[define(A, F)] _dtypes: [ElemType; 2],
+    #[define(A, F, O)] _dtypes: [ElemType; 3],
 ) {
     if !dx.is_in_bounds(ABSOLUTE_POS) {
         terminate!();
@@ -782,10 +819,11 @@ fn bn_silu_bwd_dx<A: Float, F: Float>(
     let mf = F::cast_from(m);
     let dgamma = red.read(c);
     let dbeta = red.read(channels as usize + c);
-    dx.write(ABSOLUTE_POS, A::cast_from(g_c * invstd / mf * (mf * dz - dbeta - xhat * dgamma)));
+    dx.write(ABSOLUTE_POS, O::cast_from(g_c * invstd / mf * (mf * dz - dbeta - xhat * dgamma)));
 }
 
-/// Returns `(dx, red)` with `red` of shape `[2, C]` = `[dgamma; dbeta]` (parameter dtype); `dx` has the dtype of `x`.
+/// Returns `(dx, red)` with `red` of shape `[2, C]` = `[dgamma; dbeta]` (parameter dtype); `dx` has the dtype of `x`, or
+/// is e5m2 if `dx_fp8` (fp8 training: the gradient the convolution's backward reads as fp8).
 #[allow(clippy::too_many_arguments)]
 pub(crate) fn batch_norm_act_backward(
     x: CubeTensor,
@@ -796,6 +834,7 @@ pub(crate) fn batch_norm_act_backward(
     grad2: Option<CubeTensor>,
     eps: f32,
     act: bool,
+    dx_fp8: bool,
 ) -> (CubeTensor, CubeTensor) {
     let (x, nhwc) = plain_layout(x);
     let prep = |g: CubeTensor| in_layout(if g.dtype != x.dtype { burn_cubecl::kernel::cast(g, x.dtype) } else { g }, nhwc);
@@ -813,7 +852,8 @@ pub(crate) fn batch_norm_act_backward(
     let addr = |ts: &[&CubeTensor]| ts.iter().map(|t| t.required_address_type()).max().unwrap_or_default();
 
     let red = empty_device_dtype(client.clone(), x.device.clone(), burn::tensor::Shape::new([2, channels]), pdt);
-    let (dx_buf, dx) = alloc_like(&x, &shape, nhwc);
+    let dx_dtype = if dx_fp8 { burn::tensor::DType::F8E5M2 } else { adt };
+    let (dx_buf, dx) = alloc_like_dtype(&x, &shape, nhwc, dx_dtype);
 
     let work1 = channels * p;
     let cd1 = CubeDim::new(&client, work1);
@@ -824,6 +864,7 @@ pub(crate) fn batch_norm_act_backward(
     let cd3 = CubeDim::new(&client, total);
     let cc3 = calculate_cube_count_elemwise(&client, total, cd3);
     let dts = [dtype_to_storage_type(adt), dtype_to_storage_type(pdt)];
+    let dx_dts = [dtype_to_storage_type(adt), dtype_to_storage_type(pdt), dtype_to_storage_type(dx_dtype)];
 
     if nhwc && fused_stats_enabled(channels) {
         let m = n * hw;
@@ -888,7 +929,7 @@ pub(crate) fn batch_norm_act_backward(
             red.clone().into_linear_view(),
             dx_buf.into_linear_view(),
             hw_e, channels as u32, (n * hw) as u32, eps, act, two,
-            dts,
+            dx_dts,
         );
     }
     (dx, red)
@@ -1400,4 +1441,191 @@ pub(crate) fn conv_affine_act(
         );
     }
     view
+}
+
+// ---------------------------------------------------------------------------------------------
+// fp8 training convolution (README round 31): e4m3 activation x e4m3 weight -> f16.
+// ---------------------------------------------------------------------------------------------
+
+/// Max of `sm[0..FINAL_CUBE]` into `sm[0]` (shared-memory tree; every unit of the cube must call it).
+#[cube]
+fn tree_max(sm: &mut Shared<[f32]>) {
+    sync_cube();
+    let mut active = CUBE_DIM / 2;
+    while active > 0 {
+        if UNIT_POS < active {
+            let other = sm[(UNIT_POS + active) as usize];
+            if other > sm[UNIT_POS as usize] {
+                sm[UNIT_POS as usize] = other;
+            }
+        }
+        sync_cube();
+        active /= 2;
+    }
+}
+
+/// One workgroup per output channel of a contiguous `[co, per_channel]` weight: the channel's largest magnitude
+/// `amax`, the power of two `s = 2^round(log2(8 / amax))` (so the channel's largest scaled weight lies in [5.7, 11.3]:
+/// far from e4m3's subnormals (below 2^-6) and its maximum 448, with 6 binades of headroom for the optimiser's
+/// growth between steps), `scale[c] = s`, and the e4m3 copy `w8 = e4m3(w * s)` (a power of two scales exactly).
+#[cube(launch_unchecked, address_type = "dynamic")]
+fn fp8_weight_prep_kernel<F: Float, O: Float>(
+    w: LinearView<'_, F>,
+    mut w8: LinearViewMut<'_, O>,
+    mut scale: LinearViewMut<'_, f32>,
+    per_channel: u32,
+    taps: u32,
+    #[define(F, O)] _dtypes: [ElemType; 2],
+) {
+    let c = CUBE_POS as usize;
+    let pc = per_channel as usize;
+    let mut sm = Shared::<[f32]>::new_slice(FINAL_CUBE as usize);
+    let mut amax = 0.0f32;
+    let mut i = UNIT_POS as usize;
+    while i < pc {
+        let v = f32::abs(f32::cast_from(w.read(c * pc + i)));
+        if v > amax {
+            amax = v;
+        }
+        i += FINAL_CUBE as usize;
+    }
+    sm[UNIT_POS as usize] = amax;
+    tree_max(&mut sm);
+    let m = f32::max(sm[0], 1e-30f32);
+    // the power of two nearest to 8 / m in the log domain, from the bit pattern: the exponent, plus one when the
+    // mantissa is at least sqrt(2) (0x3504F3 of 2^23)
+    let ratio_bits = u32::reinterpret(8.0f32 / m);
+    let exp_field = i32::cast_from((ratio_bits >> 23u32) & 255u32);
+    let round_up = i32::cast_from(u32::cast_from((ratio_bits & 8388607u32) >= 3474675u32));
+    let e = i32::min(i32::max(exp_field + round_up, 127i32 - 60i32), 127i32 + 60i32);
+    let s = f32::reinterpret(u32::cast_from(e) << 23u32);
+    if UNIT_POS == 0 {
+        scale.write(c, s);
+    }
+    // written in NHWC order, `[co, taps, ci]`: that is the layout the convolutions read (an NCHW weight costs a copy kernel
+    // each time it is used); element `j` of the NCHW channel is input channel `j / taps`, tap `j % taps`
+    let cin = pc / (taps as usize);
+    let mut j = UNIT_POS as usize;
+    while j < pc {
+        let ci = j / (taps as usize);
+        let tap = j % (taps as usize);
+        w8.write(c * pc + tap * cin + ci, O::cast_from(f32::cast_from(w.read(c * pc + j)) * s));
+        j += FINAL_CUBE as usize;
+    }
+}
+
+/// `w` (`[co, ci, kh, kw]`, f16 or f32) as `(e4m3 copy scaled per output channel, scales [co] f32)`; the copy is an NCHW
+/// view of an NHWC buffer, as Burn's convolutions return their outputs.
+pub(crate) fn fp8_weight_prep(w: CubeTensor) -> (CubeTensor, CubeTensor) {
+    use burn::tensor::DType;
+    let w = into_contiguous(w);
+    let shape = w.shape();
+    let (co, per_channel) = (shape[0], shape.num_elements() / shape[0]);
+    let (client, device) = (w.client.clone(), w.device.clone());
+    let taps = shape[2] * shape[3];
+    let w8_buf = empty_device_dtype(
+        client.clone(),
+        device.clone(),
+        burn::tensor::Shape::new([shape[0], shape[2], shape[3], shape[1]]),
+        DType::F8E4M3,
+    );
+    let scale = empty_device_dtype(client.clone(), device, burn::tensor::Shape::new([co]), DType::F32);
+    let address = [w.required_address_type(), w8_buf.required_address_type()].into_iter().max().unwrap_or_default();
+    let dts = [dtype_to_storage_type(w.dtype), dtype_to_storage_type(DType::F8E4M3)];
+    unsafe {
+        fp8_weight_prep_kernel::launch_unchecked(
+            &client,
+            CubeCount::Static(co as u32, 1, 1),
+            CubeDim::new_1d(FINAL_CUBE),
+            address,
+            w.into_linear_view(),
+            w8_buf.clone().into_linear_view(),
+            scale.clone().into_linear_view(),
+            per_channel as u32,
+            taps as u32,
+            dts,
+        );
+    }
+    (permute_nhwc_to_nchw(w8_buf), scale)
+}
+
+/// Forward of the fp8 training convolution: `(y, w8, scale)` with `y` (f16) of `x` (e4m3) and the e4m3 weight
+/// `w8 = e4m3(w * scale[co])`, so `y = scale[co] * conv(x, w)`.
+pub(crate) fn conv_fp8(x: CubeTensor, w: CubeTensor, stride: usize, pad: usize) -> (CubeTensor, CubeTensor, CubeTensor) {
+    use burn::tensor::DType;
+    let (w8, scale) = fp8_weight_prep(w);
+    let opts = burn::tensor::ops::ConvOptions::new([stride, stride], [pad, pad], [1, 1], 1);
+    let y = burn_cubecl::kernel::conv::conv_forward_out_dtype::<2>(x, w8.clone(), opts, DType::F16);
+    (y, w8, scale)
+}
+
+/// Backward of [`conv_fp8`] for `dy` = the gradient with respect to the scaled output `y` (f16): `(dx, dw)` with
+/// `dx = dy * w8^T` (the scales cancel: `dL/dy_true = scale * dy` and `w_true = w8 / scale`) and
+/// `dw = scale[co] * wgrad(x, dy)`, the gradient with respect to the unscaled weight; both f16.
+pub(crate) fn conv_fp8_backward(
+    x: CubeTensor,
+    w8: CubeTensor,
+    scale: CubeTensor,
+    dy: CubeTensor,
+    stride: usize,
+    pad: usize,
+) -> (CubeTensor, CubeTensor) {
+    use burn::tensor::DType;
+    use burn_cubecl::kernel::conv::{ConvStrategy, conv_data_backward, conv_weight_backward};
+    let (xs, ws) = (x.shape(), w8.shape());
+    let opts = burn::tensor::ops::ConvOptions::new([stride, stride], [pad, pad], [1, 1], 1);
+    // an e5m2 gradient (the BatchNorm backward writes one for an fp8 convolution) runs the e5m2 x e4m3 matrix units
+    // directly; any other gradient goes through f16 copies of the weight
+    let fp8_grad = dy.dtype == DType::F8E5M2;
+    let w_for_dgrad = if fp8_grad { w8.clone() } else { burn_cubecl::kernel::cast(w8.clone(), DType::F16) };
+    let dx = conv_data_backward(dy.clone(), w_for_dgrad, xs, opts.clone(), ConvStrategy::Autotune).expect("conv data gradient");
+    let dw8 = conv_weight_backward(x, dy, ws, opts, ConvStrategy::Autotune).expect("conv weight gradient");
+    let dw = scale_rows(dw8, scale);
+    (dx, dw)
+}
+
+/// `out[c, ...] = in[c, ...] * scale[c]` over a contiguous `[rows, per_row]` tensor, one thread per element.
+#[cube(launch_unchecked, address_type = "dynamic")]
+fn scale_rows_kernel<F: Float>(
+    input: LinearView<'_, F>,
+    scale: LinearView<'_, f32>,
+    mut output: LinearViewMut<'_, F>,
+    per_row: u32,
+    #[define(F)] _dtype: ElemType,
+) {
+    if !output.is_in_bounds(ABSOLUTE_POS) {
+        terminate!();
+    }
+    let row = (ABSOLUTE_POS as u32 / per_row) as usize;
+    output.write(ABSOLUTE_POS, F::cast_from(f32::cast_from(input.read(ABSOLUTE_POS)) * scale.read(row)));
+}
+
+/// `t` (`[rows, ...]`) with row `r` multiplied by `scale[r]` (f32), in `t`'s dtype: one launch (a cast, a multiply and a
+/// cast otherwise).
+pub(crate) fn scale_rows(t: CubeTensor, scale: CubeTensor) -> CubeTensor {
+    let t = into_contiguous(t);
+    let scale = into_contiguous(scale);
+    let shape = t.shape();
+    let per_row = shape.num_elements() / shape[0];
+    let out = empty_device_dtype(t.client.clone(), t.device.clone(), shape.clone(), t.dtype);
+    let n = shape.num_elements();
+    let cube_dim = CubeDim::new(&t.client, n);
+    let cube_count = calculate_cube_count_elemwise(&t.client, n, cube_dim);
+    let address = [t.required_address_type(), out.required_address_type()].into_iter().max().unwrap_or_default();
+    let dt = dtype_to_storage_type(t.dtype);
+    let client = t.client.clone();
+    unsafe {
+        scale_rows_kernel::launch_unchecked(
+            &client,
+            cube_count,
+            cube_dim,
+            address,
+            t.into_linear_view(),
+            scale.into_linear_view(),
+            out.clone().into_linear_view(),
+            per_row as u32,
+            dt,
+        );
+    }
+    out
 }

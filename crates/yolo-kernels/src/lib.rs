@@ -79,16 +79,46 @@ pub trait YoloKernels: Backend {
     #[fusion(meta = |x, to_fp8| TensorSpec::new(x.shape.clone(), if *to_fp8 { burn::tensor::DType::F8E4M3 } else { burn::tensor::DType::F16 }))]
     fn storage_cast(x: FloatTensor<Self>, to_fp8: bool) -> FloatTensor<Self>;
 
+    /// fp8 training convolution (README round 31): e4m3 activation `x`, f16 or f32 weight `w` (the parameter), which is
+    /// scaled per output channel by a power of two and stored as e4m3. Returns `(y, w8, scale)`: the f16 output
+    /// `y = scale[co] * conv(x, w)`, the e4m3 weight `w8` and `scale` `[co]` f32. Only `y` is differentiable; its
+    /// gradient is the one with respect to `y` itself (the BatchNorm that follows takes `scale`).
+    #[fusion(meta = |x, w, stride, pad| {
+        let (ho, wo) = ((x.shape[2] + 2 * *pad - w.shape[2]) / *stride + 1, (x.shape[3] + 2 * *pad - w.shape[3]) / *stride + 1);
+        (
+            TensorSpec::new(Shape::new([x.shape[0], w.shape[0], ho, wo]), burn::tensor::DType::F16),
+            TensorSpec::new(w.shape.clone(), burn::tensor::DType::F8E4M3),
+            TensorSpec::new(Shape::new([w.shape[0]]), burn::tensor::DType::F32),
+        )
+    })]
+    fn conv_fp8(x: FloatTensor<Self>, w: FloatTensor<Self>, stride: usize, pad: usize) -> (FloatTensor<Self>, FloatTensor<Self>, FloatTensor<Self>);
+
+    /// Backward of [`conv_fp8`](Self::conv_fp8): `(dx, dw)` (both f16) from the gradient `dy` with respect to `y`.
+    #[fusion(meta = |x, w8, _scale, _dy, _stride, _pad| (
+        TensorSpec::new(x.shape.clone(), burn::tensor::DType::F16),
+        TensorSpec::new(w8.shape.clone(), burn::tensor::DType::F16),
+    ))]
+    fn conv_fp8_backward(
+        x: FloatTensor<Self>,
+        w8: FloatTensor<Self>,
+        scale: FloatTensor<Self>,
+        dy: FloatTensor<Self>,
+        stride: usize,
+        pad: usize,
+    ) -> (FloatTensor<Self>, FloatTensor<Self>);
+
     /// Sum over N, H, W of an NCHW tensor, as `[C]`. Not differentiable.
     #[fusion(meta = |x| TensorSpec::new(Shape::new([x.shape[1]]), x.dtype))]
     fn channel_sum(x: FloatTensor<Self>) -> FloatTensor<Self>;
 
     /// Training-mode BatchNorm with optional SiLU (`act`). `x`: `[N, C, H, W]` (f32 or f16); `gamma`/`beta` and the
-    /// running statistics: `[C]` (f32). Returns `(y, stats, running_mean, running_var)`: `y` in the dtype of `x` (e4m3 if
+    /// running statistics: `[C]` (f32). If `scaled`, `x` is `wscale[c]` times the convolution output the BatchNorm is
+    /// defined on (see [`conv_fp8`](Self::conv_fp8)); the result is the same as for the unscaled output (`wscale` is
+    /// ignored otherwise). Returns `(y, stats, running_mean, running_var)`: `y` in the dtype of `x` (e4m3 if
     /// `out_fp8`), `stats`
     /// `[2, C]` = batch mean and biased batch variance, and the running statistics after the momentum update. Only `y`
     /// is differentiable (its backward already accounts for the dependence of the statistics on `x`).
-    #[fusion(meta = |x, gamma, _beta, rm, rv, _eps, _momentum, _act, out_fp8| (
+    #[fusion(meta = |x, gamma, _beta, rm, rv, _eps, _momentum, _act, out_fp8, _wscale, _scaled| (
         TensorSpec::new(x.shape.clone(), if *out_fp8 { burn::tensor::DType::F8E4M3 } else { x.dtype }),
         TensorSpec::new(Shape::new([2, x.shape[1]]), gamma.dtype), rm.clone(), rv.clone()))]
     #[allow(clippy::too_many_arguments)]
@@ -102,11 +132,17 @@ pub trait YoloKernels: Backend {
         momentum: f32,
         act: bool,
         out_fp8: bool,
+        wscale: FloatTensor<Self>,
+        scaled: bool,
     ) -> (FloatTensor<Self>, FloatTensor<Self>, FloatTensor<Self>, FloatTensor<Self>);
 
     /// Backward of [`batch_norm_act_train`](Self::batch_norm_act_train) given the forward's `stats`.
-    /// Returns `(dx, red)` with `red` `[2, C]` = `[dgamma; dbeta]`. Not itself differentiable.
-    #[fusion(meta = |x, gamma, _beta, _stats, _grad, _eps, _act| (x.clone(), TensorSpec::new(Shape::new([2, x.shape[1]]), gamma.dtype)))]
+    /// Returns `(dx, red)` with `red` `[2, C]` = `[dgamma; dbeta]`; `dx` in the dtype of `x`, or e5m2 if `dx_fp8`. Not
+    /// itself differentiable.
+    #[fusion(meta = |x, gamma, _beta, _stats, _grad, _eps, _act, dx_fp8| (
+        TensorSpec::new(x.shape.clone(), if *dx_fp8 { burn::tensor::DType::F8E5M2 } else { x.dtype }),
+        TensorSpec::new(Shape::new([2, x.shape[1]]), gamma.dtype)))]
+    #[allow(clippy::too_many_arguments)]
     fn batch_norm_act_backward(
         x: FloatTensor<Self>,
         gamma: FloatTensor<Self>,
@@ -115,11 +151,14 @@ pub trait YoloKernels: Backend {
         grad: FloatTensor<Self>,
         eps: f32,
         act: bool,
+        dx_fp8: bool,
     ) -> (FloatTensor<Self>, FloatTensor<Self>);
 
     /// [`batch_norm_act_backward`](Self::batch_norm_act_backward) for an upstream gradient that arrived in two parts
     /// (`grad + grad2`, added inside the kernels).
-    #[fusion(meta = |x, gamma, _beta, _stats, _grad, _grad2, _eps, _act| (x.clone(), TensorSpec::new(Shape::new([2, x.shape[1]]), gamma.dtype)))]
+    #[fusion(meta = |x, gamma, _beta, _stats, _grad, _grad2, _eps, _act, dx_fp8| (
+        TensorSpec::new(x.shape.clone(), if *dx_fp8 { burn::tensor::DType::F8E5M2 } else { x.dtype }),
+        TensorSpec::new(Shape::new([2, x.shape[1]]), gamma.dtype)))]
     #[allow(clippy::too_many_arguments)]
     fn batch_norm_act_backward2(
         x: FloatTensor<Self>,
@@ -130,6 +169,7 @@ pub trait YoloKernels: Backend {
         grad2: FloatTensor<Self>,
         eps: f32,
         act: bool,
+        dx_fp8: bool,
     ) -> (FloatTensor<Self>, FloatTensor<Self>);
 
     /// One AdamW step on a whole tensor. The gradient is first multiplied by `grad_scale` (1 / loss scale), then
@@ -248,6 +288,16 @@ impl YoloKernels for burn_cubecl::CubeBackend {
         kernel::channel_sum(x)
     }
 
+    fn conv_fp8(x: FloatTensor<Self>, w: FloatTensor<Self>, stride: usize, pad: usize) -> (FloatTensor<Self>, FloatTensor<Self>, FloatTensor<Self>) {
+        kernel::conv_fp8(x, w, stride, pad)
+    }
+
+    fn conv_fp8_backward(
+        x: FloatTensor<Self>, w8: FloatTensor<Self>, scale: FloatTensor<Self>, dy: FloatTensor<Self>, stride: usize, pad: usize,
+    ) -> (FloatTensor<Self>, FloatTensor<Self>) {
+        kernel::conv_fp8_backward(x, w8, scale, dy, stride, pad)
+    }
+
     fn conv_mixed(x: FloatTensor<Self>, w: FloatTensor<Self>, stride: usize, pad: usize) -> FloatTensor<Self> {
         let dt = w.dtype;
         burn_cubecl::kernel::conv::conv_forward_out_dtype::<2>(x, w, conv_options(stride, pad), dt)
@@ -296,25 +346,26 @@ impl YoloKernels for burn_cubecl::CubeBackend {
 
     fn batch_norm_act_backward(
         x: FloatTensor<Self>, gamma: FloatTensor<Self>, beta: FloatTensor<Self>, stats: FloatTensor<Self>, grad: FloatTensor<Self>,
-        eps: f32, act: bool,
+        eps: f32, act: bool, dx_fp8: bool,
     ) -> (FloatTensor<Self>, FloatTensor<Self>) {
-        kernel::batch_norm_act_backward(x, gamma, beta, stats, grad, None, eps, act)
+        kernel::batch_norm_act_backward(x, gamma, beta, stats, grad, None, eps, act, dx_fp8)
     }
 
     #[allow(clippy::too_many_arguments)]
     fn batch_norm_act_backward2(
         x: FloatTensor<Self>, gamma: FloatTensor<Self>, beta: FloatTensor<Self>, stats: FloatTensor<Self>, grad: FloatTensor<Self>,
-        grad2: FloatTensor<Self>, eps: f32, act: bool,
+        grad2: FloatTensor<Self>, eps: f32, act: bool, dx_fp8: bool,
     ) -> (FloatTensor<Self>, FloatTensor<Self>) {
-        kernel::batch_norm_act_backward(x, gamma, beta, stats, grad, Some(grad2), eps, act)
+        kernel::batch_norm_act_backward(x, gamma, beta, stats, grad, Some(grad2), eps, act, dx_fp8)
     }
 
     #[allow(clippy::too_many_arguments)]
     fn batch_norm_act_train(
         x: FloatTensor<Self>, gamma: FloatTensor<Self>, beta: FloatTensor<Self>, running_mean: FloatTensor<Self>,
-        running_var: FloatTensor<Self>, eps: f32, momentum: f32, act: bool, out_fp8: bool,
+        running_var: FloatTensor<Self>, eps: f32, momentum: f32, act: bool, out_fp8: bool, wscale: FloatTensor<Self>,
+        scaled: bool,
     ) -> (FloatTensor<Self>, FloatTensor<Self>, FloatTensor<Self>, FloatTensor<Self>) {
-        kernel::batch_norm_act_train(x, gamma, beta, running_mean, running_var, eps, momentum, act, out_fp8)
+        kernel::batch_norm_act_train(x, gamma, beta, running_mean, running_var, eps, momentum, act, out_fp8, scaled.then_some(wscale))
     }
 
     fn scale_shift_silu(x: FloatTensor<Self>, scale: FloatTensor<Self>, shift: FloatTensor<Self>) -> FloatTensor<Self> {
@@ -431,6 +482,51 @@ impl<B: Backend + YoloKernels, C: CheckpointStrategy> YoloKernels for Autodiff<B
         (FloatTensor::<Self>::new(dx), FloatTensor::<Self>::new(dw))
     }
 
+    fn conv_fp8(x: FloatTensor<Self>, w: FloatTensor<Self>, stride: usize, pad: usize) -> (FloatTensor<Self>, FloatTensor<Self>, FloatTensor<Self>) {
+        #[derive(Debug)]
+        struct Fp8ConvBackward {
+            stride: usize,
+            pad: usize,
+        }
+
+        impl<B: Backend + YoloKernels> Backward<B, 2> for Fp8ConvBackward {
+            // the e4m3 activation, the e4m3 weight, the per-channel scale
+            type State = (FloatTensor<B>, FloatTensor<B>, FloatTensor<B>);
+
+            fn backward(self, ops: Ops<Self::State, 2>, grads: &mut Gradients, _checkpointer: &mut Checkpointer) {
+                let [node_x, node_w] = ops.parents;
+                let g = grads.consume::<B>(&ops.node);
+                let (x, w8, scale) = ops.state;
+                let (dx, dw) = B::conv_fp8_backward(x, w8, scale, g, self.stride, self.pad);
+                if let Some(node) = node_x {
+                    grads.register::<B>(node.id, dx);
+                }
+                if let Some(node) = node_w {
+                    grads.register::<B>(node.id, dw);
+                }
+            }
+        }
+
+        let prep = (Fp8ConvBackward { stride, pad }).prepare::<C>([x.node(), w.node()]).compute_bound().stateful();
+        let xp = x.primitive().clone();
+        let (y, w8, scale) = B::conv_fp8(x.into_primitive(), w.into_primitive(), stride, pad);
+        let wrap = FloatTensor::<Self>::new;
+        match prep {
+            OpsKind::Tracked(prep) => {
+                let y = prep.finish((xp, w8.clone(), scale.clone()), y);
+                (y, wrap(w8), wrap(scale))
+            }
+            OpsKind::UnTracked(prep) => (prep.finish(y), wrap(w8), wrap(scale)),
+        }
+    }
+
+    fn conv_fp8_backward(
+        x: FloatTensor<Self>, w8: FloatTensor<Self>, scale: FloatTensor<Self>, dy: FloatTensor<Self>, stride: usize, pad: usize,
+    ) -> (FloatTensor<Self>, FloatTensor<Self>) {
+        let (dx, dw) = B::conv_fp8_backward(x.into_primitive(), w8.into_primitive(), scale.into_primitive(), dy.into_primitive(), stride, pad);
+        (FloatTensor::<Self>::new(dx), FloatTensor::<Self>::new(dw))
+    }
+
     fn storage_cast(x: FloatTensor<Self>, to_fp8: bool) -> FloatTensor<Self> {
         #[derive(Debug)]
         struct Backwards;
@@ -517,11 +613,12 @@ impl<B: Backend + YoloKernels, C: CheckpointStrategy> YoloKernels for Autodiff<B
 
     fn batch_norm_act_backward(
         x: FloatTensor<Self>, gamma: FloatTensor<Self>, beta: FloatTensor<Self>, stats: FloatTensor<Self>, grad: FloatTensor<Self>,
-        eps: f32, act: bool,
+        eps: f32, act: bool, dx_fp8: bool,
     ) -> (FloatTensor<Self>, FloatTensor<Self>) {
         // Only called from backward passes, which are not differentiated again: run on the primitives, untracked.
         let (dx, red) = B::batch_norm_act_backward(
             x.into_primitive(), gamma.into_primitive(), beta.into_primitive(), stats.into_primitive(), grad.into_primitive(), eps, act,
+            dx_fp8,
         );
         (FloatTensor::<Self>::new(dx), FloatTensor::<Self>::new(red))
     }
@@ -529,11 +626,11 @@ impl<B: Backend + YoloKernels, C: CheckpointStrategy> YoloKernels for Autodiff<B
     #[allow(clippy::too_many_arguments)]
     fn batch_norm_act_backward2(
         x: FloatTensor<Self>, gamma: FloatTensor<Self>, beta: FloatTensor<Self>, stats: FloatTensor<Self>, grad: FloatTensor<Self>,
-        grad2: FloatTensor<Self>, eps: f32, act: bool,
+        grad2: FloatTensor<Self>, eps: f32, act: bool, dx_fp8: bool,
     ) -> (FloatTensor<Self>, FloatTensor<Self>) {
         let (dx, red) = B::batch_norm_act_backward2(
             x.into_primitive(), gamma.into_primitive(), beta.into_primitive(), stats.into_primitive(), grad.into_primitive(),
-            grad2.into_primitive(), eps, act,
+            grad2.into_primitive(), eps, act, dx_fp8,
         );
         (FloatTensor::<Self>::new(dx), FloatTensor::<Self>::new(red))
     }
@@ -541,12 +638,15 @@ impl<B: Backend + YoloKernels, C: CheckpointStrategy> YoloKernels for Autodiff<B
     #[allow(clippy::too_many_arguments)]
     fn batch_norm_act_train(
         x: FloatTensor<Self>, gamma: FloatTensor<Self>, beta: FloatTensor<Self>, running_mean: FloatTensor<Self>,
-        running_var: FloatTensor<Self>, eps: f32, momentum: f32, act: bool, out_fp8: bool,
+        running_var: FloatTensor<Self>, eps: f32, momentum: f32, act: bool, out_fp8: bool, wscale: FloatTensor<Self>,
+        scaled: bool,
     ) -> (FloatTensor<Self>, FloatTensor<Self>, FloatTensor<Self>, FloatTensor<Self>) {
         #[derive(Debug)]
         struct BnBackward {
             eps: f32,
             act: bool,
+            // the gradient of the convolution output is e5m2 (the convolution is `conv_fp8`: `scaled`)
+            dx_fp8: bool,
         }
 
         impl<B: Backend + YoloKernels> Backward<B, 3> for BnBackward {
@@ -563,8 +663,8 @@ impl<B: Backend + YoloKernels, C: CheckpointStrategy> YoloKernels for Autodiff<B
                 let (x, gamma, beta, stats) = ops.state;
                 let c = x.shape()[1];
                 let (dx, red) = match g2 {
-                    Some(g2) => B::batch_norm_act_backward2(x, gamma, beta, stats, g, g2, self.eps, self.act),
-                    None => B::batch_norm_act_backward(x, gamma, beta, stats, g, self.eps, self.act),
+                    Some(g2) => B::batch_norm_act_backward2(x, gamma, beta, stats, g, g2, self.eps, self.act, self.dx_fp8),
+                    None => B::batch_norm_act_backward(x, gamma, beta, stats, g, self.eps, self.act, self.dx_fp8),
                 };
 
                 if let Some(node) = node_x {
@@ -582,10 +682,10 @@ impl<B: Backend + YoloKernels, C: CheckpointStrategy> YoloKernels for Autodiff<B
         }
 
         let (xp, gp, bp) = (x.primitive().clone(), gamma.primitive().clone(), beta.primitive().clone());
-        let prep = BnBackward { eps, act }.prepare::<C>([x.node(), gamma.node(), beta.node()]).compute_bound().stateful();
+        let prep = BnBackward { eps, act, dx_fp8: scaled && grad_fp8_enabled() }.prepare::<C>([x.node(), gamma.node(), beta.node()]).compute_bound().stateful();
         let (y, stats, rm, rv) = B::batch_norm_act_train(
             x.into_primitive(), gamma.into_primitive(), beta.into_primitive(), running_mean.into_primitive(), running_var.into_primitive(),
-            eps, momentum, act, out_fp8,
+            eps, momentum, act, out_fp8, wscale.into_primitive(), scaled,
         );
         let (rm, rv) = (FloatTensor::<Self>::new(rm), FloatTensor::<Self>::new(rv));
         match prep {
@@ -690,6 +790,15 @@ pub fn conv_mixed(x: Tensor<4>, w: Tensor<4>, stride: usize, pad: usize) -> Tens
     Tensor::from_dispatch(<Dispatch as YoloKernels>::conv_mixed(x.into_dispatch(), w.into_dispatch(), stride, pad))
 }
 
+/// fp8 training convolution: `(y, scale)` with `y` (f16) `= scale[co] * conv(x, w)` for an e4m3 activation `x` and the
+/// weight `w` (f16 or f32) stored as e4m3 scaled per output channel by the power of two `scale` (`[co]`, f32). Pass
+/// `scale` as `wscale` to [`batch_norm_act_train`]. Gradients with respect to `x` and `w` are f16. See
+/// [`YoloKernels::conv_fp8`].
+pub fn conv_fp8(x: Tensor<4>, w: Tensor<4>, stride: usize, pad: usize) -> (Tensor<4>, Tensor<1>) {
+    let (y, _w8, scale) = <Dispatch as YoloKernels>::conv_fp8(x.into_dispatch(), w.into_dispatch(), stride, pad);
+    (Tensor::from_dispatch(y), Tensor::from_dispatch(scale))
+}
+
 /// `x` stored as e4m3 (`to_fp8`) or f16, its gradient kept f16. On a non-autodiff tensor this is a plain cast (which
 /// fusion can fuse); see [`YoloKernels::storage_cast`].
 pub fn storage_cast(x: Tensor<4>, to_fp8: bool) -> Tensor<4> {
@@ -722,10 +831,13 @@ pub fn batch_norm_act_train(
     momentum: f32,
     act: bool,
     out_fp8: bool,
+    wscale: Option<Tensor<1>>,
 ) -> (Tensor<4>, Tensor<2>, Tensor<1>, Tensor<1>) {
+    let scaled = wscale.is_some();
+    let wscale = wscale.unwrap_or_else(|| gamma.clone());
     let (y, stats, rm, rv) = <Dispatch as YoloKernels>::batch_norm_act_train(
         x.into_dispatch(), gamma.into_dispatch(), beta.into_dispatch(), running_mean.into_dispatch(), running_var.into_dispatch(),
-        eps, momentum, act, out_fp8,
+        eps, momentum, act, out_fp8, wscale.into_dispatch(), scaled,
     );
     (Tensor::from_dispatch(y), Tensor::from_dispatch(stats), Tensor::from_dispatch(rm), Tensor::from_dispatch(rv))
 }
@@ -734,7 +846,7 @@ pub fn batch_norm_act_train(
 /// (mean, biased variance).
 pub fn batch_norm_silu_train(x: Tensor<4>, gamma: Tensor<1>, beta: Tensor<1>, eps: f32) -> (Tensor<4>, Tensor<2>) {
     let (c, dev) = (gamma.dims()[0], gamma.device());
-    let (y, stats, _, _) = batch_norm_act_train(x, gamma, beta, Tensor::zeros([c], &dev), Tensor::ones([c], &dev), eps, 0.0, true, false);
+    let (y, stats, _, _) = batch_norm_act_train(x, gamma, beta, Tensor::zeros([c], &dev), Tensor::ones([c], &dev), eps, 0.0, true, false, None);
     (y, stats)
 }
 
@@ -753,6 +865,13 @@ pub fn channel_bias_add(x: Tensor<4>, bias: Tensor<1>) -> Tensor<4> {
 static IN_COMPILE_PASS: std::sync::atomic::AtomicBool = std::sync::atomic::AtomicBool::new(false);
 
 /// Whether a [`compile_pass`] is running: its launches are discarded, so nothing computed now may be cached.
+/// Whether the BatchNorm after an fp8 convolution hands its backward pass an e5m2 gradient (`YOLO_FP8_GRAD=0`: f16, the
+/// convolution's data and weight gradients then run through the f16 matrix units).
+fn grad_fp8_enabled() -> bool {
+    static ON: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
+    *ON.get_or_init(|| std::env::var("YOLO_FP8_GRAD").map(|v| v != "0").unwrap_or(true))
+}
+
 fn conv_options(stride: usize, pad: usize) -> burn::tensor::ops::ConvOptions<2> {
     burn::tensor::ops::ConvOptions::new([stride, stride], [pad, pad], [1, 1], 1)
 }

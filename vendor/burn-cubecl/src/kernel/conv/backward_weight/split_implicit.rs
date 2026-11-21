@@ -28,7 +28,8 @@ pub(crate) fn wgrad_split_implicit<const N: usize>(
     }
     // Local patch (burn-test): or an fp8 input with a half-precision output gradient (fp8 training; cubek widens
     // the fp8 operand while staging it)
-    let mixed_fp8 = matches!(input.dtype, DType::F8E4M3 | DType::F8E5M2) && matches!(out_grad.dtype, DType::F16 | DType::BF16);
+    let mixed_fp8 = matches!(input.dtype, DType::F8E4M3 | DType::F8E5M2)
+        && matches!(out_grad.dtype, DType::F16 | DType::BF16 | DType::F8E4M3 | DType::F8E5M2);
     if !mixed_fp8
         && ![input.dtype, out_grad.dtype]
             .into_iter()
@@ -39,11 +40,16 @@ pub(crate) fn wgrad_split_implicit<const N: usize>(
 
     let input = crate::kernel::untile(input);
     let out_grad = crate::kernel::untile(out_grad);
+    // an fp8 output gradient gives an f16 weight gradient
+    let out_dtype = match out_grad.dtype {
+        DType::F8E4M3 | DType::F8E5M2 => DType::F16,
+        other => other,
+    };
     let output = empty_device_dtype(
         input.client.clone(),
         input.device.clone(),
         weight_shape.clone(),
-        out_grad.dtype,
+        out_dtype,
     );
     let dtypes = MatmulElems::from_globals(&MatmulGlobalElems {
         lhs: dtype_to_storage_type(out_grad.dtype),

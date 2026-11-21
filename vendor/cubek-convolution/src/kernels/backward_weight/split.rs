@@ -243,7 +243,7 @@ where
     ];
     let half = [half::f16::elem_type_native(), half::bf16::elem_type_native()];
     let operand_ok = |t: cubecl::ir::ElemType, other: cubecl::ir::ElemType| {
-        supported.contains(&t) || (fp8.contains(&t) && half.contains(&other))
+        supported.contains(&t) || (fp8.contains(&t) && (half.contains(&other) || fp8.contains(&other)))
     };
     if !operand_ok(dtypes.lhs_global, dtypes.rhs_global)
         || !operand_ok(dtypes.rhs_global, dtypes.lhs_global)
