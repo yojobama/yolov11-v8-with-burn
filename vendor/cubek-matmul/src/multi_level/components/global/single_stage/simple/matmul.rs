@@ -114,6 +114,11 @@ where
             comptime!(return);
         }
 
+        let profile_start = comptime!(std::env::var("CUBEK_CLOCK_PROFILE").is_ok_and(|v| v != "0"));
+        let mut p_begin = 0u64;
+        if comptime!(profile_start) {
+            p_begin = read_device_clock();
+        }
         let k_step = config.stage_config.elements_in_stage_k();
         let range = k_range.1 - k_range.0;
         let num_loops = range.div_ceil(k_step);
@@ -182,8 +187,10 @@ where
         let mut p_wait2 = 0u64;
         let mut p_mma = 0u64;
         let mut p_t = 0u64;
+        let mut p_loop_start = 0u64;
         if comptime!(profile) {
             p_t = read_device_clock();
+            p_loop_start = p_t;
         }
         for _ in 0..num_loops {
             sync_cube();
@@ -192,8 +199,11 @@ where
                 p_wait1 += t - p_t;
                 p_t = t;
             }
-            lhs_reader.load_stage(&barrier, config.lhs_reader_config);
-            rhs_reader.load_stage(&barrier, config.rhs_reader_config);
+            // DIAGNOSTIC ablation (`CUBEK_SKIP_LOAD=1`): no global -> shared loads (wrong results; times the rest)
+            if comptime!(!std::env::var("CUBEK_SKIP_LOAD").is_ok_and(|v| v != "0")) {
+                lhs_reader.load_stage(&barrier, config.lhs_reader_config);
+                rhs_reader.load_stage(&barrier, config.rhs_reader_config);
+            }
             if comptime!(profile) {
                 let t = read_device_clock();
                 p_load += t - p_t;
@@ -205,19 +215,22 @@ where
                 p_wait2 += t - p_t;
                 p_t = t;
             }
-            acc.mma_partition::<
-                LhsSE<MP>, LhsSS<MP>, LhsRE<MP>,
-                RhsSE<MP>, RhsSS<MP>, RhsRE<MP>,
-                NoEvent,
-            >(
-                &lhs_stage_tile,
-                &rhs_stage_tile,
-                &mut a_fragment,
-                &mut b_fragments,
-                stage_shared.partition_size.k(),
-                NoEvent::new(),
-                &partition_scheduler,
-            );
+            // DIAGNOSTIC ablation (`CUBEK_SKIP_MMA=1`): no shared -> register loads or matrix math
+            if comptime!(!std::env::var("CUBEK_SKIP_MMA").is_ok_and(|v| v != "0")) {
+                acc.mma_partition::<
+                    LhsSE<MP>, LhsSS<MP>, LhsRE<MP>,
+                    RhsSE<MP>, RhsSS<MP>, RhsRE<MP>,
+                    NoEvent,
+                >(
+                    &lhs_stage_tile,
+                    &rhs_stage_tile,
+                    &mut a_fragment,
+                    &mut b_fragments,
+                    stage_shared.partition_size.k(),
+                    NoEvent::new(),
+                    &partition_scheduler,
+                );
+            }
             lhs_reader.advance_view();
             rhs_reader.advance_view();
             if comptime!(profile) {
@@ -226,17 +239,9 @@ where
                 p_t = t;
             }
         }
+        let mut p_loop_end = 0u64;
         if comptime!(profile) {
-            if UNIT_POS == 0 && CUBE_POS % 61 == 0 {
-                debug_print!(
-                    "CLKPROF loops=%u wait1=%lu load=%lu wait2=%lu mma=%lu\n",
-                    num_loops as u32,
-                    p_wait1,
-                    p_load,
-                    p_wait2,
-                    p_mma
-                );
-            }
+            p_loop_end = read_device_clock();
         }
 
         // Frees the input stages for reuse. The `sync_cube` is required to ensure other planes
@@ -268,6 +273,21 @@ where
             stage_shared.partition_size.m(),
             stage_shared.partition_size.n(),
         );
+        if comptime!(profile) {
+            if UNIT_POS == 0 && CUBE_POS % 61 == 0 {
+                let p_end = read_device_clock();
+                debug_print!(
+                    "CLKPROF loops=%u wait1=%lu load=%lu wait2=%lu mma=%lu pro=%lu epi=%lu\n",
+                    num_loops as u32,
+                    p_wait1,
+                    p_load,
+                    p_wait2,
+                    p_mma,
+                    p_loop_start - p_begin,
+                    p_end - p_loop_end
+                );
+            }
+        }
     }
 
     fn init_lhs_global_reader(

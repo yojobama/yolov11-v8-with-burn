@@ -1585,3 +1585,59 @@ iterations, warm tune database, idle GPU:
 Editing it with the C sqlite library (a checkpoint, then deletes) left the `-tshm` pointing at WAL frames that no
 longer existed. CubeCL then opened the file read-only, silently: nothing new was saved, and every run re-tuned.
 Removing that `-tshm` (with an empty WAL) fixed it. Read copies of the file instead.
+
+### Round 30: fp8 inference re-measured, and where the GEMM time goes
+
+**fp8 inference after the select fix (round 29)**, forward, b8 640 px, 3 interleaved rounds of 1000 iterations:
+
+| forward | f16 | fp8 before (round 28) | fp8 now |
+|---|---|---|---|
+| YOLOv8n | 10.2-10.4 ms | 8.5-8.6 ms | 7.6-7.7 ms (-26 % vs f16) |
+| YOLO11n | 10.2-10.3 ms | 8.6-9.0 ms | 8.0-8.3 ms (-22 %) |
+
+The select fix (e4m3 padding selects through f32) was costing the inference GEMMs ~10 %.
+
+**Why fp8 training is not faster: the GEMMs.** Matrix-unit peak on this GPU is 52 TFLOP/s f16 and 104 e4m3
+(`wmma_rate`). The convolution GEMMs reach 9-12 TFLOP/s. Measured, one shape per process (`fp8_conv_g2`):
+- **Bandwidth is not the limit.** Halving the inputs' bytes (e4m3) gained ≤ 5 % (round 28). Halving the *output's*
+  bytes (e4m3 output, 33 MB less written for 64→128 1×1 at 128 px) changed nothing (233 → 235 µs).
+  (An e4m3 output needs `MatmulElems::from_globals` to accumulate in f32; it took the output type for the
+  accumulator.)
+- **Load and math do not overlap.** Ablation with `CUBEK_SKIP_LOAD=1` / `CUBEK_SKIP_MMA=1` (diagnostic switches in
+  the simple matmul loop; results are wrong, only the time is read), µs, steady state; "neither" is the
+  launch/epilogue floor:
+
+  | shape (b8) | normal | no load | no MMA | neither |
+  |---|---|---|---|---|
+  | 64→64 3×3, 128 px | 692 | 316 | 429 | 52 |
+  | 128→128 3×3, 64 px | 613 | 325 | 373 | 40 |
+  | 256→128 1×1, 64 px | 186 | 103 | 107 | 34 |
+
+  The load part (normal - no load) and the math part (normal - no MMA) add up to normal - floor (376 + 263 = 639
+  against 640): serialised. Their `max` would be ~40 % lower. The math part alone is already ~36 TFLOP/s, 70 % of
+  the f16 peak, so the *load side* is what is far from its limit, and an fp8 GEMM cannot show its 2× until it is.
+- **The loop, per workgroup** (`CUBEK_CLOCK_PROFILE=1`, now also timing prologue and epilogue): ≥ 3 k-stages: 90-98 %
+  of a workgroup's time in the loop, ~700 clock ticks per iteration whatever the shape; 1-2 stages: prologue and
+  epilogue are 20-30 %. Inside the loop: global→LDS load 51 %, wait for the previous MMA 14 %, wait for the load 11 %,
+  MMA issue 19 % (WMMA issues asynchronously, so "MMA" is issue time, not completion).
+- **Occupancy** (`RADV_DEBUG=shaderstats`): the GEMM kernel is 180 VGPRs, 28 KB LDS, no spills, 8 waves per SIMD.
+- **The ISA** (`RADV_DEBUG=shaders`): per iteration, 24 `global_load_b64` (never `b128`), wait for all of them, barrier,
+  12 `ds_store_b128`, barrier, 64 `ds_load_b64`, 64 WMMA. A wave cannot overlap its own loads with its own math.
+
+**Tried, no gain** (patch kept in `vendor/patches-not-applied/`):
+- **Register prefetch** (AMD's RDNA4 conv PRs use it): next tile's global reads into registers before the current
+  math, stored after the next barrier. With the bounds-select kept (`read_checked`), ACO waits for the load right at
+  the select (it consumes the loaded register), so the loads are never in flight across the math. With an unchecked
+  load (valid only without padding), the ISA does keep them in flight, yet it was 5-10 % *slower* on 8-16 iteration
+  1×1 shapes (and 40 % slower on one), after peeling the prologue duplicated the address arithmetic (+500
+  instructions).
+- **128-bit global accesses.** An 8 × f16 vector is split into two 64-bit accesses (Vulkan SPIR-V vectors have at most
+  4 components); declaring 16-byte alignment on the first piece changes nothing, the driver does not merge them. A
+  native `Vector<u32, 4>` does compile to `dwordx4`, but a 128 MiB copy runs at the same ~292 GB/s either way
+  (`vec_load.rs`), so merging would not help bandwidth-bound kernels.
+
+**Open.** The serialised load/math phases are a ~40 % GEMM ceiling. Getting it needs loads in flight across the
+math *with* bounds masking deferred past the wait (a raw masked view read in cubecl-std, applied at the store), or
+a different loop structure (producer/consumer planes). For wave-level evidence of what a stalled wave waits on, an
+SQTT capture (`MESA_VK_TRACE=rgp`) read with a third-party tool such as OpenRGP was the plan; building that tool
+here was declined by the sandbox, so it has not been done.

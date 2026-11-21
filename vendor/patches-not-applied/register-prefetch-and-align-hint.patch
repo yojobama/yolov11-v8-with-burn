@@ -1,0 +1,876 @@
+diff --git a/Cargo.toml b/Cargo.toml
+index d21644b..7a9fdfe 100644
+--- a/Cargo.toml
++++ b/Cargo.toml
+@@ -35,3 +35,4 @@ burn-tensor = { path = "vendor/burn-tensor" }
+ burn-instrument = { path = "vendor/burn-instrument" }
+ burn-store = { path = "vendor/burn-store" }
+ burn-ir = { path = "vendor/burn-ir" }
++cubecl-std = { path = "vendor/cubecl-std" }
+diff --git a/crates/yolo-kernels/src/lib.rs b/crates/yolo-kernels/src/lib.rs
+index 3b9e59c..a70bf4a 100644
+--- a/crates/yolo-kernels/src/lib.rs
++++ b/crates/yolo-kernels/src/lib.rs
+@@ -833,6 +833,10 @@ pub fn configure_cubecl(fresh_autotune: bool) {
+     if std::env::var_os("YOLO_AMP").is_some_and(|v| v != "0") {
+         cfg.environment.name = format!("{}-amp", cfg.environment.name);
+     }
++    // `CUBEK_REG_PREFETCH=1` changes every matmul kernel's code without changing its id (and the tuned winners)
++    if std::env::var_os("CUBEK_REG_PREFETCH").is_some_and(|v| v != "0") {
++        cfg.environment.name = format!("{}-regpf", cfg.environment.name);
++    }
+     if std::env::var_os("YOLO_NO_KERNEL_CACHE").is_none() {
+         cfg.compilation.cache = true;
+     }
+diff --git a/vendor/cubecl-core/src/post_processing/unroll.rs b/vendor/cubecl-core/src/post_processing/unroll.rs
+index 3007480..2129226 100644
+--- a/vendor/cubecl-core/src/post_processing/unroll.rs
++++ b/vendor/cubecl-core/src/post_processing/unroll.rs
+@@ -9,7 +9,7 @@ use cubecl_ir::{
+         general::{CopyOp, ReinterpretCastOp, SelectOp},
+         math::{FAddOp, IAddOp, IMulOp, UDivOp, URemOp},
+         matrix,
+-        memory::{DeclareVariableOp, IndexOp},
++        memory::{ATTR_KEY_ALIGN_HINT, DeclareVariableOp, IndexOp, LoadOp as MemLoadOp, StoreOp as MemStoreOp},
+         vector::{
+             CompositeConstructOp, CompositeExtractOp, CompositeInsertOp, FDotOp, FSumOp, ISumOp, SDotOp,
+             UDotOp, VectorExtractDynamicOp, VectorInsertDynamicOp,
+@@ -638,6 +638,14 @@ fn unroll_default(ctx: &mut Context, state: &mut UnrollState, op: Ptr<Operation>
+         .map(|it| unroll_ty(ctx, it, state.max_vector_size))
+         .collect::<Vec<_>>();
+     let mut new_results = vec![];
++    // the alignment of the whole access, to hand to its first piece (see `ATTR_KEY_ALIGN_HINT`)
++    let wide_align = if op.is_op::<MemLoadOp>(ctx) {
++        Some(op.deref(ctx).get_result(0).align(ctx))
++    } else if op.is_op::<MemStoreOp>(ctx) {
++        Some(op.deref(ctx).get_operand(1).align(ctx))
++    } else {
++        None
++    };
+ 
+     for unroll_idx in 0..factor {
+         let opds = op.operands(ctx).into_iter().map(|opd| {
+@@ -651,6 +659,12 @@ fn unroll_default(ctx: &mut Context, state: &mut UnrollState, op: Ptr<Operation>
+         let new_op = rematerialize.materialize(ctx, new_out_ty.clone(), opds.collect(), attrs);
+         new_results.extend(new_op.deref(ctx).results());
+         new_op.insert_before(ctx, op);
++        if wide_align.is_some() && std::env::var_os("CUBECL_ALIGN_DEBUG").is_some() {
++            std::eprintln!("UNROLL piece {unroll_idx}/{factor} align {:?}", wide_align);
++        }
++        if let (_, Some(align)) = (unroll_idx, wide_align) { // DIAGNOSTIC: every piece
++            new_op.set_attr(ctx, &ATTR_KEY_ALIGN_HINT, IndexAttr::new(align));
++        }
+     }
+ 
+     if !new_results.is_empty() {
+diff --git a/vendor/cubecl-ir/src/dialect/memory.rs b/vendor/cubecl-ir/src/dialect/memory.rs
+index d74a0f2..1bff8d1 100644
+--- a/vendor/cubecl-ir/src/dialect/memory.rs
++++ b/vendor/cubecl-ir/src/dialect/memory.rs
+@@ -363,6 +363,14 @@ fn indexed_ptr_ty(ctx: &Context, base: &Value) -> TypeHandle {
+ #[error("Register Promotion: Allocation info provided is not related to this operation")]
+ pub struct UnrelatedAllocInfo;
+ 
++pliron::dict_key!(
++    /// Local patch (burn-test): the alignment, in bytes, a load or store may declare for its access, when it is larger
++    /// than its own type's: the unroller sets it on the first piece of a wide access it splits (the piece sits at the
++    /// original vector's address, which is aligned to the whole vector), so the driver's compiler can merge the pieces
++    /// back into one wide instruction.
++    ATTR_KEY_ALIGN_HINT, "align_hint"
++);
++
+ #[cube_op(name = "memory.load")]
+ #[result_ty(from_inputs = ptr_value_ty)]
+ #[op_interfaces(Deterministic, OperandNOfType<0, PointerType>, TriviallyUnrollable)]
+diff --git a/vendor/cubecl-spirv/src/ops/memory.rs b/vendor/cubecl-spirv/src/ops/memory.rs
+index f385219..9a71f46 100644
+--- a/vendor/cubecl-spirv/src/ops/memory.rs
++++ b/vendor/cubecl-spirv/src/ops/memory.rs
+@@ -101,6 +101,16 @@ impl ToSpirvDialectOp for IndexOp {
+     }
+ }
+ 
++/// Local patch (burn-test): the alignment the unroller declared for the access (`memory::ATTR_KEY_ALIGN_HINT`).
++fn align_hint(ctx: &Context, op: pliron::context::Ptr<pliron::operation::Operation>) -> Option<usize> {
++    use cubecl_ir::dialect::base::OperationPtrExt;
++    let r = op.get_attr::<cubecl_ir::attributes::IndexAttr>(ctx, &memory::ATTR_KEY_ALIGN_HINT).map(|a| a.0);
++    if std::env::var_os("CUBECL_ALIGN_DEBUG").is_some() {
++        std::eprintln!("SPIRV access hint {:?}", r);
++    }
++    r
++}
++
+ #[op_interface_impl]
+ impl ToSpirvDialectOp for memory::LoadOp {
+     fn to_spirv_dialect(
+@@ -110,7 +120,7 @@ impl ToSpirvDialectOp for memory::LoadOp {
+         _operands_info: &OperandsInfo,
+     ) -> Result<()> {
+         let ptr = self.ptr(ctx);
+-        let align = self.get_result(ctx).align(ctx) as u32;
++        let align = align_hint(ctx, self.get_operation()).unwrap_or_else(|| self.get_result(ctx).align(ctx)) as u32;
+         let ty = ty_to_spirv_dialect(ctx, self.get_result(ctx).get_type(ctx));
+         let access_chain = ops::LoadOp::new(ctx, ty, ptr, MemoryAccess::ALIGNED, Some(align));
+         rewriter.append_op(ctx, &access_chain);
+@@ -130,7 +140,7 @@ impl ToSpirvDialectOp for memory::StoreOp {
+     ) -> Result<()> {
+         let ptr = self.ptr(ctx);
+         let value = self.value(ctx);
+-        let align = value.align(ctx) as u32;
++        let align = align_hint(ctx, self.get_operation()).unwrap_or_else(|| value.align(ctx)) as u32;
+         let access_chain = ops::StoreOp::new(ctx, ptr, value, MemoryAccess::ALIGNED, Some(align));
+         rewriter.append_op(ctx, &access_chain);
+         rewriter.replace_operation(ctx, self.get_operation(), access_chain.get_operation());
+diff --git a/vendor/cubecl-wgpu/src/compute/server.rs b/vendor/cubecl-wgpu/src/compute/server.rs
+index efc3c51..b4e996a 100644
+--- a/vendor/cubecl-wgpu/src/compute/server.rs
++++ b/vendor/cubecl-wgpu/src/compute/server.rs
+@@ -907,9 +907,9 @@ impl<C: WgpuCompiler> ServerStorage for WgpuServer<C> {
+ /// Local patch (burn-test): switches that change generated code without changing a kernel's id get their own SPIR-V
+ /// cache, so a run with one setting is never served kernels compiled with another.
+ fn local_codegen_suffix() -> String {
+-    // bumped when a local patch changes the code generated for existing kernel ids (v2: minifloat selects on
++    // bumped when a local patch changes the code generated for existing kernel ids (v3: aligned first pieces of split vector accesses; v2: minifloat selects on
+     // integers, `PromoteMinifloat`)
+-    let mut suffix = String::from("_lp2");
++    let mut suffix = String::from("_lp3");
+     for (var, tag) in [
+         ("CUBECL_WGPU_MIXED_DOT", "_nomixdot"),
+         ("CUBECL_WGPU_DEVICE_CLOCK", "_noclock"),
+@@ -921,5 +921,8 @@ fn local_codegen_suffix() -> String {
+     if std::env::var("CUBEK_CLOCK_PROFILE").is_ok_and(|v| v != "0") {
+         suffix.push_str("_clkprof");
+     }
++    if std::env::var("CUBEK_REG_PREFETCH").is_ok_and(|v| v != "0") {
++        suffix.push_str("_regpf");
++    }
+     suffix
+ }
+diff --git a/vendor/cubek-convolution/src/components/global/read/strategy/async_full_cyclic.rs b/vendor/cubek-convolution/src/components/global/read/strategy/async_full_cyclic.rs
+index 4d34c7a..bfdf5f6 100644
+--- a/vendor/cubek-convolution/src/components/global/read/strategy/async_full_cyclic.rs
++++ b/vendor/cubek-convolution/src/components/global/read/strategy/async_full_cyclic.rs
+@@ -179,6 +179,29 @@ impl<EG: Numeric, NG: Size, ES: Numeric, NS: Size, TO: TilingOrder>
+     fn task_count(this: &Self) -> comptime_type!(u32) {
+         this.num_tasks_per_unit
+     }
++
++    // Local patch (burn-test): no split of a task into global read and shared-memory write
++    fn supports_prefetch() -> comptime_type!(bool) {
++        false
++    }
++
++    fn fetch_task(
++        _this: &mut Self,
++        #[comptime] _task_id: u32,
++        _global_iter: &GlobalIterator<Vector<EG, NG>>,
++        _regs: &mut Array<Vector<EG, NG>>,
++        #[comptime] _config: GlobalReaderConfig,
++    ) {
++    }
++
++    fn store_task(
++        _this: &mut Self,
++        #[comptime] _task_id: u32,
++        _regs: &Array<Vector<EG, NG>>,
++        _stage: &mut StridedStageMemory<ES, NS, ContiguousTilingLayout<TO>>,
++        #[comptime] _config: GlobalReaderConfig,
++    ) {
++    }
+ }
+ 
+ #[cube]
+diff --git a/vendor/cubek-convolution/src/components/global/read/strategy/async_full_strided.rs b/vendor/cubek-convolution/src/components/global/read/strategy/async_full_strided.rs
+index 8a641a6..b0e713c 100644
+--- a/vendor/cubek-convolution/src/components/global/read/strategy/async_full_strided.rs
++++ b/vendor/cubek-convolution/src/components/global/read/strategy/async_full_strided.rs
+@@ -152,6 +152,29 @@ impl<EG: Numeric, NG: Size, ES: Numeric, NS: Size>
+     fn task_count(this: &Self) -> comptime_type!(u32) {
+         this.num_tasks_per_unit
+     }
++
++    // Local patch (burn-test): no split of a task into global read and shared-memory write
++    fn supports_prefetch() -> comptime_type!(bool) {
++        false
++    }
++
++    fn fetch_task(
++        _this: &mut Self,
++        #[comptime] _task_id: u32,
++        _global_iter: &GlobalIterator<Vector<EG, NG>>,
++        _regs: &mut Array<Vector<EG, NG>>,
++        #[comptime] _config: GlobalReaderConfig,
++    ) {
++    }
++
++    fn store_task(
++        _this: &mut Self,
++        #[comptime] _task_id: u32,
++        _regs: &Array<Vector<EG, NG>>,
++        _stage: &mut StridedStageMemory<ES, NS, StridedTilingLayout>,
++        #[comptime] _config: GlobalReaderConfig,
++    ) {
++    }
+ }
+ 
+ #[cube]
+diff --git a/vendor/cubek-convolution/src/components/global/read/strategy/sync_bias.rs b/vendor/cubek-convolution/src/components/global/read/strategy/sync_bias.rs
+index 86e8d35..da07006 100644
+--- a/vendor/cubek-convolution/src/components/global/read/strategy/sync_bias.rs
++++ b/vendor/cubek-convolution/src/components/global/read/strategy/sync_bias.rs
+@@ -140,6 +140,29 @@ impl<EG: Numeric, NG: Size, ES: Numeric, NS: Size>
+     fn task_count(this: &Self) -> comptime_type!(u32) {
+         this.num_tasks_per_unit
+     }
++
++    // Local patch (burn-test): no split of a task into global read and shared-memory write
++    fn supports_prefetch() -> comptime_type!(bool) {
++        false
++    }
++
++    fn fetch_task(
++        _this: &mut Self,
++        #[comptime] _task_id: u32,
++        _global_iter: &GlobalIterator<Vector<EG, NG>>,
++        _regs: &mut Array<Vector<EG, NG>>,
++        #[comptime] _config: GlobalReaderConfig,
++    ) {
++    }
++
++    fn store_task(
++        _this: &mut Self,
++        #[comptime] _task_id: u32,
++        _regs: &Array<Vector<EG, NG>>,
++        _stage: &mut BiasStageMemory<ES, NS>,
++        #[comptime] _config: GlobalReaderConfig,
++    ) {
++    }
+ }
+ 
+ #[cube]
+diff --git a/vendor/cubek-matmul/src/definition/elems.rs b/vendor/cubek-matmul/src/definition/elems.rs
+index 3b823f6..17a72a6 100644
+--- a/vendor/cubek-matmul/src/definition/elems.rs
++++ b/vendor/cubek-matmul/src/definition/elems.rs
+@@ -27,8 +27,14 @@ pub struct MatmulGlobalElems {
+ 
+ impl MatmulElems {
+     pub fn from_globals(global_elems: &MatmulGlobalElems) -> Self {
++        // Local patch (burn-test): an e4m3/e5m2 output accumulates in f32 too (fp8 training writes the pre-BatchNorm
++        // convolution output as e4m3)
++        let is_fp8 = |t: ElemType| {
++            matches!(t, ElemType::Float(cubecl::ir::FloatKind::E4M3 | cubecl::ir::FloatKind::E5M2))
++        };
+         let acc_type = if global_elems.out == half::f16::elem_type_native()
+             || global_elems.out == half::bf16::elem_type_native()
++            || is_fp8(global_elems.out)
+         {
+             f32::elem_type_native()
+         } else {
+diff --git a/vendor/cubek-matmul/src/multi_level/components/global/read/reader/full_reader.rs b/vendor/cubek-matmul/src/multi_level/components/global/read/reader/full_reader.rs
+index 48d2051..c48f936 100644
+--- a/vendor/cubek-matmul/src/multi_level/components/global/read/reader/full_reader.rs
++++ b/vendor/cubek-matmul/src/multi_level/components/global/read/reader/full_reader.rs
+@@ -127,6 +127,52 @@ impl<
+         self.global_iter.advance();
+     }
+ 
++    /// Local patch (burn-test): whether the loading strategy can split a load into a global read into registers and a
++    /// store to the stage ([`LoadingJob::fetch_task`]).
++    pub fn can_prefetch(&self, #[comptime] config: GlobalReaderConfig) -> comptime_type!(bool) {
++        let _ = config;
++        L::Job::<EG, NG, ES, NS>::supports_prefetch()
++    }
++
++    /// Local patch (burn-test): registers for one tile's worth of this unit's loads.
++    pub fn new_prefetch_regs(&self, #[comptime] config: GlobalReaderConfig) -> Array<Vector<EG, NG>> {
++        let job = self
++            .loading_job
++            .clone()
++            .unwrap_or_else(|| L::new_job::<EG, NG, ES, NS>(self.runtime_config.clone(), config));
++        let len = L::Job::task_count(&job);
++        let size = comptime!(len as usize);
++        Array::new(size)
++    }
++
++    /// Local patch (burn-test): issue the global reads of the tile at the current view position into `regs`.
++    pub fn fetch_stage(&mut self, regs: &mut Array<Vector<EG, NG>>, #[comptime] config: GlobalReaderConfig) {
++        let mut loading_job = self
++            .loading_job
++            .clone()
++            .unwrap_or_else(|| L::new_job::<EG, NG, ES, NS>(self.runtime_config.clone(), config));
++        let len = L::Job::task_count(&loading_job);
++
++        #[unroll]
++        for task_id in 0..len {
++            L::Job::<EG, NG, ES, NS>::fetch_task(&mut loading_job, task_id, &self.global_iter, regs, config);
++        }
++    }
++
++    /// Local patch (burn-test): write `regs` (filled by [`fetch_stage`](Self::fetch_stage)) to the stage.
++    pub fn store_stage(&mut self, regs: &Array<Vector<EG, NG>>, #[comptime] config: GlobalReaderConfig) {
++        let mut loading_job = self
++            .loading_job
++            .clone()
++            .unwrap_or_else(|| L::new_job::<EG, NG, ES, NS>(self.runtime_config.clone(), config));
++        let len = L::Job::task_count(&loading_job);
++
++        #[unroll]
++        for task_id in 0..len {
++            L::Job::<EG, NG, ES, NS>::store_task(&mut loading_job, task_id, regs, &mut self.stage, config);
++        }
++    }
++
+     /// Accomplish the entire job of loading data into the stage memory
+     pub fn load_stage(
+         &mut self,
+diff --git a/vendor/cubek-matmul/src/multi_level/components/global/read/strategy/async_full_cyclic.rs b/vendor/cubek-matmul/src/multi_level/components/global/read/strategy/async_full_cyclic.rs
+index 17c7e84..3174b32 100644
+--- a/vendor/cubek-matmul/src/multi_level/components/global/read/strategy/async_full_cyclic.rs
++++ b/vendor/cubek-matmul/src/multi_level/components/global/read/strategy/async_full_cyclic.rs
+@@ -197,6 +197,29 @@ impl<EG: Numeric, NG: Size, ES: Numeric, NS: Size, TO: TilingOrder>
+     fn task_count(this: &Self) -> comptime_type!(u32) {
+         this.num_tasks_per_unit
+     }
++
++    // Local patch (burn-test): no split of a task into global read and shared-memory write
++    fn supports_prefetch() -> comptime_type!(bool) {
++        false
++    }
++
++    fn fetch_task(
++        _this: &mut Self,
++        #[comptime] _task_id: u32,
++        _global_iter: &GlobalIterator<Vector<EG, NG>>,
++        _regs: &mut Array<Vector<EG, NG>>,
++        #[comptime] _config: GlobalReaderConfig,
++    ) {
++    }
++
++    fn store_task(
++        _this: &mut Self,
++        #[comptime] _task_id: u32,
++        _regs: &Array<Vector<EG, NG>>,
++        _stage: &mut StridedStageMemory<ES, NS, ContiguousTilingLayout<TO>>,
++        #[comptime] _config: GlobalReaderConfig,
++    ) {
++    }
+ }
+ 
+ #[cube]
+diff --git a/vendor/cubek-matmul/src/multi_level/components/global/read/strategy/async_full_strided.rs b/vendor/cubek-matmul/src/multi_level/components/global/read/strategy/async_full_strided.rs
+index 700ec22..74e41ae 100644
+--- a/vendor/cubek-matmul/src/multi_level/components/global/read/strategy/async_full_strided.rs
++++ b/vendor/cubek-matmul/src/multi_level/components/global/read/strategy/async_full_strided.rs
+@@ -178,6 +178,29 @@ impl<EG: Numeric, NG: Size, ES: Numeric, NS: Size>
+     fn task_count(this: &Self) -> comptime_type!(u32) {
+         this.num_tasks_per_unit
+     }
++
++    // Local patch (burn-test): no split of a task into global read and shared-memory write
++    fn supports_prefetch() -> comptime_type!(bool) {
++        false
++    }
++
++    fn fetch_task(
++        _this: &mut Self,
++        #[comptime] _task_id: u32,
++        _global_iter: &GlobalIterator<Vector<EG, NG>>,
++        _regs: &mut Array<Vector<EG, NG>>,
++        #[comptime] _config: GlobalReaderConfig,
++    ) {
++    }
++
++    fn store_task(
++        _this: &mut Self,
++        #[comptime] _task_id: u32,
++        _regs: &Array<Vector<EG, NG>>,
++        _stage: &mut StridedStageMemory<ES, NS, StridedTilingLayout>,
++        #[comptime] _config: GlobalReaderConfig,
++    ) {
++    }
+ }
+ 
+ #[cube]
+diff --git a/vendor/cubek-matmul/src/multi_level/components/global/read/strategy/async_full_tma.rs b/vendor/cubek-matmul/src/multi_level/components/global/read/strategy/async_full_tma.rs
+index 57d2bf8..3e312a8 100644
+--- a/vendor/cubek-matmul/src/multi_level/components/global/read/strategy/async_full_tma.rs
++++ b/vendor/cubek-matmul/src/multi_level/components/global/read/strategy/async_full_tma.rs
+@@ -154,4 +154,27 @@ impl<EG: Numeric, NG: Size, ES: Numeric, NS: Size>
+     fn task_count(this: &Self) -> comptime_type!(u32) {
+         this.num_tasks
+     }
++
++    // Local patch (burn-test): no split of a task into global read and shared-memory write
++    fn supports_prefetch() -> comptime_type!(bool) {
++        false
++    }
++
++    fn fetch_task(
++        _this: &mut Self,
++        #[comptime] _task_id: u32,
++        _global_iter: &GlobalIterator<Vector<EG, NG>>,
++        _regs: &mut Array<Vector<EG, NG>>,
++        #[comptime] _config: GlobalReaderConfig,
++    ) {
++    }
++
++    fn store_task(
++        _this: &mut Self,
++        #[comptime] _task_id: u32,
++        _regs: &Array<Vector<EG, NG>>,
++        _stage: &mut StridedStageMemory<ES, NS, TmaTilingLayout>,
++        #[comptime] _config: GlobalReaderConfig,
++    ) {
++    }
+ }
+diff --git a/vendor/cubek-matmul/src/multi_level/components/global/read/strategy/async_partial_cyclic.rs b/vendor/cubek-matmul/src/multi_level/components/global/read/strategy/async_partial_cyclic.rs
+index 345c511..7df36f1 100644
+--- a/vendor/cubek-matmul/src/multi_level/components/global/read/strategy/async_partial_cyclic.rs
++++ b/vendor/cubek-matmul/src/multi_level/components/global/read/strategy/async_partial_cyclic.rs
+@@ -227,6 +227,29 @@ impl<EG: Numeric, NG: Size, ES: Numeric, NS: Size, TO: TilingOrder>
+     fn task_count(this: &Self) -> comptime_type!(u32) {
+         this.num_tasks_per_unit
+     }
++
++    // Local patch (burn-test): no split of a task into global read and shared-memory write
++    fn supports_prefetch() -> comptime_type!(bool) {
++        false
++    }
++
++    fn fetch_task(
++        _this: &mut Self,
++        #[comptime] _task_id: u32,
++        _global_iter: &GlobalIterator<Vector<EG, NG>>,
++        _regs: &mut Array<Vector<EG, NG>>,
++        #[comptime] _config: GlobalReaderConfig,
++    ) {
++    }
++
++    fn store_task(
++        _this: &mut Self,
++        #[comptime] _task_id: u32,
++        _regs: &Array<Vector<EG, NG>>,
++        _stage: &mut StridedStageMemory<ES, NS, ContiguousTilingLayout<TO>>,
++        #[comptime] _config: GlobalReaderConfig,
++    ) {
++    }
+ }
+ 
+ #[cube]
+diff --git a/vendor/cubek-matmul/src/multi_level/components/global/read/strategy/async_partial_strided.rs b/vendor/cubek-matmul/src/multi_level/components/global/read/strategy/async_partial_strided.rs
+index d76487d..035dc57 100644
+--- a/vendor/cubek-matmul/src/multi_level/components/global/read/strategy/async_partial_strided.rs
++++ b/vendor/cubek-matmul/src/multi_level/components/global/read/strategy/async_partial_strided.rs
+@@ -184,6 +184,29 @@ impl<EG: Numeric, NG: Size, ES: Numeric, NS: Size>
+     fn task_count(this: &Self) -> comptime_type!(u32) {
+         this.num_tasks_per_unit
+     }
++
++    // Local patch (burn-test): no split of a task into global read and shared-memory write
++    fn supports_prefetch() -> comptime_type!(bool) {
++        false
++    }
++
++    fn fetch_task(
++        _this: &mut Self,
++        #[comptime] _task_id: u32,
++        _global_iter: &GlobalIterator<Vector<EG, NG>>,
++        _regs: &mut Array<Vector<EG, NG>>,
++        #[comptime] _config: GlobalReaderConfig,
++    ) {
++    }
++
++    fn store_task(
++        _this: &mut Self,
++        #[comptime] _task_id: u32,
++        _regs: &Array<Vector<EG, NG>>,
++        _stage: &mut StridedStageMemory<ES, NS, StridedTilingLayout>,
++        #[comptime] _config: GlobalReaderConfig,
++    ) {
++    }
+ }
+ 
+ #[cube]
+diff --git a/vendor/cubek-matmul/src/multi_level/components/global/read/strategy/async_partial_tma.rs b/vendor/cubek-matmul/src/multi_level/components/global/read/strategy/async_partial_tma.rs
+index a3e01c3..6f5d12a 100644
+--- a/vendor/cubek-matmul/src/multi_level/components/global/read/strategy/async_partial_tma.rs
++++ b/vendor/cubek-matmul/src/multi_level/components/global/read/strategy/async_partial_tma.rs
+@@ -171,6 +171,29 @@ impl<EG: Numeric, NG: Size, ES: Numeric, NS: Size>
+     fn task_count(this: &Self) -> comptime_type!(u32) {
+         this.num_tasks
+     }
++
++    // Local patch (burn-test): no split of a task into global read and shared-memory write
++    fn supports_prefetch() -> comptime_type!(bool) {
++        false
++    }
++
++    fn fetch_task(
++        _this: &mut Self,
++        #[comptime] _task_id: u32,
++        _global_iter: &GlobalIterator<Vector<EG, NG>>,
++        _regs: &mut Array<Vector<EG, NG>>,
++        #[comptime] _config: GlobalReaderConfig,
++    ) {
++    }
++
++    fn store_task(
++        _this: &mut Self,
++        #[comptime] _task_id: u32,
++        _regs: &Array<Vector<EG, NG>>,
++        _stage: &mut StridedStageMemory<ES, NS, TmaTilingLayout>,
++        #[comptime] _config: GlobalReaderConfig,
++    ) {
++    }
+ }
+ 
+ #[cube]
+diff --git a/vendor/cubek-matmul/src/multi_level/components/global/read/strategy/base.rs b/vendor/cubek-matmul/src/multi_level/components/global/read/strategy/base.rs
+index d57088c..bb3eef2 100644
+--- a/vendor/cubek-matmul/src/multi_level/components/global/read/strategy/base.rs
++++ b/vendor/cubek-matmul/src/multi_level/components/global/read/strategy/base.rs
+@@ -45,6 +45,33 @@ pub trait LoadingJob<
+ 
+     /// Get the number of tasks
+     fn task_count(this: &Self) -> comptime_type!(u32);
++
++    /// Local patch (burn-test): whether [`fetch_task`](Self::fetch_task) / [`store_task`](Self::store_task) split a
++    /// task into its global read (into `regs`) and its shared-memory write. Default: no, the task is atomic.
++    fn supports_prefetch() -> comptime_type!(bool) {
++        false
++    }
++
++    /// Local patch (burn-test): the first half of task `task_id`: read its vector from global memory into
++    /// `regs[task_id]` without storing it, so the read can be in flight during the matrix multiplication.
++    fn fetch_task(
++        _this: &mut Self,
++        #[comptime] _task_id: u32,
++        _global_iter: &GlobalIterator<Vector<EG, NG>>,
++        _regs: &mut Array<Vector<EG, NG>>,
++        #[comptime] _config: GlobalReaderConfig,
++    ) {
++    }
++
++    /// Local patch (burn-test): the second half of task `task_id`: write `regs[task_id]` to the stage.
++    fn store_task(
++        _this: &mut Self,
++        #[comptime] _task_id: u32,
++        _regs: &Array<Vector<EG, NG>>,
++        _stage: &mut <Self::Stage as StageFamily>::Stage<ES, NS, TL>,
++        #[comptime] _config: GlobalReaderConfig,
++    ) {
++    }
+ }
+ 
+ /// A synchronization strategy determines the type of synchronization object, how to create it and
+diff --git a/vendor/cubek-matmul/src/multi_level/components/global/read/strategy/sync_full_cyclic.rs b/vendor/cubek-matmul/src/multi_level/components/global/read/strategy/sync_full_cyclic.rs
+index fb23ed1..12c588e 100644
+--- a/vendor/cubek-matmul/src/multi_level/components/global/read/strategy/sync_full_cyclic.rs
++++ b/vendor/cubek-matmul/src/multi_level/components/global/read/strategy/sync_full_cyclic.rs
+@@ -176,6 +176,85 @@ impl<EG: Numeric, NG: Size, ES: Numeric, NS: Size, TO: TilingOrder>
+     fn task_count(this: &Self) -> comptime_type!(u32) {
+         this.num_tasks_per_unit
+     }
++
++    fn supports_prefetch() -> comptime_type!(bool) {
++        true
++    }
++
++    fn fetch_task(
++        this: &mut Self,
++        #[comptime] task_id: u32,
++        global_iter: &GlobalIterator<Vector<EG, NG>>,
++        regs: &mut Array<Vector<EG, NG>>,
++        #[comptime] config: GlobalReaderConfig,
++    ) {
++        let unit_position = this.unit_position_base + task_id * this.jump_length;
++        if comptime!(this.reader_mode == ReaderMode::Strict || this.balanced_workload) {
++            regs[task_id as usize] = fetch_vector::<EG, NG, TO>(&*this, unit_position, global_iter, config);
++        } else {
++            if unit_position < this.num_stage_elements {
++                regs[task_id as usize] = fetch_vector::<EG, NG, TO>(&*this, unit_position, global_iter, config);
++            }
++        }
++    }
++
++    fn store_task(
++        this: &mut Self,
++        #[comptime] task_id: u32,
++        regs: &Array<Vector<EG, NG>>,
++        stage: &mut StridedStageMemory<ES, NS, ContiguousTilingLayout<TO>>,
++        #[comptime] _config: GlobalReaderConfig,
++    ) {
++        let unit_position = this.unit_position_base + task_id * this.jump_length;
++        if comptime!(this.reader_mode == ReaderMode::Strict || this.balanced_workload) {
++            store_vector::<EG, NG, ES, NS, TO>(unit_position, regs[task_id as usize], stage);
++        } else {
++            if unit_position < this.num_stage_elements {
++                store_vector::<EG, NG, ES, NS, TO>(unit_position, regs[task_id as usize], stage);
++            }
++        }
++    }
++}
++
++/// Local patch (burn-test): the global read of [`load_and_store_vector`].
++#[cube]
++fn fetch_vector<EG: Numeric, NG: Size, TO: TilingOrder>(
++    job: &SyncFullCyclicJob,
++    unit_position: u32,
++    global_iter: &GlobalIterator<Vector<EG, NG>>,
++    #[comptime] config: GlobalReaderConfig,
++) -> Vector<EG, NG> {
++    let nth_tile = unit_position / job.tile_num_elements;
++    let pos_within_tile = unit_position % job.tile_num_elements;
++
++    let layout = TiledLayout::new(config.stage_ident, config.smem_config);
++    let view = global_iter.view().view(layout);
++    let tile = ContiguousTilingLayout::<TO>::to_x_y(nth_tile, config.smem_config);
++    // zero first, then a predicated load into the same register: no select consumes the loaded value, so nothing
++    // forces the compiler to wait for the read before the next instruction
++    // EXPERIMENT (`CUBEK_REG_PREFETCH=2`): unconditional unchecked load, valid only without padding or ragged edges
++    if comptime!(std::env::var("CUBEK_REG_PREFETCH").is_ok_and(|v| v == "2")) {
++        view.read_unchecked((tile, pos_within_tile))
++    } else {
++        let mut value = Vector::<EG, NG>::new(EG::from_int(0));
++        if view.is_in_bounds((tile, pos_within_tile)) {
++            value = view.read_unchecked((tile, pos_within_tile));
++        }
++        value
++    }
++}
++
++/// Local patch (burn-test): the shared-memory write of [`load_and_store_vector`].
++#[cube]
++fn store_vector<EG: Numeric, NG: Size, ES: Numeric, NS: Size, TO: TilingOrder>(
++    unit_position: u32,
++    vector_read: Vector<EG, NG>,
++    stage: &mut StridedStageMemory<ES, NS, ContiguousTilingLayout<TO>>,
++) {
++    let swizzle = stage.swizzle;
++    let slice = stage.as_slice_mut::<NS>();
++    let stage_offs = swizzle.apply(unit_position, ES::size());
++    slice[stage_offs as usize / NS::value()] = Vector::cast_from(vector_read);
+ }
+ 
+ #[cube]
+diff --git a/vendor/cubek-matmul/src/multi_level/components/global/read/strategy/sync_full_strided.rs b/vendor/cubek-matmul/src/multi_level/components/global/read/strategy/sync_full_strided.rs
+index 11b86fd..1538505 100644
+--- a/vendor/cubek-matmul/src/multi_level/components/global/read/strategy/sync_full_strided.rs
++++ b/vendor/cubek-matmul/src/multi_level/components/global/read/strategy/sync_full_strided.rs
+@@ -150,6 +150,29 @@ impl<EG: Numeric, NG: Size, ES: Numeric, NS: Size>
+     fn task_count(this: &Self) -> comptime_type!(u32) {
+         this.num_tasks_per_unit
+     }
++
++    // Local patch (burn-test): no split of a task into global read and shared-memory write
++    fn supports_prefetch() -> comptime_type!(bool) {
++        false
++    }
++
++    fn fetch_task(
++        _this: &mut Self,
++        #[comptime] _task_id: u32,
++        _global_iter: &GlobalIterator<Vector<EG, NG>>,
++        _regs: &mut Array<Vector<EG, NG>>,
++        #[comptime] _config: GlobalReaderConfig,
++    ) {
++    }
++
++    fn store_task(
++        _this: &mut Self,
++        #[comptime] _task_id: u32,
++        _regs: &Array<Vector<EG, NG>>,
++        _stage: &mut StridedStageMemory<ES, NS, StridedTilingLayout>,
++        #[comptime] _config: GlobalReaderConfig,
++    ) {
++    }
+ }
+ 
+ #[cube]
+diff --git a/vendor/cubek-matmul/src/multi_level/components/global/read/strategy/sync_full_tilewise.rs b/vendor/cubek-matmul/src/multi_level/components/global/read/strategy/sync_full_tilewise.rs
+index baf650b..f8f99b0 100644
+--- a/vendor/cubek-matmul/src/multi_level/components/global/read/strategy/sync_full_tilewise.rs
++++ b/vendor/cubek-matmul/src/multi_level/components/global/read/strategy/sync_full_tilewise.rs
+@@ -182,6 +182,29 @@ impl<EG: Numeric, NG: Size, ES: Numeric, NS: Size, TO: TilingOrder>
+     fn task_count(this: &Self) -> comptime_type!(u32) {
+         this.num_vectors_per_unit
+     }
++
++    // Local patch (burn-test): no split of a task into global read and shared-memory write
++    fn supports_prefetch() -> comptime_type!(bool) {
++        false
++    }
++
++    fn fetch_task(
++        _this: &mut Self,
++        #[comptime] _task_id: u32,
++        _global_iter: &GlobalIterator<Vector<EG, NG>>,
++        _regs: &mut Array<Vector<EG, NG>>,
++        #[comptime] _config: GlobalReaderConfig,
++    ) {
++    }
++
++    fn store_task(
++        _this: &mut Self,
++        #[comptime] _task_id: u32,
++        _regs: &Array<Vector<EG, NG>>,
++        _stage: &mut StridedStageMemory<ES, NS, ContiguousTilingLayout<TO>>,
++        #[comptime] _config: GlobalReaderConfig,
++    ) {
++    }
+ }
+ 
+ #[cube]
+diff --git a/vendor/cubek-matmul/src/multi_level/components/global/read/strategy/sync_partial_cyclic.rs b/vendor/cubek-matmul/src/multi_level/components/global/read/strategy/sync_partial_cyclic.rs
+index b244d72..a4f222d 100644
+--- a/vendor/cubek-matmul/src/multi_level/components/global/read/strategy/sync_partial_cyclic.rs
++++ b/vendor/cubek-matmul/src/multi_level/components/global/read/strategy/sync_partial_cyclic.rs
+@@ -199,6 +199,29 @@ impl<EG: Numeric, NG: Size, ES: Numeric, NS: Size, TO: TilingOrder>
+     fn task_count(this: &Self) -> comptime_type!(u32) {
+         this.num_tasks_per_unit
+     }
++
++    // Local patch (burn-test): no split of a task into global read and shared-memory write
++    fn supports_prefetch() -> comptime_type!(bool) {
++        false
++    }
++
++    fn fetch_task(
++        _this: &mut Self,
++        #[comptime] _task_id: u32,
++        _global_iter: &GlobalIterator<Vector<EG, NG>>,
++        _regs: &mut Array<Vector<EG, NG>>,
++        #[comptime] _config: GlobalReaderConfig,
++    ) {
++    }
++
++    fn store_task(
++        _this: &mut Self,
++        #[comptime] _task_id: u32,
++        _regs: &Array<Vector<EG, NG>>,
++        _stage: &mut StridedStageMemory<ES, NS, ContiguousTilingLayout<TO>>,
++        #[comptime] _config: GlobalReaderConfig,
++    ) {
++    }
+ }
+ 
+ #[cube]
+diff --git a/vendor/cubek-matmul/src/multi_level/components/global/single_stage/simple/matmul.rs b/vendor/cubek-matmul/src/multi_level/components/global/single_stage/simple/matmul.rs
+index 6262b4e..04bd45d 100644
+--- a/vendor/cubek-matmul/src/multi_level/components/global/single_stage/simple/matmul.rs
++++ b/vendor/cubek-matmul/src/multi_level/components/global/single_stage/simple/matmul.rs
+@@ -114,6 +114,11 @@ where
+             comptime!(return);
+         }
+ 
++        let profile_start = comptime!(std::env::var("CUBEK_CLOCK_PROFILE").is_ok_and(|v| v != "0"));
++        let mut p_begin = 0u64;
++        if comptime!(profile_start) {
++            p_begin = read_device_clock();
++        }
+         let k_step = config.stage_config.elements_in_stage_k();
+         let range = k_range.1 - k_range.0;
+         let num_loops = range.div_ceil(k_step);
+@@ -182,9 +187,58 @@ where
+         let mut p_wait2 = 0u64;
+         let mut p_mma = 0u64;
+         let mut p_t = 0u64;
++        let mut p_loop_start = 0u64;
+         if comptime!(profile) {
+             p_t = read_device_clock();
++            p_loop_start = p_t;
+         }
++        // Local patch (burn-test): `CUBEK_REG_PREFETCH=1` (read when the kernel is compiled) software-pipelines the loop
++        // through registers, as AMD's RDNA4 GEMMs do: the global reads of the next k-tile are issued into registers
++        // before the matrix multiplication of the current one, and written to shared memory after the next barrier, so
++        // a wave's own math covers its global-read latency (a wave otherwise waits for its reads before it can store
++        // them and start the math; only other waves on the SIMD fill that gap). Strategies that cannot split a load
++        // (`LoadingJob::supports_prefetch`) keep the plain loop. One shared-memory stage and the same two barriers per
++        // iteration.
++        let want_prefetch = comptime!(std::env::var("CUBEK_REG_PREFETCH").is_ok_and(|v| v != "0"));
++        let can_prefetch_lhs = lhs_reader.can_prefetch(config.lhs_reader_config);
++        let can_prefetch_rhs = rhs_reader.can_prefetch(config.rhs_reader_config);
++        let prefetch = comptime!(want_prefetch && can_prefetch_lhs && can_prefetch_rhs);
++        if comptime!(prefetch) {
++            let mut lhs_regs = lhs_reader.new_prefetch_regs(config.lhs_reader_config);
++            let mut rhs_regs = rhs_reader.new_prefetch_regs(config.rhs_reader_config);
++            if num_loops > 0 {
++                lhs_reader.fetch_stage(&mut lhs_regs, config.lhs_reader_config);
++                rhs_reader.fetch_stage(&mut rhs_regs, config.rhs_reader_config);
++                lhs_reader.advance_view();
++                rhs_reader.advance_view();
++            }
++            for _ in 0..num_loops {
++                // every wave is done reading the stage (the previous iteration's math)
++                sync_cube();
++                lhs_reader.store_stage(&lhs_regs, config.lhs_reader_config);
++                rhs_reader.store_stage(&rhs_regs, config.rhs_reader_config);
++                // in flight during the math below (past the last tile the views are out of bounds: zeros, never stored;
++                // unconditional, so no merge of loaded values forces a wait)
++                lhs_reader.fetch_stage(&mut lhs_regs, config.lhs_reader_config);
++                rhs_reader.fetch_stage(&mut rhs_regs, config.rhs_reader_config);
++                lhs_reader.advance_view();
++                rhs_reader.advance_view();
++                LL::SyncStrategy::sync::<MP>(&barrier, config);
++                acc.mma_partition::<
++                    LhsSE<MP>, LhsSS<MP>, LhsRE<MP>,
++                    RhsSE<MP>, RhsSS<MP>, RhsRE<MP>,
++                    NoEvent,
++                >(
++                    &lhs_stage_tile,
++                    &rhs_stage_tile,
++                    &mut a_fragment,
++                    &mut b_fragments,
++                    stage_shared.partition_size.k(),
++                    NoEvent::new(),
++                    &partition_scheduler,
++                );
++            }
++        } else {
+         for _ in 0..num_loops {
+             sync_cube();
+             if comptime!(profile) {
+@@ -226,17 +280,10 @@ where
+                 p_t = t;
+             }
+         }
++        }
++        let mut p_loop_end = 0u64;
+         if comptime!(profile) {
+-            if UNIT_POS == 0 && CUBE_POS % 61 == 0 {
+-                debug_print!(
+-                    "CLKPROF loops=%u wait1=%lu load=%lu wait2=%lu mma=%lu\n",
+-                    num_loops as u32,
+-                    p_wait1,
+-                    p_load,
+-                    p_wait2,
+-                    p_mma
+-                );
+-            }
++            p_loop_end = read_device_clock();
+         }
+ 
+         // Frees the input stages for reuse. The `sync_cube` is required to ensure other planes
+@@ -268,6 +315,21 @@ where
+             stage_shared.partition_size.m(),
+             stage_shared.partition_size.n(),
+         );
++        if comptime!(profile) {
++            if UNIT_POS == 0 && CUBE_POS % 61 == 0 {
++                let p_end = read_device_clock();
++                debug_print!(
++                    "CLKPROF loops=%u wait1=%lu load=%lu wait2=%lu mma=%lu pro=%lu epi=%lu\n",
++                    num_loops as u32,
++                    p_wait1,
++                    p_load,
++                    p_wait2,
++                    p_mma,
++                    p_loop_start - p_begin,
++                    p_end - p_loop_end
++                );
++            }
++        }
+     }
+ 
+     fn init_lhs_global_reader(

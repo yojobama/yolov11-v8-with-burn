@@ -36,15 +36,17 @@ fn g2() {
     let b = 8;
     let dev = CubeDevice::vulkan(Default::default()).expect("vulkan device");
     let opt = ConvOptions::new([s, s], [k / 2, k / 2], [1, 1], 1);
-    let dt = if cfg.ends_with("fp8") || cfg.ends_with("mixed") { DType::F8E4M3 } else { DType::F16 };
+    let dt = if cfg.ends_with("fp8") || cfg.ends_with("mixed") || cfg == "out_mixed_to8" { DType::F8E4M3 } else { DType::F16 };
     // as in the model: the activation is an NHWC buffer viewed as NCHW, the weight an NCHW parameter
     let x_nhwc = up(&dev, vals(b * hw * hw * ci, 1, 2.0), [b, hw, hw, ci], dt);
     let x = burn_cubecl::ops::permute_nhwc_to_nchw(x_nhwc.clone());
-    let w = up(&dev, vals(co * ci * k * k, 2, 4.0), [co, ci, k, k], if cfg == "out_mixed" { DType::F16 } else { dt });
+    let w = up(&dev, vals(co * ci * k * k, 2, 4.0), [co, ci, k, k], if cfg == "out_mixed" || cfg == "out_mixed_to8" { DType::F16 } else { dt });
     let run = || -> CubeTensor {
         match cfg.as_str() {
             "burn_f16" => conv::conv_forward(x.clone(), w.clone(), None, opt.clone(), conv::ConvStrategy::Autotune).unwrap(),
             "out_f16" | "out_fp8" | "out_mixed" => conv::conv_forward_out_dtype::<2>(x.clone(), w.clone(), opt.clone(), DType::F16),
+            // f16 inputs, e4m3 output / e4m3 activation with an f16 weight, e4m3 output (is the GEMM output-bound?)
+            "out_to8" | "out_mixed_to8" => conv::conv_forward_out_dtype::<2>(x.clone(), w.clone(), opt.clone(), DType::F8E4M3),
             "probe_f16" | "probe_fp8" => {
                 let w_nhwc = burn_cubecl::kernel::into_contiguous(burn_cubecl::ops::permute_nchw_to_nhwc(w.clone()));
                 let (xx, ww) = if dt == DType::F8E4M3 {
