@@ -1,0 +1,13 @@
+[package]
+name = "bench-vision"
+version = "0.1.0"
+edition.workspace = true
+publish.workspace = true
+
+[dependencies]
+burn = { workspace = true }
+burn-store = { workspace = true }
+bench-common = { workspace = true }
+
+[build-dependencies]
+burn-onnx = { workspace = true }

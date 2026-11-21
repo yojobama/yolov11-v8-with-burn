@@ -1,0 +1,19 @@
+# Cross-model benchmark workspace (README round 32). Built twice from the same sources: against upstream Burn
+# 0.23.0-pre.2 as published ("stock") and with this repository's vendored patches ("patched"); see scripts/ab.sh.
+[workspace]
+resolver = "3"
+members = ["common", "models/vision", "models/native"]
+
+[workspace.package]
+edition = "2024"
+publish = false
+
+[workspace.dependencies]
+burn = { version = "=0.23.0-pre.2", default-features = false, features = ["std", "vulkan", "autodiff", "fusion", "autotune", "store", "optim", "cubecl"] }
+burn-onnx = { version = "=0.23.0-pre.2" }
+burn-store = { version = "=0.23.0-pre.2", default-features = false, features = ["std", "pytorch"] }
+bench-common = { path = "common" }
+
+[profile.release]
+debug = false
+incremental = false
