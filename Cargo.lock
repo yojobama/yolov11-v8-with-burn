@@ -801,8 +801,6 @@ checksum = "38cd2b119d7ff14ec3b496a05a8bc75069a7a9c944395507177ad915f8ae05e8"
 [[package]]
 name = "burn-flex"
 version = "0.23.0-pre.2"
-source = "registry+https://github.com/rust-lang/crates.io-index"
-checksum = "386b0b78fc8fe4a6b604d93906b4819de33e987860ec653a2cb57500c301b992"
 dependencies = [
  "burn-backend",
  "burn-ir",
