@@ -118,6 +118,21 @@ pub fn adjust_dtypes_with_tf32(
     let tf32_dtype = tf32::elem_type_native();
     let f16_dtype = half::f16::elem_type_native();
 
+    // Local patch (burn-test): an fp8 operand against an f16/bf16 one (fp8 activations stored for training, f16
+    // weights or gradients) is converted to the other type while it is staged, so the matrix units run f16/bf16.
+    {
+        use cubecl::ir::{ElemType, FloatKind};
+        let is_fp8 = |t: ElemType| matches!(t, ElemType::Float(FloatKind::E4M3 | FloatKind::E5M2));
+        let is_half = |t: ElemType| t == f16_dtype || t == half::bf16::elem_type_native();
+        if is_fp8(dtypes.lhs_global) && is_half(dtypes.rhs_global) {
+            dtypes.lhs_stage = dtypes.rhs_global;
+            dtypes.lhs_register = dtypes.rhs_global;
+        } else if is_half(dtypes.lhs_global) && is_fp8(dtypes.rhs_global) {
+            dtypes.rhs_stage = dtypes.lhs_global;
+            dtypes.rhs_register = dtypes.lhs_global;
+        }
+    }
+
     if requires_accelerator {
         if dtypes.lhs_global == f32_dtype
             && dtypes.rhs_global == f32_dtype

@@ -63,7 +63,9 @@ fn launch_out<const N: usize>(
 }
 
 /// The forward convolution of NCHW `input` (a view of an NHWC buffer, as convolutions return them) and `weight`,
-/// with an `out_dtype` output (NCHW view of an NHWC buffer). Input and weight must have the same dtype; groups 1.
+/// with an `out_dtype` output (NCHW view of an NHWC buffer); groups 1. Input and weight may differ in dtype (fp8
+/// training: e4m3 activation, f16 weight; the e4m3 operand is converted to f16 while staged), which has its own tuner
+/// since the key holds only the input's dtype.
 pub fn conv_forward_out_dtype<const N: usize>(
     input: CubeTensor,
     weight: CubeTensor,
@@ -74,8 +76,10 @@ pub fn conv_forward_out_dtype<const N: usize>(
     let weight = permute_nchw_to_nhwc(weight);
     let client = input.client.clone();
     static TUNER: LocalTuner<CubeAutotuneKey, CubeTuneId> = local_tuner!();
+    static TUNER_MIXED: LocalTuner<CubeAutotuneKey, CubeTuneId> = local_tuner!("mixed");
+    let tuner = if input.dtype == weight.dtype { &TUNER } else { &TUNER_MIXED };
     let tune_id = CubeTuneId::new(&input.client, &input.device);
-    let tunables = TUNER.init(&tune_id, || {
+    let tunables = tuner.init(&tune_id, || {
         let mut set = TunableSet::new(create_key::<N>, create_input::<N>).with(Tunable::new(
             "out_dtype_simple_sync_cmma",
             |(input, weight, options, out_dtype)| launch_out::<N>(input, weight, options, out_dtype),
@@ -101,7 +105,7 @@ pub fn conv_forward_out_dtype<const N: usize>(
         }
         set
     });
-    let out = TUNER.execute(&tune_id, &client, tunables, (input, weight, options, out_dtype));
+    let out = tuner.execute(&tune_id, &client, tunables, (input, weight, options, out_dtype));
     permute_nhwc_to_nchw(out)
 }
 

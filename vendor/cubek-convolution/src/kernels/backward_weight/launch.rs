@@ -82,9 +82,10 @@ where
 
     let op = ConvolutionOperation::BackwardWeight;
 
-    let input_data = Rt::correct_layout(client, input.clone().into_data(), dtypes.lhs_global, op)?;
+    // local patch: lhs is the output gradient, rhs the input (see args.rs), as in split.rs
+    let input_data = Rt::correct_layout(client, input.clone().into_data(), dtypes.rhs_global, op)?;
     let out_grad_data =
-        Rt::correct_layout(client, out_grad.clone().into_data(), dtypes.rhs_global, op)?;
+        Rt::correct_layout(client, out_grad.clone().into_data(), dtypes.lhs_global, op)?;
 
     let mut input = input.clone();
     let mut out_grad = out_grad.clone();
@@ -152,8 +153,9 @@ where
     // So for the sake of selecting a vector size, the shape/strides are always row-major.
     let vector_sizes = Rt::filter_vector_sizes(AvailableVectorSizes::from_type_sizes(
         client,
-        input.data_elem_size(),
+        // local patch: lhs is the output gradient, rhs the input (upstream passed them the other way round)
         out_grad.data_elem_size(),
+        input.data_elem_size(),
         dtypes.acc_global.size(),
     ))
     .filter_lhs_with_tensor(

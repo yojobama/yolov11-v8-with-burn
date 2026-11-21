@@ -103,6 +103,10 @@ impl Branch {
         for l in self.s0.iter().chain(self.s1.iter()) {
             x = l.forward(x);
         }
+        // fp8 training: the final convolution reads f16 (its gradient stays f16)
+        if x.dtype() == burn::tensor::DType::F8E4M3 && x.device().is_autodiff() {
+            x = yolo_kernels::storage_cast(x, false);
+        }
         // Training: bias added by a custom op whose bias gradient uses a fast channel reduction (Burn's generic
         // reduce takes ~2 ms for the 80-channel class branch).
         match (&self.out.bias, x.device().is_autodiff()) {

@@ -198,6 +198,12 @@ fn main() -> Result<()> {
         anyhow::ensure!(yolo_kernels::optim::fused_optimizer_enabled(), "YOLO_AMP needs the fused kernels (unset YOLO_NO_FUSED)");
         yolo_core::blocks::set_amp(true);
     }
+    // YOLO_FP8=1 with YOLO_AMP=1 when training (or `bench --train`): e4m3 activations (see `yolo_core::blocks::set_fp8_train`); without
+    // training it selects fp8 inference (`yolo_core::blocks::fp8_inference`)
+    if matches!(cli.cmd, Cmd::Train { .. } | Cmd::Bench { train: true, .. }) && yolo_core::blocks::fp8_inference() {
+        anyhow::ensure!(yolo_core::blocks::amp_enabled(), "fp8 training (YOLO_FP8=1) needs YOLO_AMP=1");
+        yolo_core::blocks::set_fp8_train(true);
+    }
     match cli.cmd {
         Cmd::Doctor => doctor(),
         Cmd::Synth { out, train, val, size, seed } => {

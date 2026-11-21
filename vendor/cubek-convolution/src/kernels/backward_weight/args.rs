@@ -63,7 +63,8 @@ impl<A: BatchMatmulRoutine<RuntimeArgs>> ConcreteArgs<A> for TensorArgs<RuntimeA
         dtypes: &MatmulElems,
     ) -> ConvolutionProblem {
         let io_width = client.properties().io_width();
-        let channel_align = io_width as usize / dtypes.lhs_global.size_bits();
+        // the input channels are the rhs (im2col) operand's (local patch; upstream used lhs, the output gradient)
+        let channel_align = io_width as usize / dtypes.rhs_global.size_bits();
         let padded_channels = problem.channels.next_multiple_of(channel_align);
         let shape_n = problem.kernel_size.iter().product::<u32>() as usize * padded_channels;
 

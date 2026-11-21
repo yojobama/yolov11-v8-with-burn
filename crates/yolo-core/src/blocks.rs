@@ -31,7 +31,28 @@ thread_local! {
 }
 
 fn fp8_active(x: &Tensor<4>) -> bool {
-    fp8_inference() && !x.device().is_autodiff() && FP8_SUSPENDED.with(|c| c.get() == 0)
+    fp8_inference() && !fp8_train_enabled() && !x.device().is_autodiff() && FP8_SUSPENDED.with(|c| c.get() == 0)
+}
+
+static FP8_TRAIN: AtomicBool = AtomicBool::new(false);
+
+/// fp8 training (`YOLO_FP8=1` with `YOLO_AMP=1`): activations stored as e4m3 between ConvBlocks, weights and gradients
+/// f16. A dense ConvBlock with an e4m3 input convolves it with its f16 weight (`yolo_kernels::conv_mixed`: the e4m3
+/// operand is widened while the GEMM stages it; its backward keeps the gradients f16) and its fused BatchNorm + SiLU
+/// writes e4m3. The first layer and depthwise convolutions run as under AMP (the latter on an f16 copy of the input),
+/// the attention block (C2PSA) in f16, the head's final convolutions on f16; the crossings are
+/// `yolo_kernels::storage_cast`, whose gradient stays f16. It also turns the fp8 inference path off (validation during
+/// training runs in f16), since that caches converted weights.
+pub fn set_fp8_train(enabled: bool) {
+    FP8_TRAIN.store(enabled, Ordering::Relaxed);
+}
+
+pub fn fp8_train_enabled() -> bool {
+    FP8_TRAIN.load(Ordering::Relaxed)
+}
+
+fn fp8_train_active(x: &Tensor<4>) -> bool {
+    fp8_train_enabled() && amp_active(x) && FP8_SUSPENDED.with(|c| c.get() == 0)
 }
 
 /// While alive, ConvBlocks on this thread take their ordinary path (for a block that runs in f16).
@@ -123,8 +144,11 @@ impl ConvBlock {
             return self.forward_fp8(x);
         }
         if FUSED_BN.load(Ordering::Relaxed) && x.device().is_autodiff() && self.bn.training.is_enabled() {
+            if fp8_train_active(&x) {
+                return self.forward_fp8_train(x);
+            }
             let y = if x.dtype() == self.conv.weight.dtype() { self.conv.forward(x) } else { self.half_conv(x) };
-            return self.fused_train(y);
+            return self.fused_train(y, false);
         }
         let y = self.conv.forward(x);
         let y = self.bn.forward(y);
@@ -151,6 +175,25 @@ impl ConvBlock {
         }
         let c = self.fp8_conv(true);
         yolo_kernels::conv_affine_act(x, c.w, c.scale, c.shift, self.conv.stride[0], *pt, self.act, true)
+    }
+
+    /// fp8 training (see [`set_fp8_train`]): e4m3 (or, for the first layer, f16) in, e4m3 out.
+    fn forward_fp8_train(&self, x: Tensor<4>) -> Tensor<4> {
+        if self.conv.groups != 1 {
+            // depthwise: the AMP path on an f16 copy of the input, its output stored as e4m3
+            let _plain = Fp8Suspend::new();
+            let y = self.forward(yolo_kernels::storage_cast(x, false));
+            return yolo_kernels::storage_cast(y, true);
+        }
+        if !is_fp8(&x) {
+            // the first layer (the f16 image): Burn's convolution, the BatchNorm writing e4m3
+            let y = if x.dtype() == self.conv.weight.dtype() { self.conv.forward(x) } else { self.half_conv(x) };
+            return self.fused_train(y, true);
+        }
+        let PaddingConfig2d::Explicit(pt, pl, pb, pr) = &self.conv.padding else { panic!("ConvBlock uses explicit padding") };
+        assert!(pt == pb && pl == pr && pt == pl && self.conv.stride[0] == self.conv.stride[1], "square ConvBlock");
+        let y = yolo_kernels::conv_mixed(x, self.conv.weight.val(), self.conv.stride[0], *pt);
+        self.fused_train(y, true)
     }
 
     fn fp8_conv(&self, fp8_in: bool) -> Fp8Conv {
@@ -209,8 +252,8 @@ impl ConvBlock {
     }
 
     /// Training-mode BatchNorm (+ SiLU) in fused kernels, including the running-statistics update of
-    /// `BatchNorm::forward`. The output keeps the dtype of `y`.
-    fn fused_train(&self, y: Tensor<4>) -> Tensor<4> {
+    /// `BatchNorm::forward`. The output keeps the dtype of `y`, or is e4m3 (`out_fp8`).
+    fn fused_train(&self, y: Tensor<4>, out_fp8: bool) -> Tensor<4> {
         let bn = &self.bn;
         let device = y.device();
         let (out, _stats, running_mean, running_var) = yolo_kernels::batch_norm_act_train(
@@ -222,6 +265,7 @@ impl ConvBlock {
             bn.epsilon as f32,
             bn.momentum as f32,
             self.act,
+            out_fp8,
         );
         bn.running_mean.update(running_mean.detach());
         bn.running_var.update(running_var.detach());
@@ -479,6 +523,11 @@ impl C2psa {
         if fp8_active(&x) {
             let _plain = Fp8Suspend::new();
             return self.forward(x.cast(burn::tensor::FloatDType::F16)).cast(E4M3);
+        }
+        if fp8_train_active(&x) {
+            let _plain = Fp8Suspend::new();
+            let y = self.forward(yolo_kernels::storage_cast(x, false));
+            return yolo_kernels::storage_cast(y, true);
         }
         let mut parts = self.cv1.forward(x).chunk(2, 1);
         let mut b = parts.pop().unwrap();

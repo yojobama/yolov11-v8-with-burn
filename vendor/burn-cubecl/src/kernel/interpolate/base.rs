@@ -109,11 +109,13 @@ pub fn interpolate_backward(
     let out_grad = permute_nchw_to_nhwc(out_grad);
 
     let output_shape = input.shape();
+    // Local patch (burn-test): the gradient in its own dtype, not the input's (fp8 training: an e4m3 input with an
+    // f16 gradient; the kernel never reads the input's values)
     let output = empty_device_dtype(
         input.client.clone(),
         input.device.clone(),
         output_shape,
-        input.dtype,
+        out_grad.dtype,
     );
 
     let [_, in_height, in_width, _] = input.meta.shape().dims();
@@ -123,7 +125,7 @@ pub fn interpolate_backward(
         out_grad.binding(),
         output.clone().binding(),
         map_options(&options, [in_height, in_width], output_size),
-        dtype_to_storage_type(input.dtype),
+        dtype_to_storage_type(output.dtype),
     )
     .unwrap_or_else(|e| {
         panic!(

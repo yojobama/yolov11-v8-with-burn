@@ -146,11 +146,13 @@ pub(crate) fn max_pool2d_with_indices_backward(
     let indices = into_contiguous_aligned(permute_nchw_to_nhwc(indices));
 
     let out_shape = Shape::new([batches, height, width, channels]);
+    // Local patch (burn-test): the gradient in its own dtype, not the input's (fp8 training: an e4m3 input with an
+    // f16 gradient; the kernel uses the input for its shape and strides only)
     let output = empty_device_dtype(
         input.client.clone(),
         input.device.clone(),
         out_shape,
-        input.dtype,
+        grad.dtype,
     );
 
     let mode = PoolMode::from(MaxPoolOptions::new(

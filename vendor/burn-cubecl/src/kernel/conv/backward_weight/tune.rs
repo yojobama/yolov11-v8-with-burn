@@ -31,6 +31,10 @@ pub fn wgrad_autotune<const N: usize>(
     weight_shape: Shape,
     options: ConvOptions<N>,
 ) -> CubeTensor {
+    // Local patch (burn-test): fp8 training's e4m3 activation with an f16 output gradient
+    if input.dtype != out_grad.dtype {
+        return wgrad_autotune_mixed::<N>(input, out_grad, weight_shape, options);
+    }
     let client = input.client.clone();
 
     static TUNER: LocalTuner<CubeAutotuneKey, CubeTuneId> = local_tuner!();
@@ -231,6 +235,67 @@ pub fn wgrad_autotune<const N: usize>(
         tunables,
         (input, out_grad, weight_shape, options),
     )
+}
+
+/// Local patch (burn-test): the weight gradient of an `input` whose dtype differs from `out_grad`'s (fp8 training:
+/// e4m3 activation, f16 output gradient), output in `out_grad`'s dtype. Most candidates above compute in one dtype,
+/// so this has its own set (and its own tuner, since the key holds only the input's dtype): the implicit GEMM, which
+/// converts the e4m3 operand to f16 while staging it (`adjust_dtypes_with_tf32` in cubek-matmul), under the selector's
+/// tiling and the plane tilings; and the main other candidates on an f16 copy of the input.
+type WgradInputs<const N: usize> = (CubeTensor, CubeTensor, Shape, ConvOptions<N>);
+
+fn wgrad_autotune_mixed<const N: usize>(
+    input: CubeTensor,
+    out_grad: CubeTensor,
+    weight_shape: Shape,
+    options: ConvOptions<N>,
+) -> CubeTensor {
+    let client = input.client.clone();
+    static TUNER: LocalTuner<CubeAutotuneKey, CubeTuneId> = local_tuner!("mixed");
+    let tune_id = CubeTuneId::new(&input.client, &input.device);
+    let tunables = TUNER.init(&tune_id, || {
+        // `input` cast to the output gradient's dtype
+        fn up(input: CubeTensor, dtype: burn_backend::DType) -> CubeTensor {
+            crate::kernel::cast(input, dtype)
+        }
+        let mut set = TunableSet::new(create_key::<N>, create_wgrad_input::<N>)
+            .with(Tunable::new("mixed_simple_sync_cmma", |(input, grad, shape, options)| {
+                wgrad_gemm_simple_sync(input, grad, shape, options, AcceleratedTileKind::Cmma)
+            }))
+            .with(Tunable::new("mixed_split_implicit", |(input, grad, shape, options): WgradInputs<N>| {
+                let d = grad.dtype;
+                wgrad_split_implicit::<N>(up(input, d), grad, shape, options, PartialColumnOrder::ChannelsLast)
+            }))
+            .with(Tunable::new("mixed_split_implicit_spatial_last", |(input, grad, shape, options): WgradInputs<N>| {
+                let d = grad.dtype;
+                wgrad_split_implicit::<N>(up(input, d), grad, shape, options, PartialColumnOrder::SpatialLast)
+            }))
+            .with(Tunable::new("mixed_im2col_1x1_split", |(input, grad, shape, options): WgradInputs<N>| {
+                let d = grad.dtype;
+                wgrad_im2col_1x1_split::<N>(up(input, d), grad, shape, options)
+            }))
+            .with(Tunable::new("mixed_im2col_1x1", |(input, grad, shape, options): WgradInputs<N>| {
+                let d = grad.dtype;
+                wgrad_im2col_1x1::<N>(up(input, d), grad, shape, options)
+            }))
+            .with(Tunable::new("mixed_im2col_gather", |(input, grad, shape, options): WgradInputs<N>| {
+                let d = grad.dtype;
+                wgrad_im2col::<N>(up(input, d), grad, shape, options)
+            }))
+            .with(Tunable::new("mixed_fallback", |(input, grad, shape, options): WgradInputs<N>| {
+                let d = grad.dtype;
+                conv_weight_backward_fallback::<N>(up(input, d), grad, shape, options)
+            }));
+        for (name, hint) in crate::kernel::conv::PLANE_TILING_VARIANTS {
+            set = set.with(Tunable::new(name, move |(a, b, c, d)| {
+                cubek::matmul::multi_level::routines::with_plane_tiling(hint, || {
+                    wgrad_gemm_simple_sync(a, b, c, d, AcceleratedTileKind::Cmma)
+                })
+            }));
+        }
+        set
+    });
+    TUNER.execute(&tune_id, &client, tunables, (input, out_grad, weight_shape, options))
 }
 
 pub fn create_wgrad_input<const N: usize>(

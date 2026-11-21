@@ -38,7 +38,12 @@ fn in_layout(t: CubeTensor, nhwc: bool) -> CubeTensor {
 /// A new output tensor of NCHW shape `shape`; returns `(buffer to write linearly, tensor to return)`. In NHWC mode
 /// the buffer is `[N, H, W, C]` and the returned tensor is its NCHW view.
 fn alloc_like(like: &CubeTensor, shape: &burn::tensor::Shape, nhwc: bool) -> (CubeTensor, CubeTensor) {
-    let (client, device, dtype) = (like.client.clone(), like.device.clone(), like.dtype);
+    alloc_like_dtype(like, shape, nhwc, like.dtype)
+}
+
+/// [`alloc_like`] with another dtype.
+fn alloc_like_dtype(like: &CubeTensor, shape: &burn::tensor::Shape, nhwc: bool, dtype: burn::tensor::DType) -> (CubeTensor, CubeTensor) {
+    let (client, device) = (like.client.clone(), like.device.clone());
     if nhwc {
         let buf = empty_device_dtype(client, device, burn::tensor::Shape::new([shape[0], shape[2], shape[3], shape[1]]), dtype);
         let view = permute_nhwc_to_nchw(buf.clone());
@@ -227,19 +232,20 @@ fn channel_stats_final<F: Float>(
     }
 }
 
-/// `y = act((x - mean[c]) * rsqrt(var[c] + eps) * gamma[c] + beta[c])`, `act` = SiLU or identity.
+/// `y = act((x - mean[c]) * rsqrt(var[c] + eps) * gamma[c] + beta[c])`, `act` = SiLU or identity, written as `O`
+/// (the dtype of `x`, or e4m3 in fp8 training).
 #[cube(launch_unchecked, address_type = "dynamic")]
-fn bn_silu_apply<A: Float, F: Float>(
+fn bn_silu_apply<A: Float, F: Float, O: Float>(
     x: LinearView<'_, A>,
     gamma: LinearView<'_, F>,
     beta: LinearView<'_, F>,
     stats: LinearView<'_, F>,
-    mut output: LinearViewMut<'_, A>,
+    mut output: LinearViewMut<'_, O>,
     hw: u32,
     channels: u32,
     eps: f32,
     #[comptime] act: bool,
-    #[define(A, F)] _dtypes: [ElemType; 2],
+    #[define(A, F, O)] _dtypes: [ElemType; 3],
 ) {
     if !output.is_in_bounds(ABSOLUTE_POS) {
         terminate!();
@@ -250,9 +256,9 @@ fn bn_silu_apply<A: Float, F: Float>(
     let scale = gamma.read(c) / F::sqrt(var + F::cast_from(eps));
     let z = (F::cast_from(x.read(ABSOLUTE_POS)) - mean) * scale + beta.read(c);
     if act {
-        output.write(ABSOLUTE_POS, A::cast_from(z / (F::new(1.0) + F::exp(-z))));
+        output.write(ABSOLUTE_POS, O::cast_from(z / (F::new(1.0) + F::exp(-z))));
     } else {
-        output.write(ABSOLUTE_POS, A::cast_from(z));
+        output.write(ABSOLUTE_POS, O::cast_from(z));
     }
 }
 
@@ -511,7 +517,7 @@ fn threads_per_channel(channels: usize, per_channel_elems: usize) -> usize {
 }
 
 /// Returns `(y, stats, new_running_mean, new_running_var)` with `stats` of shape `[2, C]` = `[mean; biased variance]`
-/// in the parameter dtype; `y` has the dtype of `x`.
+/// in the parameter dtype; `y` has the dtype of `x`, or e4m3 if `out_fp8`.
 #[allow(clippy::too_many_arguments)]
 pub(crate) fn batch_norm_act_train(
     x: CubeTensor,
@@ -522,6 +528,7 @@ pub(crate) fn batch_norm_act_train(
     eps: f32,
     momentum: f32,
     act: bool,
+    out_fp8: bool,
 ) -> (CubeTensor, CubeTensor, CubeTensor, CubeTensor) {
     let (x, nhwc) = plain_layout(x);
     let gamma = into_contiguous(gamma);
@@ -539,9 +546,11 @@ pub(crate) fn batch_norm_act_train(
     let partial = alloc(burn::tensor::Shape::new([3, channels, p]));
     let stats = alloc(burn::tensor::Shape::new([2, channels]));
     let (new_mean, new_var) = (alloc(burn::tensor::Shape::new([channels])), alloc(burn::tensor::Shape::new([channels])));
-    let (out_buf, output) = alloc_like(&x, &shape, nhwc);
+    let odt = if out_fp8 { burn::tensor::DType::F8E4M3 } else { adt };
+    let (out_buf, output) = alloc_like_dtype(&x, &shape, nhwc, odt);
     let (sc, sk) = reduce_strides(channels, hw, nhwc);
     let hw_e = if nhwc { 1 } else { hw as u32 };
+    let apply_dts = [dtype_to_storage_type(adt), dtype_to_storage_type(pdt), dtype_to_storage_type(odt)];
 
     let work1 = channels * p;
     let cd1 = CubeDim::new(&client, work1);
@@ -584,7 +593,7 @@ pub(crate) fn batch_norm_act_train(
                 stats.clone().into_linear_view(),
                 out_buf.into_linear_view(),
                 hw_e, channels as u32, eps, act,
-                dts,
+                apply_dts,
             );
         }
         return (output, stats, new_mean, new_var);
@@ -620,7 +629,7 @@ pub(crate) fn batch_norm_act_train(
             stats.clone().into_linear_view(),
             out_buf.into_linear_view(),
             hw_e, channels as u32, eps, act,
-            dts,
+            apply_dts,
         );
     }
     (output, stats, new_mean, new_var)

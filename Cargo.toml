@@ -34,3 +34,4 @@ burn-cubecl-fusion = { path = "vendor/burn-cubecl-fusion" }
 burn-tensor = { path = "vendor/burn-tensor" }
 burn-instrument = { path = "vendor/burn-instrument" }
 burn-store = { path = "vendor/burn-store" }
+burn-ir = { path = "vendor/burn-ir" }

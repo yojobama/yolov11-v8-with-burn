@@ -282,7 +282,7 @@ fn bn_f16_activations_with_and_without_silu() {
             let w = Tensor::<4>::random(shape, Distribution::Normal(0.0, 1.0), &dev);
             let (rm, rv) = (Tensor::<1>::random([c], Distribution::Normal(0.0, 1.0), &dev), Tensor::<1>::random([c], Distribution::Uniform(0.5, 2.0), &dev));
 
-            let (y, _, rm1, rv1) = batch_norm_act_train(x16.clone(), g.clone(), b.clone(), rm.clone(), rv.clone(), 1e-3, 0.1, act);
+            let (y, _, rm1, rv1) = batch_norm_act_train(x16.clone(), g.clone(), b.clone(), rm.clone(), rv.clone(), 1e-3, 0.1, act, false);
             assert_eq!(y.dtype(), DType::F16);
             let y = y.cast(FloatDType::F32);
             let g1 = (y.clone() * w.clone()).sum().backward();

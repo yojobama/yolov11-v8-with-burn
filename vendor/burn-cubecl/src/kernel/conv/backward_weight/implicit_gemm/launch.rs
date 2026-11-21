@@ -128,8 +128,11 @@ pub fn launch_backwards_weight<const N: usize>(
 
     let client = input.client.clone();
     let dtypes = MatmulElems::from_globals(&MatmulGlobalElems {
-        lhs: dtype_to_storage_type(input.dtype),
-        rhs: dtype_to_storage_type(out_grad.dtype),
+        // the matmul's lhs is the output gradient and its rhs the im2col'd input (as in split_implicit.rs); local
+        // patch, upstream labelled them the other way round, which only matters when the two dtypes differ (fp8
+        // training: e4m3 input, f16 output gradient)
+        lhs: dtype_to_storage_type(out_grad.dtype),
+        rhs: dtype_to_storage_type(input.dtype),
         out: dtype_to_storage_type(out_dtype),
     });
     let input_dtype = input.dtype;
