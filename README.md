@@ -57,13 +57,22 @@ sizes (attribute < 13, input ≥ 13), `Resize` `roi` input, IR version.
 
 ### Throughput (YOLOv8n, 640 px, batch 8, RX 9060 XT)
 
+Re-measured 2026-12-04 (400 timed iterations, two rounds, mean shown; PyTorch is Ultralytics 8.4.214 on PyTorch 2.15 ROCm,
+`scripts/bench_torch.py`). Per-iteration cost is the same in both rounds within 1 %.
+
 | | yolo-burn (Vulkan) | PyTorch (ROCm) |
 |---|---|---|
-| forward | 318 img/s | 425 img/s |
-| train step | 70 img/s (114 ms; first step ~115 s), 43 img/s (186 ms) with `YOLO_NO_FUSED=1` | 62 img/s (129 ms) |
-| train step, round 8, `CUBEK_F32_STAGE=f16 YOLO_AMP=1` | 132 img/s (60.7 ms; first step ~58 s) | |
-| train step, round 9, `CUBEK_F32_STAGE=f16 YOLO_AMP=1` | 162 img/s (49.5 ms; first step ~58 s) | |
-| train step, round 10 (fused loss), `CUBEK_F32_STAGE=f16 YOLO_AMP=1` | 223 img/s (35.9 ms) | |
+| forward, f32 | 326 img/s (24.5 ms) | 554 img/s (14.4 ms) |
+| forward, f16 (`bench --f16`, 1000 iters) | 834 img/s (9.6 ms) | not measured |
+| train step, f32 | 106 img/s (75.6 ms); 46 img/s (174 ms) with `YOLO_NO_FUSED=1` | 64 img/s (124 ms) |
+| train step, `CUBEK_F32_STAGE=f16 YOLO_AMP=1` | 286 img/s (28.0 ms) | 170 img/s (47.0 ms, AMP) |
+
+PyTorch's f32 forward is faster than yolo-burn's f32 forward (it uses reduced-precision/TF32-like matrix paths that
+yolo-burn's f32 path does not); the gap closes in f16, and training is faster here. An earlier version of this table gave
+425 img/s for PyTorch's forward and 114 ms for the f32 train step; neither reproduces on the current stack.
+
+History of the train step (img/s, same model and batch; each row is the code at that round, not re-measured): original
+f32 step 43 (186 ms); round 8 (AMP) 132 (60.7 ms); round 9 162 (49.5 ms); round 10, fused loss, 223 (35.9 ms).
 
 YOLO11n trained from scratch for 60 epochs on 512 synthetic 128 px images reaches mAP50 0.73 / mAP50-95 0.43 with no NaNs.
 
