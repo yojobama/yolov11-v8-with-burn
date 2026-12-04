@@ -71,6 +71,38 @@ The parity tests need reference data: generate it with
 `PYTHONPATH=~/onnx-extra ~/rocm-pytorch-venv/bin/python scripts/make_reference.py yolov8n <dir>/ref_yolov8n 128`
 and run the tests with `YOLO_REF_DIR=<dir>`. They skip themselves when it is unset.
 
+## Benchmarks vs Ultralytics
+
+Measured 2026-12-04 on the same machine and GPU (AMD RX 9060 XT, 12 CPU threads). Ultralytics 8.4.214 on PyTorch 2.15
+(ROCm) via `scripts/bench_torch.py`; yolo-burn is `yolo-burn bench` on Vulkan/RADV (`CUBEK_F32_STAGE=f16`, plus `YOLO_AMP=1`
+for training). 640 px, batch 8, random input, 1000 timed forward / 400 timed training iterations after warm-up, the two
+tools run alternately for 2 rounds (mean of the two shown; rounds agreed within 4 %).
+
+**Training step** (forward + loss + backward + AdamW; the Ultralytics default is mixed precision, "AMP"):
+
+| model | yolo-burn, AMP | Ultralytics, AMP | speed-up | Ultralytics, f32 |
+|---|---|---|---|---|
+| YOLOv8n | **28.1 ms (285 img/s)** | 47.0 ms (170 img/s) | 1.68x | 148 ms (54 img/s) |
+| YOLO11n | **31.7 ms (253 img/s)** | 59.6 ms (134 img/s) | 1.88x | 141 ms (57 img/s) |
+
+**Inference** (forward only, no NMS):
+
+| model | yolo-burn, f16 | Ultralytics, f32 | speed-up |
+|---|---|---|---|
+| YOLOv8n | **9.6 ms (834 img/s)** | 14.1 ms (568 img/s) | 1.47x |
+| YOLO11n | **10.1 ms (797 img/s)** | 18.6 ms (430 img/s) | 1.84x |
+
+Caveats: the inference row compares f16 against the f32 forward that `bench_torch.py` measures (PyTorch fp16 inference was
+not measured; earlier f32-vs-f32 numbers are in Round 13 and Round 16 below, where the forward passes are about equal on
+YOLOv8n). yolo-burn's f16 and AMP paths round convolution inputs to f16 (gradient error vs f32 about 1e-3 relative, see
+Round 4). The training numbers are steady-state step times on a fixed synthetic batch: they exclude the data loader and
+kernel compilation (cached autotune results make a real run start in about 7 s; a fresh one takes 1-2 min). One GPU, one
+machine, small models only; do not read these as results for other hardware.
+
+**Accuracy and end-to-end training** (African Wildlife, 40 epochs from scratch, b16, 640 px; Round 13 and Round 16 below):
+YOLOv8n reaches mAP50-95 0.64-0.66 against 0.590 for Ultralytics' default recipe, in 194-203 s against 255 s wall time;
+YOLO11n 0.61-0.62 against 0.593, in 224 s against 327 s.
+
 ## Profiling notes
 
 Host profile (`perf`, now enabled) and CubeCL's logger on `bench --train`, YOLOv8n 640 px batch 8:
