@@ -67,8 +67,8 @@ Re-measured 2026-12-04 (400 timed iterations, two rounds, mean shown; PyTorch is
 | train step, f32 | 106 img/s (75.6 ms); 46 img/s (174 ms) with `YOLO_NO_FUSED=1` | 64 img/s (124 ms) |
 | train step, `CUBEK_F32_STAGE=f16 YOLO_AMP=1` | 286 img/s (28.0 ms) | 170 img/s (47.0 ms, AMP) |
 
-PyTorch's f32 forward is faster than yolo-burn's f32 forward (it uses reduced-precision/TF32-like matrix paths that
-yolo-burn's f32 path does not); the gap closes in f16, and training is faster here. An earlier version of this table gave
+PyTorch's f32 forward is faster than yolo-burn's f32 forward (cause not investigated); yolo-burn's f16 forward and its
+training are faster. An earlier version of this table gave
 425 img/s for PyTorch's forward and 114 ms for the f32 train step; neither reproduces on the current stack.
 
 History of the train step (img/s, same model and batch; each row is the code at that round, not re-measured): original
