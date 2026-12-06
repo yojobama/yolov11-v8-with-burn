@@ -357,12 +357,38 @@ fn bench(model: &str, imgsz: usize, batch: usize, iters: usize, classes: usize, 
     yolo_kernels::compile_pass(&device, "forward", || {
         let _ = yolo.forward(x.clone()).scores.sum();
     });
-    for _ in 0..3 {
+    // YOLO_WARMUP=n: warm-up iterations before the timed window (default 3). The GPU clock ramps with load,
+    // so a longer warm-up makes the first timed iteration comparable to the later ones.
+    let warmup: usize = std::env::var("YOLO_WARMUP").ok().and_then(|s| s.parse().ok()).unwrap_or(3);
+    for _ in 0..warmup {
         run(x.clone());
     }
+    // Diagnostics: YOLO_BENCH_CHUNK=n reports the mean of each n-iteration chunk (clock-ramp curves);
+    // YOLO_BENCH_NOSYNC=1 reads back only at the end, so the loop measures enqueue + GPU time without a
+    // per-iteration sync stall (the intermediate results are dropped, their memory recycled by the pool).
+    let chunk: usize = std::env::var("YOLO_BENCH_CHUNK").ok().and_then(|s| s.parse().ok()).filter(|&c| c > 0).unwrap_or(0);
+    let nosync = std::env::var_os("YOLO_BENCH_NOSYNC").is_some_and(|v| v != "0");
     let t = Instant::now();
-    for _ in 0..iters {
-        run(x.clone());
+    if nosync {
+        let mut last: Option<Tensor<1>> = None;
+        for _ in 0..iters {
+            last = Some(yolo.forward(x.clone()).scores.sum());
+        }
+        let _ = last.unwrap().into_scalar::<f32>();
+    } else if chunk > 0 {
+        let mut t0 = Instant::now();
+        for i in 0..iters {
+            run(x.clone());
+            if (i + 1) % chunk == 0 || i + 1 == iters {
+                let dt = t0.elapsed().as_secs_f64();
+                println!("  iters {}-{}: {:.2} ms/iter", i + 1 - chunk.min(i + 1), i + 1, dt * 1e3 / chunk.min(i + 1) as f64);
+                t0 = Instant::now();
+            }
+        }
+    } else {
+        for _ in 0..iters {
+            run(x.clone());
+        }
     }
     rate(&format!("{model} forward  b{batch} {imgsz}px"), t.elapsed().as_secs_f64());
 

@@ -937,7 +937,7 @@ pub fn configure_cubecl(fresh_autotune: bool) {
     // file); otherwise kernel choices tuned for one would be reused for the other.
     let mut cfg = CubeClRuntimeConfig::from_current_dir().override_from_env();
     if let Ok(stage) = std::env::var("CUBEK_F32_STAGE")
-        && matches!(stage.as_str(), "f16" | "bf16")
+        && matches!(stage.as_str(), "f16" | "bf16" | "e4m3")
     {
         cfg.environment.name = format!("{}-f32stage-{stage}", cfg.environment.name);
     }
