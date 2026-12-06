@@ -40,27 +40,28 @@ YOLO11n, b8, 640 px:
 README's f32/f16/fp8 forwards (README f16 v8n 9.6 ms vs 9.7 ms here; f32 24.5 vs 26.0; fp8 v8n
 7.6-7.7 vs 8.0; fp8 v11n 8.0-8.3 vs 9.0). So the Vulkan backend performs as documented. The gap is
 on the *measurement* side: on Linux the per-iteration readback is cheap, so README's synced numbers
-≈ GPU throughput; on Windows/WDDM the same readback costs **1.2-3.5 ms/iter (~12-13 % of the synced
-time)**, which is why `bench` reads higher here. A register-only WMMA micro-benchmark
+≈ GPU throughput; on Windows/WDDM the same readback costs **1.2-3.5 ms/iter, so the synced `bench`
+number runs ~13-21 % above true GPU throughput**, which is why `bench` reads higher here. A register-only WMMA micro-benchmark
 (`wmma_rate`) confirms the hardware reaches its documented rate once warm (53.9 TFLOP/s f16,
 99.8 e4m3, vs the README's 52.6/103) — the first cold run read only 34/74, i.e. the GPU was at a
 low clock state.
 
 ## 2. Where the forward time goes
 
-Kernel counts per v8n f16 forward (CubeCL dispatch log + profiler; profiler times are inflated by
-per-launch serialisation, counts are exact):
+Kernel mix per v8n f16 forward (CubeCL dispatch log + profiler; the profiler serialises every launch
+so its *times* are inflated and only the *counts/shares* below are meaningful):
 
-- ~51 `MatmulEntry` (convolution GEMMs) + ~5 `DirectConv2dKernel` (first layer / narrow convs)
-- ~62 `ElemwiseFuse` (BatchNorm+SiLU — **already one fused kernel per block**; burn-fusion merges
-  the BN and SiLU records — plus concats, residual adds, first layer)
-- ~28 `CopyKernelPack` + ~10 `CopyKernel` (small layout/weight packs, ~3 µs each)
-- a few pool / upsample / reduce kernels
+- ~50-60 convolution launches: `MatmulEntry` (implicit-GEMM) plus a handful of `DirectConv2dKernel`
+  (the 3-channel first layer and other narrow convs)
+- ~60 `ElemwiseFuse` — BatchNorm+SiLU is **already one fused kernel per block** (burn-fusion merges
+  the two records), plus concats, residual adds and the first layer
+- ~30 `CopyKernelPack`/`CopyKernel` (small layout/weight packs, ~3 µs each) and a few pool/upsample/reduce
 
-Share of the forward (README Round 23 measured 47 % GEMM for a *training* step; a forward is more
-GEMM-heavy): **convolution GEMMs ~50-60 %**, elementwise (BN+SiLU + concat) ~25-35 %, layout
-copies/pool/upsample/first-layer ~10-15 %. The GEMMs are latency-bound, not bandwidth-bound
-(README Round 28/30): halving operand bytes gains ≤ 5 %, and load and math phases are serialised.
+Convolution GEMMs are the dominant cost — README Round 23 measured 47 % of GPU time for them in a
+*training* step, and a forward-only pass is more GEMM-heavy (the backward's elementwise is absent);
+the rest is elementwise (fused BN+SiLU, concat) and layout copies. Round 17 put the ceiling for
+eliminating *all* concat copies at ~1.0 ms for v8n. The GEMMs are latency-bound, not bandwidth-bound
+(README Round 28/30): halving operand bytes gains ≤ 5 %, and the load and math phases are serialised.
 
 ## 3. Findings
 
@@ -75,8 +76,8 @@ copies/pool/upsample/first-layer ~10-15 %. The GEMMs are latency-bound, not band
    Adrenalin driver does not report an e4m3 cooperative-matrix configuration with f32 accumulation,
    so `f32_reduced_stage` returns `None` and it falls back to f32. (Round 23 measured 12.5 ms on
    Linux/RADV, which does report it.) `bf16` staging works but is slower than `f16` (19.8 vs 15.1 ms).
-4. **Per-iteration sync is ~12-13 % of the measured forward on Windows.** nosync is consistently
-   faster than synced by 1.2-3.5 ms/iter. The real `val`/`predict` pipeline syncs once per batch
+4. **Per-iteration sync adds 1.2-3.5 ms/iter on Windows (~13-21 % of the synced forward).** nosync
+   is consistently faster than synced. The real `val`/`predict` pipeline syncs once per batch
    (the readback is needed for CPU-side NMS), so it also idles the GPU during readback + NMS +
    next-batch enqueue; pipelining could hide most of that.
 5. **v11n fp8 inference panics on an f32 device** (reproduced, not a regression): `C2psa::forward`
@@ -102,7 +103,7 @@ copies/pool/upsample/first-layer ~10-15 %. The GEMMs are latency-bound, not band
 | 3 | **`CUBEK_F32_STAGE=f16`** for the f32 path (keeps f32 activations/BN, f16 GEMM inputs) | exists (env knob) | **1.95x (v8n) / 1.6x (v11n)** | measured above |
 | 4 | **GEMM load/math overlap** (double-buffered or producer/consumer conv GEMM; the convs use the single-stage `simple_sync` loop) | open, hard | **up to ~20 %** (theoretical ceiling; GEMM is 50-60 % of forward and Round 30 measured load+math serialised with a ~40 % max gain; prior register-prefetch attempt regressed 5-10 %) | README R22/24/30 |
 | 5 | **Eliminate concat copies** (producers write straight into the concat slice) | open, hard | **~5-10 %** (Round 17 measured the no-concat-copy ceiling at ~1.0 ms for v8n) | README R17 |
-| 6 | **Pipeline inference** (overlap next batch's forward with this batch's readback + NMS) or cheaper sync | partly open | **~12-13 % of the synced forward** on Windows; also recovers GPU idle in `val`/`predict` | measured (sync vs nosync) |
+| 6 | **Pipeline inference** (overlap next batch's forward with this batch's readback + NMS) or cheaper sync | partly open | **~13-21 % of the synced forward** on Windows (1.2-3.5 ms/iter); also recovers GPU idle in `val`/`predict` | measured (sync vs nosync) |
 | 7 | **Fix v11n fp8 on an f32 device** (give the inference `ConvBlock` the training path's dtype fallback, or cast C2psa's weights to f16) | bug | unblocks v11n's fastest path (currently panics; 2.5x once fixed) | reproduced |
 | 8 | Isolate `e4m3` staging autotune DB | **fixed this branch** | correctness only (e4m3 staging is a no-op on this driver) | code |
 
