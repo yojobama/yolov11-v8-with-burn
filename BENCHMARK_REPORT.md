@@ -131,7 +131,6 @@ No model or kernel behaviour was changed.
 
 No change: autotune does not select them (more kernels are compiled, 366 vs 338), so no uplift from this route. Phases 2 (hoisting the im2col m-decode) and 3 (producer/consumer planes) were not attempted.
 
-<<<<<<< HEAD
 ## Implementation results (branch `vulkan-forward-all`)
 
 Batch 8, 640 px, nosync (GPU throughput), 1000 iters after 300 warmup; baseline = `vulkan-forward-bench`.
@@ -141,10 +140,10 @@ Batch 8, 640 px, nosync (GPU throughput), 1000 iters after 300 warmup; baseline 
 | 7 fp8 on f32 device | `fix/v11n-fp8-device` | v11n `YOLO_FP8=1` no longer panics; f16 device enabled automatically (7.8 ms merged) |
 | 5 conv-fed concat | `feat/conv-fed-cat` | f16 forward v8n 8.5 -> 7.1 ms (-16%), v11n 8.8 -> 7.6 ms (-14%); f32 -4.5%. `YOLO_CAT_INFER=0` turns it off |
 | 6 pipelined inference | `feat/infer-pipeline` | The cost is the mapped-staging readback (~24 ms/batch on this driver), not the sync. Readback + NMS on worker threads, 3 batches in flight: detect loop v8n f16 36 -> 11-13 ms/batch, f32 36 -> 26 ms (GPU-bound). Identical detections to sequential. `YOLO_EVAL_PIPELINE=0` turns it off |
-| 4 GEMM overlap | `feat/gemm-overlap` | Phase 1 negative (no gain). Phases 2-3 not attempted |
+| 4 GEMM overlap | `feat/gemm-overlap` | Phase 1 negative (no gain). Phase 2: hoist ceiling measured at 0% end to end, so not built. Phase 3 dropped (see below) |
 
 Joint test: merged build clean; yolo-core and yolo-kernels tests pass except two `conv_tiling` tests that fail identically on the baseline (32 KB shared-memory budget rejects some tilings). End-to-end val/predict run; the one-epoch synthetic model has mAP 0, so detection quality was not exercised, only equivalence of the pipelined and sequential paths.
-=======
+
 ### Item 4, phase 2 (m-decode hoist): ceiling measured, not implemented
 
 `CUBEK_NO_DECODE=m` removes the im2col m decode entirely (wrong data, timing only; the switch is part of the kernel cache name). That is an upper bound for any hoist. Whole-network forward, b8 640 px, nosync, 1000 iters, 2 interleaved rounds, fresh autotune DB per variant:
@@ -157,4 +156,3 @@ Joint test: merged build clean; yolo-core and yolo-kernels tests pass except two
 | fp8 | v11n | 7.8 / 7.8 ms | 7.8 / 7.8 ms |
 
 No end-to-end change even with the decode free, so a hoist cannot help the forward pass. The earlier 10 % was one layer (64->64 3x3 at 128 px). Phase 3 (producer/consumer planes) was also dropped: it was meant to build on the hoisted loader, and the same measurement shows the loader's index math is not what limits whole-network time.
->>>>>>> feat/gemm-overlap
