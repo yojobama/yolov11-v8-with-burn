@@ -392,6 +392,40 @@ fn bench(model: &str, imgsz: usize, batch: usize, iters: usize, classes: usize, 
     }
     rate(&format!("{model} forward  b{batch} {imgsz}px"), t.elapsed().as_secs_f64());
 
+    // YOLO_BENCH_DETECT=1: the `val` / `predict` inner loop without the data loader (forward + decode + readback + NMS at a
+    // confidence of 0.9, so NMS is cheap), batch by batch (sequential) or with up to 3 batches in flight (pipelined, what
+    // `evaluate` does). Also checks that both give the same detections (confidence 0 on 3 batches).
+    if std::env::var_os("YOLO_BENCH_DETECT").is_some_and(|v| v != "0") {
+        use yolo_eval::nms::NmsParams;
+        use yolo_train::eval::{detect, detect_start};
+        let check = NmsParams { conf_thres: 0.0, max_det: 100, ..Default::default() };
+        let seq: Vec<_> = (0..3).map(|_| detect(&yolo, x.clone(), &check)).collect();
+        let pipe: Vec<_> = (0..3).map(|_| detect_start(&yolo, x.clone(), &check)).collect::<Vec<_>>().into_iter().map(|d| d.finish()).collect();
+        println!("detect check: sequential and pipelined detections {} ({} boxes)", if format!("{seq:?}") == format!("{pipe:?}") { "identical" } else { "DIFFER" }, seq.iter().flatten().map(Vec::len).sum::<usize>());
+        let p = NmsParams { conf_thres: 0.9, ..Default::default() };
+        let n = iters.min(300);
+        for pipelined in [false, true, false, true] {
+            let t = Instant::now();
+            if pipelined {
+                let mut q = std::collections::VecDeque::new();
+                for _ in 0..n {
+                    q.push_back(detect_start(&yolo, x.clone(), &p));
+                    while q.len() > 3 {
+                        let _ = q.pop_front().unwrap().finish();
+                    }
+                }
+                for d in q {
+                    let _ = d.finish();
+                }
+            } else {
+                for _ in 0..n {
+                    let _ = detect(&yolo, x.clone(), &p);
+                }
+            }
+            println!("detect loop {}: {:.2} ms/batch", if pipelined { "pipelined" } else { "sequential" }, t.elapsed().as_secs_f64() * 1e3 / n as f64);
+        }
+    }
+
     if train {
         let device = gpu_device().autodiff();
         let mut yolo = Yolo::new(cfg, &device);
