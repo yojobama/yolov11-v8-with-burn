@@ -11,8 +11,9 @@
 
 [package]
 edition = "2024"
+rust-version = "1.95"
 name = "cubecl-core"
-version = "0.12.0-pre.2"
+version = "0.12.0-pre.3"
 authors = [
     "nathanielsimard <nathaniel.simard.42@gmail.com>",
     "louisfd <louisfd94@gmail.com>",
@@ -57,11 +58,7 @@ std = [
 ]
 template = []
 tokio = ["cubecl-runtime/tokio"]
-tracing = [
-    "dep:tracing",
-    "cubecl-runtime/tracing",
-    "cubecl-ir/tracing",
-]
+warn-redundant-allow = ["cubecl-macros/warn-redundant-allow"]
 warn-redundant-comptime = ["cubecl-macros/warn-redundant-comptime"]
 
 [lib]
@@ -84,28 +81,28 @@ features = ["serde"]
 version = "1.16.1"
 
 [dependencies.cubecl-common]
-version = "0.12.0-pre.2"
+version = "0.12.0-pre.3"
 default-features = false
 
 [dependencies.cubecl-environment]
-version = "0.12.0-pre.2"
+version = "0.12.0-pre.3"
 default-features = false
 
 [dependencies.cubecl-ir]
-version = "0.12.0-pre.2"
+version = "0.12.0-pre.3"
 features = ["serde"]
 default-features = false
 
 [dependencies.cubecl-macros]
-version = "0.12.0-pre.2"
+version = "0.12.0-pre.3"
 default-features = false
 
 [dependencies.cubecl-runtime]
-version = "0.12.0-pre.2"
+version = "0.12.0-pre.3"
 default-features = false
 
 [dependencies.cubecl-zspace]
-version = "0.12.0-pre.2"
+version = "0.12.0-pre.3"
 default-features = true
 
 [dependencies.derive-new]
@@ -191,12 +188,6 @@ optional = true
 
 [dependencies.test-log]
 version = "^0.2"
-optional = true
-default-features = false
-
-[dependencies.tracing]
-version = "^0.1.43"
-features = ["attributes"]
 optional = true
 default-features = false
 

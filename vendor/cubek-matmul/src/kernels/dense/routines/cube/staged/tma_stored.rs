@@ -1,19 +1,22 @@
+use core::num::NonZeroUsize;
+
 use super::base::{self, CubeStagedMatmulRoutineBlueprint, CubeStagedPlacement};
 use super::block_scaled::{self, StagedShape};
+use super::tma::CubeStagedTmaBinding;
 use crate::kernels::{
     MatmulBinding, MatmulOutput, MatmulPartitioning, MatmulRoutine, MatmulRoutineProblem,
     MatmulTensors, cube_order_name,
 };
-use cubecl::tile::launch::{DestinationLaunch, Refusal, Vectorization};
+use cubecl::tile::launch::{Decline, DestinationLaunch, Vectorization};
 use cubecl::tile::space::CubeOrder;
-use cubecl::tile::{StageStorage, TileTensorLaunch};
+use cubecl::tile::{Launcher, StageStorage, TileTensorLaunch};
 use cubek_microkernel::matmul::MatmulOperand;
 use cubek_microkernel::matmul::MatmulRowsKind;
 use cubek_microkernel::matmul::cube::{
     CubeStagedDelivery, CubeStagedFill, CubeStagedMicrokernel, CubeStagedMicrokernelSettings,
     CubeStagedStore, MatmulPlaneLayout,
 };
-use cubek_microkernel::matmul::plane::{PlaneFragmentMicrokernelSettings, PlaneFragmentTransport};
+use cubek_microkernel::matmul::plane::PlaneFragmentMicrokernelSettings;
 use cubek_std::Hardware;
 use cubek_std::microkernel::KernelEstimate;
 use cubek_std::microkernel::StageRing;
@@ -26,8 +29,8 @@ use cubek_std::routine::{Grid, Routine};
 /// and one bulk copy stores it, clipped at the output's edge, every row of the box leaving whole
 /// ([`CubeStagedStore::Tma`]).
 ///
-/// Refused where its fill is, and where a descriptor cannot store the box
-/// ([`CubeStagedTmaStoreRefusal`](cubek_microkernel::matmul::cube::CubeStagedTmaStoreRefusal)): an
+/// Declined where its fill is, and where a descriptor cannot store the box
+/// ([`CubeStagedTmaStoreDecline`](cubek_microkernel::matmul::cube::CubeStagedTmaStoreDecline)): an
 /// output a sink or one whose rows are one element wide, among others.
 #[derive(Debug, Clone, Copy, Default, PartialEq, Eq)]
 pub struct CubeStagedTmaStoredMatmulRoutine;
@@ -46,8 +49,8 @@ impl CubeStagedTmaStoredMatmulRoutine {
     /// The settings a block-scaled product read as stored races on `hw`
     /// (`block_scaled`): for a prompt's rows, four by four steps on two by
     /// four planes, and two by four on four by two or two by four planes, three stages in flight,
-    /// which a contraction of a few thousand finishes sooner with. None without a bulk tensor
-    /// copy.
+    /// which a contraction of a few thousand finishes sooner with; and the first beside two
+    /// filling planes, four stages in flight. None without a bulk tensor copy.
     pub fn block_scaled_settings(
         &self,
         hw: &Hardware,
@@ -66,13 +69,33 @@ impl CubeStagedTmaStoredMatmulRoutine {
             shape((2, 4, 1), (4, 2)),
             shape((2, 4, 1), (2, 4)),
         ];
-        block_scaled::block_scaled_settings(hw, *self, &shapes, |microkernel| {
-            CubeStagedTmaStoredMatmulRoutineSettings {
+        let settings = |filling_planes| {
+            move |microkernel| CubeStagedTmaStoredMatmulRoutineSettings {
                 microkernel,
-                filling_planes: 0,
+                filling_planes,
                 cube_order: CubeOrder::RowMajor,
             }
-        })
+        };
+        let mut listed = block_scaled::block_scaled_settings::<Self>(hw, &shapes, settings(0));
+        // The `128 × 128` box beside two filling planes: the activation's scale words, which the
+        // units copy, are then theirs alone, so the planes that contract never wait for a slot to
+        // empty before filling it. The box takes the ring's bytes once the walk is over, which
+        // leaves room for a fourth stage. On an RTX PRO 6000, Devstral Small 2's gate/up at 512
+        // rows: 313 µs every plane filling, 297 beside two filling planes over three stages, 281
+        // over four.
+        let deep = StagedShape {
+            ring: StageRing {
+                stages_in_flight: NonZeroUsize::new(4).unwrap(),
+                ..StageRing::TRIPLE
+            },
+            ..shapes[0]
+        };
+        listed.extend(block_scaled::block_scaled_settings::<Self>(
+            hw,
+            &[deep],
+            settings(2),
+        ));
+        listed
     }
 }
 
@@ -102,7 +125,7 @@ impl Routine for CubeStagedTmaStoredMatmulRoutine {
     /// Qwen3-0.6B's output projection is 128 of the `64 × 128` boxes for 188 cores, and on the
     /// `64 × 64` it takes 16.4 µs against 22.5, what cuBLAS takes. Both fit their ring and box in
     /// 99 KB. None without a bulk tensor copy.
-    fn settings(&self, hw: &Hardware) -> Vec<Self::Settings> {
+    fn settings(hw: &Hardware) -> Vec<Self::Settings> {
         if !hw.bulk_tensor_copy() {
             return Vec::new();
         }
@@ -114,9 +137,7 @@ impl Routine for CubeStagedTmaStoredMatmulRoutine {
         };
         [((2, 8, 4), (2, 2)), ((2, 4, 4), (2, 2))]
             .map(|(grid, planes)| Self::Settings {
-                microkernel: boxed(grid, planes)
-                    .ringed(StageRing::TRIPLE)
-                    .through(PlaneFragmentTransport::Mma),
+                microkernel: boxed(grid, planes).ringed(StageRing::TRIPLE),
                 filling_planes: 1,
                 cube_order: CubeOrder::RowMajor,
             })
@@ -124,7 +145,6 @@ impl Routine for CubeStagedTmaStoredMatmulRoutine {
     }
 
     fn vectorize(
-        &self,
         microkernel: &CubeStagedMicrokernel,
         partitioning: &MatmulPartitioning,
         vectorization: &mut Vectorization<MatmulOperand>,
@@ -133,7 +153,6 @@ impl Routine for CubeStagedTmaStoredMatmulRoutine {
     }
 
     fn estimate(
-        &self,
         problem: &MatmulRoutineProblem,
         blueprint: &CubeStagedMatmulRoutineBlueprint,
         grid: &Grid,
@@ -146,22 +165,30 @@ impl Routine for CubeStagedTmaStoredMatmulRoutine {
     /// engine checked against the box it stores too, before the box is sized
     /// (`CubeStagedPlacement::new`).
     fn prepare(
-        &self,
         hw: &Hardware,
         problem: &MatmulRoutineProblem,
         settings: &Self::Settings,
-    ) -> Result<(Self::Blueprint, Grid), Refusal> {
+    ) -> Result<(Self::Blueprint, Grid), Decline> {
         let fill = CubeStagedFill {
             delivery: CubeStagedDelivery::Tma,
             filling_planes: settings.filling_planes,
         };
-        let placement = CubeStagedPlacement::new(
+        // The problem its microkernel plans on, every packed input read as it reads it.
+        let (read, picked) = CubeStagedPlacement::planned(
             hw,
             problem,
+            &settings.microkernel,
+            fill,
+            CubeStagedStore::Tma,
+        )?;
+        let placement = CubeStagedPlacement::new(
+            hw,
+            &read,
             &settings.microkernel,
             settings.cube_order,
             fill,
             CubeStagedStore::Tma,
+            picked,
         )?;
         placement.check_tma_fill(hw)?;
         placement.prepare(hw)
@@ -172,13 +199,25 @@ impl MatmulRoutine<CubeStagedMicrokernel, StageStorage> for CubeStagedTmaStoredM
     /// A cube owns a box of the rows.
     const ROWS_KIND: MatmulRowsKind = MatmulRowsKind::Tiled;
 
+    type Extras = CubeStagedTmaBinding;
+
+    fn bind_extras<Out: MatmulOutput>(
+        &self,
+        tensors: &MatmulTensors<Out>,
+        launcher: &Launcher,
+        blueprint: &CubeStagedMatmulRoutineBlueprint,
+    ) -> Result<CubeStagedTmaBinding, Decline> {
+        base::bind_extras(tensors, launcher, blueprint)
+    }
+
     fn dispatch<O: DestinationLaunch, Out: MatmulOutput>(
         &self,
         tensors: &MatmulTensors<Out>,
         binding: MatmulBinding<O::Operand, TileTensorLaunch, TileTensorLaunch>,
+        tma: CubeStagedTmaBinding,
         blueprint: CubeStagedMatmulRoutineBlueprint,
         grid: Grid,
     ) {
-        base::dispatch::<O, Out>(tensors, binding, blueprint, grid);
+        base::dispatch::<O, Out>(tensors, binding, tma, blueprint, grid)
     }
 }

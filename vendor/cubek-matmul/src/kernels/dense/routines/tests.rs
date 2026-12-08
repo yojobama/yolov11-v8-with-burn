@@ -1,21 +1,21 @@
 //! Every box a packed routine cuts is a whole number of the rule's step
-//! ([`MatmulStep`]), for each scheme the routines serve, in rows and stored in tiles.
+//! ([`VectorRegion`]), for each scheme the routines serve, in rows and stored in tiles.
 
 use crate::kernels::MatmulRoutineProblem;
 use cubecl::ir::{ElemType, FloatKind, UIntKind};
 use cubecl::quant::scheme::{QuantScheme, QuantStore, QuantValue, ScaleDtype};
-use cubecl::tile::{Axis, Space};
-use cubek_microkernel::matmul::{MatmulOperands, MatmulStep};
+use cubecl::tile::{BaseRegion, Dimension, Space, VectorRegion};
+use cubek_microkernel::matmul::{MatmulMicrokernel, MatmulOperands};
 use cubek_std::layout::stored::{Operand, Packing};
 use cubek_std::layout::tile_order::{self, TileOrder, TileWords};
-use cubek_std::matmul_axes::{K, M, N, blocked};
+use cubek_std::matmul_dimensions::{K, M, N, blocked};
 use cubek_std::{Hardware, devices};
 
 const F16: ElemType = ElemType::Float(FloatKind::F16);
 
-/// `value` packed along `axis` of a `[k, n]` rhs, `block` values a scale of `scale`.
-fn scheme(value: QuantValue, axis: Axis, block: u8, scale: ScaleDtype) -> QuantScheme {
-    let (block, store) = match axis {
+/// `value` packed along `dimension` of a `[k, n]` rhs, `block` values a scale of `scale`.
+fn scheme(value: QuantValue, dimension: Dimension, block: u8, scale: ScaleDtype) -> QuantScheme {
+    let (block, store) = match dimension {
         K => (vec![block, 1], QuantStore::PackedU32(1)),
         _ => (vec![1, block], QuantStore::PackedU32(0)),
     };
@@ -41,10 +41,11 @@ fn problem(m: usize, scheme: QuantScheme, operand: Operand) -> MatmulRoutineProb
 }
 
 /// Every scheme the packed routines serve at `m` rows, named: NVFP4 in rows and in tile order,
-/// MXFP4, MXFP8, and `q4` and `q8` along either axis.
+/// MXFP4, MXFP8, and `q4` and `q8` along either dimension.
 fn problems(m: usize) -> Vec<(&'static str, MatmulRoutineProblem)> {
-    let in_rows = |scheme: QuantScheme, axis: Axis| {
-        let operand = Operand::of_scheme(&scheme, axis, [K, N]).expect("one axis a block");
+    let in_rows = |scheme: QuantScheme, dimension: Dimension| {
+        let operand =
+            Operand::of_scheme(&scheme, dimension, [K, N]).expect("one dimension a block");
         problem(m, scheme, operand)
     };
     let nvfp4 = tile_order::nvfp4_scheme();
@@ -52,7 +53,7 @@ fn problems(m: usize) -> Vec<(&'static str, MatmulRoutineProblem)> {
     let in_tiles = |words_laid: TileWords| {
         let order = TileOrder::laid(&nvfp4, words_laid, (128, 8)).expect("NVFP4 is tile order");
         let operand = Operand::of_scheme(&nvfp4, K, [K, N])
-            .expect("one axis a block")
+            .expect("one dimension a block")
             .in_tile_order(order, N, words)
             .expect("tile order is read");
         problem(m, nvfp4, operand)
@@ -91,25 +92,23 @@ fn problems(m: usize) -> Vec<(&'static str, MatmulRoutineProblem)> {
     ]
 }
 
-/// `problem`'s step on `hw`, contracted one value at a time.
-fn step(hw: &Hardware, problem: &MatmulRoutineProblem) -> MatmulStep {
-    let operands = problem
-        .packings
-        .map(|_, packing| packing.map_or(Operand::plain(), |packing| packing.operand));
-    MatmulStep::new(hw, operands, problem.elements)
+/// `problem`'s vector region on `hw`.
+fn vector_region(hw: &Hardware, problem: &MatmulRoutineProblem) -> VectorRegion {
+    let operands = problem.inputs.map(|_, input| input.operand);
+    operands.vector_region(hw, &problem.elements)
 }
 
-/// Whether `space` covers a whole number of `step`s along `M`, `N` and `K`, each over the block
-/// axis and the inside axis it is split into.
-fn whole_steps(step: &MatmulStep, space: &Space) -> bool {
-    [M, N, K].into_iter().all(|axis| {
-        let (blocks, inside) = blocked(axis);
+/// Whether `space` covers a whole number of `region`s along `M`, `N` and `K`, each over the block
+/// dimension and the inside dimension it is split into.
+fn whole_regions(region: &Space, space: &Space) -> bool {
+    [M, N, K].into_iter().all(|dimension| {
+        let (blocks, inside) = blocked(dimension);
         let extent = [blocks, inside]
             .into_iter()
             .filter(|&part| space.contains(part))
             .map(|part| space.extent(part))
             .product::<usize>();
-        extent.is_multiple_of(step.along(axis))
+        extent.is_multiple_of(region.along(dimension))
     })
 }
 
@@ -121,18 +120,23 @@ mod plane_shuffle {
 
     /// Every setting's unit box and cube box are whole steps, at one row and at eight.
     #[test]
-    fn every_box_is_whole_steps() {
+    fn every_box_is_whole_regions() {
         let hw = devices::m2_pro();
         for m in [1, 8] {
             for (name, problem) in problems(m) {
-                for settings in PlaneShuffleMatmulRoutine.packed_settings() {
-                    let (blueprint, _) = PlaneShuffleMatmulRoutine
-                        .prepare(&hw, &problem, &settings)
-                        .unwrap_or_else(|error| panic!("{name} at {settings}: {error:?}"));
+                for settings in PlaneShuffleMatmulRoutine::indexed_packed_settings() {
+                    let prepared = PlaneShuffleMatmulRoutine::prepare(&hw, &problem, &settings);
+                    if !PlaneShuffleMatmulRoutine::sizes_packed(&settings, &problem) {
+                        assert!(prepared.is_err(), "{name} at {settings} sized a plane");
+                        continue;
+                    }
+                    let (blueprint, _) =
+                        prepared.unwrap_or_else(|error| panic!("{name} at {settings}: {error:?}"));
+                    let read = problem.read_as(blueprint.microkernel.planned_space());
                     let partitioning = &blueprint.partitioning;
                     for space in [partitioning.leaf(), partitioning.cube_space().space] {
                         assert!(
-                            whole_steps(&step(&hw, &problem), &space),
+                            whole_regions(vector_region(&hw, &read).space(), &space),
                             "{name} at {settings}: {space:?}"
                         );
                     }
@@ -148,24 +152,27 @@ mod cube_shuffle {
     use cubek_std::devices;
     use cubek_std::routine::Routine;
 
-    /// Every setting that prepares cuts whole steps, at one row and at eight. It declines what
-    /// leaves its planes fewer than two turns of `K` each, so only some prepare.
+    /// Every setting that prepares cuts whole steps, at one row and at eight, of the rhs as it
+    /// reads it: as stored, or a scale block at a time. It declines what leaves its planes fewer
+    /// than two turns of `K` each, so only some prepare.
     #[test]
-    fn every_box_is_whole_steps() {
+    fn every_box_is_whole_regions() {
         let hw = devices::m2_pro();
         let mut prepared = 0;
         for m in [1, 8] {
             for (name, problem) in problems(m) {
-                let routine = CubeShuffleMatmulRoutine;
-                for settings in routine.packed_settings(&hw) {
-                    let Ok((blueprint, _)) = routine.prepare(&hw, &problem, &settings) else {
+                for settings in CubeShuffleMatmulRoutine::packed_settings(&hw) {
+                    let Ok((blueprint, _)) =
+                        CubeShuffleMatmulRoutine::prepare(&hw, &problem, &settings)
+                    else {
                         continue;
                     };
                     prepared += 1;
+                    let read = problem.read_as(blueprint.microkernel.planned_space());
                     let partitioning = &blueprint.partitioning;
                     for space in [partitioning.leaf(), partitioning.cube_space().space] {
                         assert!(
-                            whole_steps(&step(&hw, &problem), &space),
+                            whole_regions(vector_region(&hw, &read).space(), &space),
                             "{name} at {settings}: {space:?}"
                         );
                     }
@@ -174,27 +181,82 @@ mod cube_shuffle {
         }
         assert!(prepared > 0);
     }
+
+    /// The by-block split of `K` reads every format whose scales group `K`, each scale loaded
+    /// alone whatever its type: NVFP4's `ue4m3` in rows and in tile order in either word order, a
+    /// block of one row lying together in each, MXFP4's and MXFP8's `ue8m0`, and q4's and q8's
+    /// `f16`. A format packed along `N` has no block of `K` to read.
+    #[test]
+    fn the_split_k_reads_every_scale_alone() {
+        let hw = devices::m2_pro();
+        let settings = crate::kernels::LoadingSchedule::SPLIT_K.settings();
+        for (name, problem) in problems(1) {
+            let prepared = CubeShuffleMatmulRoutine::prepare(&hw, &problem, &settings);
+            assert_eq!(
+                prepared.is_ok(),
+                !name.ends_with("along n"),
+                "{name}: {prepared:?}"
+            );
+        }
+    }
 }
 
 mod cube_staged {
     use super::*;
-    use crate::kernels::{CubeStagedMatmulRoutine, CubeStagedMatmulRoutineSettings};
+    use crate::kernels::CubeStagedMatmulRoutine;
     use cubecl::features::MmaConfig;
     use cubecl::tile::StageStorage;
-    use cubecl::tile::launch::Refusal;
+    use cubecl::tile::launch::Decline;
     use cubecl::tile::stage::RowChunks;
     use cubek_microkernel::matmul::cube::CubeStagedMicrokernel;
-    use cubek_microkernel::matmul::plane::PlaneFragmentTransport;
     use cubek_microkernel::matmul::{MatmulDim, MatmulMicrokernel};
     use cubek_std::devices;
     use cubek_std::routine::Routine;
+
+    /// A packed box racing its next stage in registers keeps that ring on every scheme whose
+    /// staged read decodes it, on Strix Halo's matrix instruction: the ring resolves against the
+    /// packings of the problem as stated, which contracting it to the decoded element drops. Along
+    /// `N` no packed box prepares ([`CubeStagedMicrokernel::UNGROUPED_K`]).
+    #[test]
+    fn a_packed_register_ring_is_kept_on_every_scheme_its_read_decodes() {
+        use cubecl::tile::stage::Prefetch;
+        let hw = devices::offering_cmma(
+            devices::strix_halo(),
+            [MmaConfig {
+                a_type: F16,
+                b_type: F16,
+                cd_type: ElemType::Float(FloatKind::F32),
+                m: 16,
+                n: 16,
+                k: 16,
+            }],
+        );
+        for (name, problem) in problems(512) {
+            let (mut kept, mut asked) = (0, 0);
+            for settings in CubeStagedMatmulRoutine.packed_settings(&hw) {
+                if settings.microkernel.ring.prefetch != Prefetch::InRegisters {
+                    continue;
+                }
+                if let Ok((blueprint, _)) =
+                    CubeStagedMatmulRoutine::prepare(&hw, &problem, &settings)
+                {
+                    asked += 1;
+                    kept += (blueprint.microkernel.ring.prefetch == Prefetch::InRegisters) as usize;
+                }
+            }
+            match name.ends_with("along n") {
+                true => assert_eq!(asked, 0, "{name}"),
+                false => assert!(kept > 0, "{name}: none of {asked} kept its register ring"),
+            }
+        }
+    }
 
     /// Every setting's cube box is whole steps under the instruction its planes run, at a
     /// prompt's rows, where its stages fit the device's shared memory: a stage is whole scale
     /// blocks of `K`, as many as the step covers. An rhs whose scales do not group `K` is
     /// declined by name, and tile order prepares.
     #[test]
-    fn every_box_is_whole_steps() {
+    fn every_box_is_whole_regions() {
         // The M2 as Metal reports it: its simdgroup matrix, `8 × 8 × 8` over `f16` into `f32`.
         let hw = devices::offering_cmma(
             devices::m2_pro(),
@@ -210,10 +272,10 @@ mod cube_staged {
         let mut tile_order_prepared = 0;
         for (name, problem) in problems(512) {
             for settings in CubeStagedMatmulRoutine.packed_settings(&hw) {
-                let prepared = CubeStagedMatmulRoutine.prepare(&hw, &problem, &settings);
+                let prepared = CubeStagedMatmulRoutine::prepare(&hw, &problem, &settings);
                 let blueprint = match prepared {
                     Ok((blueprint, _)) => blueprint,
-                    Err(Refusal::SharedMemoryPastDevice { .. }) => continue,
+                    Err(Decline::SharedMemoryPastDevice { .. }) => continue,
                     Err(error) if name.ends_with("along n") => {
                         assert_eq!(error, CubeStagedMicrokernel::UNGROUPED_K, "{name}");
                         continue;
@@ -224,10 +286,14 @@ mod cube_staged {
                     tile_order_prepared += 1;
                 }
                 let [(_, m), (_, n), (_, k)] = blueprint.microkernel.plane.instruction.shape();
-                let step = step(&hw, &problem).under(Space::new(&[(M, m), (N, n), (K, k)]));
+                let read = problem.read_as(blueprint.microkernel.planned_space());
+                let region = BaseRegion::new(
+                    &vector_region(&hw, &read),
+                    Space::new(&[(M, m), (N, n), (K, k)]),
+                );
                 let cube_space = blueprint.partitioning.cube_space();
                 assert!(
-                    whole_steps(&step, &cube_space.space),
+                    whole_regions(&region.space(), &cube_space.space),
                     "{name} at {settings}: {cube_space:?}"
                 );
                 assert_eq!(
@@ -242,8 +308,9 @@ mod cube_staged {
 
     /// A swizzled stage is read a chunk a unit, so the rhs decoding into one binds a line no
     /// wider than a chunk; a padded one takes a whole instruction step of `K` a line, so one unit
-    /// decodes a whole scale block. Every packed box through each transport, on a device offering
-    /// `f16` to `cmma` and to `mma`.
+    /// decodes a whole scale block. Every packed box under each transport: on a device offering
+    /// `f16` to `cmma` and to `mma`, where the tile layer picks `cmma`, and on one offering it to
+    /// `mma` alone.
     #[test]
     fn a_packed_rhs_decoding_into_a_swizzled_stage_binds_a_chunk_a_line() {
         let f16_into_f32 = |m, n, k| MmaConfig {
@@ -254,46 +321,39 @@ mod cube_staged {
             n,
             k,
         };
-        let hw = devices::offering_mma(
-            devices::offering_cmma(devices::strix_halo(), [f16_into_f32(16, 16, 16)]),
-            [f16_into_f32(16, 8, 16)],
-        );
+        let mma_alone = devices::offering_mma(devices::strix_halo(), [f16_into_f32(16, 8, 16)]);
+        let both = devices::offering_cmma(mma_alone.clone(), [f16_into_f32(16, 16, 16)]);
         let (_, problem) = problems(512)
             .into_iter()
             .find(|(name, _)| *name == "nvfp4 tile order")
             .expect("the problems hold tile order");
         let mut laid = Vec::new();
-        let settings = CubeStagedMatmulRoutine.packed_settings(&hw);
-        let through_mma = settings
-            .iter()
-            .map(|&settings| CubeStagedMatmulRoutineSettings {
-                microkernel: settings.microkernel.through(PlaneFragmentTransport::Mma),
-                ..settings
-            });
-        for settings in settings.iter().copied().chain(through_mma) {
-            let Ok((blueprint, _)) = CubeStagedMatmulRoutine.prepare(&hw, &problem, &settings)
-            else {
-                continue;
-            };
-            // A stage holding the rhs as it is stored decodes nothing into it.
-            if blueprint.microkernel.decoded_stage().is_none() {
-                continue;
-            }
-            let StageStorage::Tiled { chunks, .. } = blueprint.shared_memory else {
-                panic!("{settings}: a matrix instruction's stage is tiled");
-            };
-            let step = blueprint.microkernel.plane.leaf_extent(MatmulDim::K);
-            let rhs = blueprint.widths.rhs;
-            match chunks {
-                RowChunks::Swizzled => {
-                    assert!(
-                        rhs * F16.size() <= RowChunks::CHUNK_BYTES,
-                        "{settings}: {rhs}"
-                    )
+        for hw in [both, mma_alone] {
+            for settings in CubeStagedMatmulRoutine.packed_settings(&hw) {
+                let Ok((blueprint, _)) = CubeStagedMatmulRoutine::prepare(&hw, &problem, &settings)
+                else {
+                    continue;
+                };
+                // A stage holding the rhs as it is stored decodes nothing into it.
+                if blueprint.microkernel.decoded_stage().is_none() {
+                    continue;
                 }
-                RowChunks::Padded | RowChunks::InOrder => assert_eq!(rhs, step, "{settings}"),
+                let StageStorage::Tiled { chunks, .. } = blueprint.shared_memory else {
+                    panic!("{settings}: a matrix instruction's stage is tiled");
+                };
+                let step = blueprint.microkernel.plane.leaf_extent(MatmulDim::K);
+                let rhs = blueprint.widths.rhs;
+                match chunks {
+                    RowChunks::Swizzled => {
+                        assert!(
+                            rhs * F16.size() <= RowChunks::CHUNK_BYTES,
+                            "{settings}: {rhs}"
+                        )
+                    }
+                    RowChunks::Padded | RowChunks::InOrder => assert_eq!(rhs, step, "{settings}"),
+                }
+                laid.push(chunks);
             }
-            laid.push(chunks);
         }
         assert!(laid.contains(&RowChunks::Swizzled), "no setting swizzled");
         assert!(laid.contains(&RowChunks::Padded), "no setting padded");
@@ -304,7 +364,7 @@ mod packed_lhs {
     use super::*;
     use crate::kernels::select::packed::nvfp4_scheme;
     use crate::kernels::{
-        CubeShuffleMatmulRoutine, CubeStagedMatmulRoutine, DequantizedMatmulRoutine,
+        CubeShuffleMatmulRoutine, CubeStagedMatmulRoutine, PlaneDequantizeMatmulRoutine,
         PlaneShuffleMatmulRoutine,
     };
     use cubecl::features::MmaConfig;
@@ -315,7 +375,7 @@ mod packed_lhs {
     fn packed_lhs(m: usize) -> MatmulRoutineProblem {
         let scheme = nvfp4_scheme();
         let packing = Packing {
-            operand: Operand::of_scheme(&scheme, K, [M, K]).expect("one axis a block"),
+            operand: Operand::of_scheme(&scheme, K, [M, K]).expect("one dimension a block"),
             scheme,
         };
         MatmulRoutineProblem::packed(
@@ -331,8 +391,9 @@ mod packed_lhs {
     }
 
     /// A packed `[m, k]` input against a float `[k, n]` one is declined by the routines that
-    /// stream the `[k, n]` input, and served by the routine that decodes every packed input
-    /// first: the default a product with nothing chosen falls back to.
+    /// stream the `[k, n]` input, and served by the decode of the packed input then a float
+    /// routine ([`Decoded`](crate::kernels::plan::Decoded)): the default a product with nothing
+    /// chosen falls back to.
     #[test]
     fn a_packed_lhs_is_decoded_where_the_streaming_routines_decline_it() {
         let hw = devices::offering_cmma(
@@ -348,37 +409,50 @@ mod packed_lhs {
         );
         for m in [1, 8] {
             let problem = packed_lhs(m);
-            for settings in PlaneShuffleMatmulRoutine
-                .settings(&hw)
+            for settings in PlaneShuffleMatmulRoutine::settings(&hw)
                 .into_iter()
-                .chain(PlaneShuffleMatmulRoutine.packed_settings())
+                .chain(PlaneShuffleMatmulRoutine::packed_settings())
             {
                 assert!(
-                    PlaneShuffleMatmulRoutine
-                        .prepare(&hw, &problem, &settings)
-                        .is_err(),
+                    PlaneShuffleMatmulRoutine::prepare(&hw, &problem, &settings).is_err(),
                     "plane shuffle at {settings}, {m} rows"
                 );
             }
-            for settings in CubeShuffleMatmulRoutine.packed_settings(&hw) {
+            for settings in CubeShuffleMatmulRoutine::packed_settings(&hw) {
                 assert!(
-                    CubeShuffleMatmulRoutine
-                        .prepare(&hw, &problem, &settings)
-                        .is_err(),
+                    CubeShuffleMatmulRoutine::prepare(&hw, &problem, &settings).is_err(),
                     "cube shuffle at {settings}, {m} rows"
                 );
             }
         }
-        let problem = packed_lhs(512);
-        let decoded = DequantizedMatmulRoutine {
-            dense: CubeStagedMatmulRoutine,
-        };
+        // The decode names a packed matrix's dimensions `K` and `N`: the `[m, k]` input's `m` is
+        // its `N`, in a product whose own `m` is one.
+        let m = 512;
+        let decode = MatmulRoutineProblem::packed(
+            1,
+            m,
+            4096,
+            F16,
+            MatmulOperands {
+                rhs: packed_lhs(m).packings().lhs,
+                ..MatmulOperands::all(None)
+            },
+        );
         assert!(
-            decoded
-                .settings(&hw)
+            PlaneDequantizeMatmulRoutine::prepare(
+                &hw,
+                &decode,
+                &PlaneDequantizeMatmulRoutine::SETTINGS
+            )
+            .is_ok(),
+            "the decode declines the packed lhs"
+        );
+        let dense = MatmulRoutineProblem::dense(m, 2048, 4096, F16);
+        assert!(
+            CubeStagedMatmulRoutine::settings(&hw)
                 .iter()
-                .any(|settings| decoded.prepare(&hw, &problem, settings).is_ok()),
-            "no setting decodes the packed lhs and runs the float product"
+                .any(|settings| CubeStagedMatmulRoutine::prepare(&hw, &dense, settings).is_ok()),
+            "no setting of the float product runs on the decoded lhs"
         );
     }
 }
@@ -408,12 +482,12 @@ mod hypercube_last_arrival {
             }],
         );
         let lhs = Packing {
-            operand: Operand::of_scheme(&nvfp4_scheme(), K, [M, K]).expect("one axis a block"),
+            operand: Operand::of_scheme(&nvfp4_scheme(), K, [M, K]).expect("one dimension a block"),
             scheme: nvfp4_scheme(),
         };
         let rhs = Packing {
             operand: Operand::of_scheme(&tile_order::nvfp4_scheme(), K, [K, N])
-                .expect("one axis a block"),
+                .expect("one dimension a block"),
             scheme: tile_order::nvfp4_scheme(),
         };
         let problem = MatmulRoutineProblem::packed(
@@ -427,16 +501,14 @@ mod hypercube_last_arrival {
                 out: None,
             },
         );
-        let last_arrival = HypercubeLastArrivalMatmulRoutine.settings(&hw);
+        let last_arrival = HypercubeLastArrivalMatmulRoutine::settings(&hw);
         assert!(
             !last_arrival.is_empty(),
             "a device whose cubes meet lists hypercube settings"
         );
         for settings in last_arrival {
             assert_eq!(
-                HypercubeLastArrivalMatmulRoutine
-                    .prepare(&hw, &problem, &settings)
-                    .err(),
+                HypercubeLastArrivalMatmulRoutine::prepare(&hw, &problem, &settings).err(),
                 Some(MATMUL_HYPERCUBE_PACKED_LHS),
                 "last arrival at {settings}"
             );
@@ -468,21 +540,18 @@ mod hypercube_last_arrival {
         );
         for m in [128, 300] {
             for (name, problem) in problems(m) {
-                let block = problem
-                    .packings
-                    .rhs
-                    .and_then(|packing| packing.operand.grouping(K, problem.k));
+                let block = problem.inputs.rhs.operand.grouping(K, problem.k);
                 let mut prepared = 0;
                 for settings in HypercubeLastArrivalMatmulRoutine.packed_settings(&hw) {
                     let Ok((blueprint, _)) =
-                        HypercubeLastArrivalMatmulRoutine.prepare(&hw, &problem, &settings)
+                        HypercubeLastArrivalMatmulRoutine::prepare(&hw, &problem, &settings)
                     else {
                         continue;
                     };
                     prepared += 1;
                     let cube_space = blueprint.partitioning.cube_space();
                     assert!(
-                        whole_steps(&step(&hw, &problem), &cube_space.space),
+                        whole_regions(vector_region(&hw, &problem).space(), &cube_space.space),
                         "{name} at {settings}: {cube_space:?}"
                     );
                     assert_eq!(

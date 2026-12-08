@@ -1,135 +1,238 @@
 //! A packed tensor bound as one tile: its words, under its block scales, under its per-tensor scale
 //! where its scheme has one. Every kernel that reads a packed operand reads it through
-//! [`PackedTensor::bind`], whichever family it belongs to; the family names the operand's axes and
-//! how its block scales are read ([`BlockScales`]), nothing else.
+//! [`PackedTensor::bind`], whichever family it belongs to; the family names the operand's
+//! dimensions and how its block scales are read ([`BlockScales`]), nothing else.
 
 use super::PlainTensor;
+use core::marker::PhantomData;
 use cubecl::client::Client;
 use cubecl::ir::{ElemType, IntKind, UIntKind};
-use cubecl::prelude::{TensorBinding, TensorMapSwizzle};
+use cubecl::prelude::{TensorBinding, TensorMapArg, TensorMapSwizzle};
 use cubecl::quant::scheme::{QuantScheme, QuantStore, QuantValue};
-use cubecl::tile::launch::{Arg, Delivery, Labelled, Refusal, TmaCoordinates, TmaLanding, TmaTerm};
+use cubecl::tile::launch::{Arg, Decline, Delivery, Labelled, TmaCoordinates, TmaLanding, TmaTerm};
 use cubecl::tile::{
-    Axis, Launcher, Projection, TileTensorLaunch,
+    Dimension, Launcher, Projection, TileTensorLaunch,
     kind::Field,
-    layout::{DimsBuilder, PhysicalAxisMap, split},
+    layout::{AxesBuilder, Offset, PhysicalAxisMap, split},
 };
 use cubecl::zspace::metadata::Metadata;
+use cubecl::zspace::{Shape, Strides};
 use cubek_microkernel::matmul::MatmulStoredTile;
-use cubek_quant::quantized_arg;
 use cubek_std::Hardware;
-use cubek_std::launch::tma::tma_operand_tiled_typed;
-use cubek_std::layout::stored::{BlockScales, Operand, Packing};
+use cubek_std::launch::tma::{
+    swizzle_span_bytes, tma_meta_tiled, tma_operand_tiled_typed, tma_scale_words_in_tiles,
+};
+use cubek_std::layout::stored::{BlockScales, Operand, OuterScale, Packing};
 use cubek_std::layout::tile_order::{self, TileOrder, TileWords};
-use cubek_std::matmul_axes::{EXPERT, K, blocked};
-use cubek_std::routine::ADMITTED_PLAN_RUNS;
+use cubek_std::matmul_dimensions::{EXPERT, K, blocked};
+use cubek_std::routine::{ADMITTED_PLAN_RUNS, Breakable};
 
 /// The element a packed matrix's words and scales are bound in: whole `u32` words.
 const WORD: ElemType = ElemType::UInt(UIntKind::U32);
 
-/// What [`PackedTensor::of_quantized`] declines: a scheme with no block scales along the axis its
-/// words run along.
-pub const SCALES_NOT_ALONG_WORDS: Refusal = Refusal::Declined {
-    why: "the packed routines read block scales along the axis the words run along",
+/// What should hold of the words the TMA engine fills from.
+const TMA_FILLS_FROM_ROWS: &str =
+    "the TMA engine fills from words in rows, or in tiles laid row by row";
+
+/// What should hold of a stage the TMA engine fills from words in tiles.
+const TMA_STAGE_OF_WHOLE_TILES: &str = "a stage the TMA engine fills from words in tiles is whole \
+     tiles along its rows, and whole tiles or a part dividing one along k";
+
+/// What should hold of a stage the TMA engine fills from scales in tiles.
+const TMA_STAGE_OF_WHOLE_STRIPS: &str =
+    "a stage the TMA engine fills from scales in tiles is whole strips of a tile's rows";
+
+/// What should hold of a packed matrix the TMA engine fills from.
+const TMA_FILLS_FROM_ONE_SLAB: &str =
+    "the TMA engine fills from no stack: a stack is read slab by slab";
+
+/// What should hold of words in rows the TMA engine fills from.
+const TMA_ROWS_DENSE: &str = "rows of words the TMA engine fills from are one dense run each";
+
+/// What should hold of a matrix bound with its block scales as words.
+const SCALE_WORDS_OF_WHOLE_ROWS: &str =
+    "block scales bound as words lie in rows, and no window of rows reads them";
+
+/// The extents of one scale, and the strides of a column of them.
+const ONE_SCALE: [usize; 2] = [1, 1];
+
+/// What [`PackedTensor::of_quantized`] declines: a scheme with no block scales along the dimension
+/// its words run along, or with a coarser level of more than one scale.
+pub const SCALES_NOT_ALONG_WORDS: Decline = Decline::Unserved {
+    why: "the packed routines read block scales along the dimension the words run along, under \
+          at most one scale for the whole tensor",
 };
 
 /// What [`PackedTensor::of_quantized`] declines: a batch of matrices, or values stored other than
 /// in contiguous rows.
-pub const PACKED_NOT_ONE_MATRIX_IN_ROWS: Refusal = Refusal::Declined {
+pub const PACKED_NOT_ONE_MATRIX_IN_ROWS: Decline = Decline::Unserved {
     why: "the packed routines read one quantized matrix in row-major rows",
 };
 
 /// What a read of a packed tensor declines: anything but one packed, block-scaled matrix.
-pub const TENSOR_NOT_PACKED: Refusal = Refusal::Declined {
+pub const TENSOR_NOT_PACKED: Decline = Decline::Unserved {
     why: "a packed read takes one packed, block-scaled matrix",
 };
 
-/// What reading a packed tensor as a stack of slabs declines: words stored in tiles, or slabs that
-/// split one read of its words, one block of its scales or one word of block scales.
-pub const PACKED_STACK_UNREAD: Refusal = Refusal::Declined {
-    why: "a packed stack is read slab by slab from words in rows, each slab whole reads, whole \
-          scale blocks and whole words of block scales",
+/// What reading a packed tensor as a stack of slabs declines: slabs that split one read of its
+/// words, one block of its scales or one word of block scales; and for words stored in tiles,
+/// slabs along anything but its rows, or that split a strip of its tiles.
+pub const PACKED_STACK_UNREAD: Decline = Decline::Unserved {
+    why: "a packed stack is read slab by slab, each slab whole reads, whole scale blocks and \
+          whole words of block scales, and in tiles whole strips of its rows",
+};
+
+/// What reading a packed tensor as a batch of matrices, or a window of its rows, declines: words
+/// stored in tiles, a two-level scheme, whose per-tensor scale is the whole tensor's, a read
+/// already stacked or windowed, rows a batch does not divide, or rows past the matrix's.
+pub const PACKED_BATCH_UNREAD: Decline = Decline::Unserved {
+    why: "a packed batch or window is read from words in rows under a one-level scheme, once, \
+          over rows the matrix holds",
 };
 
 /// What a read of a packed tensor declines: values stored in tiles it reads no whole load of.
-pub const STORED_TILES_UNREAD: Refusal = Refusal::Declined {
+pub const STORED_TILES_UNREAD: Decline = Decline::Unserved {
     why: "a packed read takes values stored in tiles shaped [n, k / block, block] from a \
               whole word, a load one run along k and one along n",
 };
 
 /// A packed matrix as a kernel reads it: its words, in the order their buffer steps, its block
-/// scales, and its per-tensor scale where its scheme has one, over two axes, each with its extent.
-/// The words and scales are read where they lie, in rows or in the tiles they are stored in.
+/// scales, and its per-tensor scale where its scheme has one, over two dimensions, each with its
+/// extent. The words and scales are read where they lie, in rows or in the tiles they are stored
+/// in.
 ///
-/// Its scales split each axis into blocks and the position inside one
-/// ([`Operand::axes`]); it binds over that block-split space, and restates the dense rows of the
-/// tensors read beside it over the same space.
+/// Its scales split each dimension into blocks and the position inside one
+/// ([`Operand::dimensions`]); it binds over that block-split space, and restates the dense rows of
+/// the tensors read beside it over the same space.
 #[derive(Debug, Clone)]
 pub struct PackedTensor {
     words: PlainTensor,
     block_scales: PlainTensor,
-    global_scale: Option<PlainTensor>,
+    outer_scales: Option<PlainTensor>,
     scheme: QuantScheme,
     operand: Operand,
-    axes: [(Axis, usize); 2],
+    dimensions: [(Dimension, usize); 2],
     stack: Option<PackedStack>,
+    window: Option<RowWindow>,
 }
 
-/// A packed tensor holding `slabs` matrices end to end along one of its axes, `along`: the words
-/// and scales of each slab one slab's extent further along it, bound as a leading [`EXPERT`] dim
-/// a table's entry picks one of.
+/// A run of a packed matrix's rows read where they lie: the matrix's extent along its rows is the
+/// run's, its words and scales bound over every row `stored` holds, and the dimension its rows
+/// split into shifted by `at`, a dynamic offset, so one compiled launch reads every run of its
+/// length.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
-struct PackedStack {
-    slabs: usize,
-    along: Axis,
+struct RowWindow {
+    at: usize,
+    stored: usize,
+}
+
+/// The matrices a packed tensor holds past its first, bound as a leading dim of its words and
+/// scales.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum PackedStack {
+    /// `slabs` matrices end to end along one of its dimensions, `along`: the words and scales of
+    /// each slab one slab's extent further along it, or in tiles one slab's strips of them
+    /// ([`TileOrder::stacked`]), bound as a leading [`EXPERT`] dim a table's entry picks one of.
+    Slabs { slabs: usize, along: Dimension },
+    /// `batches` matrices end to end along its rows, each `pitch` rows of its words and scales past
+    /// the one before, bound as a leading dim over `dimension`, which the launch walks as it walks
+    /// the matrix's own dimensions.
+    Batch {
+        batches: usize,
+        pitch: usize,
+        dimension: Dimension,
+    },
+}
+
+/// No slab splits a read, a scale block or a word of block scales; in tile order each slab is whole
+/// strips (rows of tiles).
+fn slabs_are_whole(operand: &Operand, along: Dimension, extent: usize, slabs: usize) -> bool {
+    if slabs == 0 || !extent.is_multiple_of(slabs) {
+        return false;
+    }
+    let slab = extent / slabs;
+    let blocks_whole = operand.grouping(along, extent).is_none_or(|block| {
+        slab.is_multiple_of(block) && (slab / block).is_multiple_of(operand.scales_per_word())
+    });
+    let strips_whole = operand
+        .tile_order()
+        .is_none_or(|order| along != operand.lined() && order.holds_whole_strips(slab));
+    slab.is_multiple_of(operand.read(along)) && blocks_whole && strips_whole
+}
+
+/// For a stack, the whole matrix's layout split into one layout per slab; for one matrix, the layout
+/// unchanged.
+fn stated_by_slab(
+    slabs: Option<usize>,
+    rows: usize,
+    stated: impl Fn(usize) -> Option<Metadata>,
+) -> Option<Metadata> {
+    let whole = stated(slabs.unwrap_or(1) * rows)?;
+    match slabs {
+        Some(slabs) => Some(
+            TileOrder::stacked(&whole, slabs)
+                .expect("a stack in tile order is whole strips a slab, as `stacked` admits"),
+        ),
+        None => Some(whole),
+    }
 }
 
 impl PackedTensor {
-    /// A packed matrix over `axes`, each with its extent, read as `operand` says under `scheme`:
-    /// its words in the order their buffer steps, where the operand's
-    /// [tile order](Operand::tile_order) lays them or in rows, its block scales as whole words
-    /// where they lie (rows of them, or for words laid block by block the tiles tile order stores
-    /// them in), and its per-tensor scale, as whole words, where `scheme` has one. Its caller reads
-    /// these parts off however it stores a packed tensor, and states `operand` as
+    /// A packed matrix over `dimensions`, each with its extent, read as `operand` says under
+    /// `scheme`: its words in the order their buffer steps, where the operand's [tile
+    /// order](Operand::tile_order) lays them or in rows, its block scales as whole words where they
+    /// lie (rows of them, or for words laid block by block the tiles tile order stores them in),
+    /// and its per-tensor scale, as whole words, where `scheme` has one. Its caller reads these
+    /// parts off however it stores a packed tensor, and states `operand` as
     /// [`read_in_tiles`](Self::read_in_tiles) returns it for a matrix in tiles.
+    ///
+    /// # Assumptions
+    ///
+    /// `outer_scales` is given where `scheme` has two levels, and only there.
     ///
     /// # Panics
     ///
-    /// A per-tensor scale given for a one-level scheme, or none for a two-level one: it would
-    /// bind none and drop it.
+    /// Outer scales given for a one-level scheme, or none for a two-level one, against its
+    /// Assumption: it would bind none and drop them.
     pub fn new(
         words: PlainTensor,
         block_scales: PlainTensor,
-        global_scale: Option<PlainTensor>,
+        outer_scales: Option<PlainTensor>,
         scheme: QuantScheme,
         operand: Operand,
-        axes: [(Axis, usize); 2],
+        dimensions: [(Dimension, usize); 2],
     ) -> Self {
         assert_eq!(
-            global_scale.is_some(),
-            scheme.num_levels() > 1,
+            outer_scales.is_some(),
+            scheme.levels().count() > 1,
             "a two-level scheme carries a per-tensor scale and a one-level one does not"
         );
         Self {
             words,
             block_scales,
-            global_scale,
+            outer_scales,
             scheme,
             operand,
-            axes,
+            dimensions,
             stack: None,
+            window: None,
         }
     }
 
-    /// A quantized matrix over `axes`, in the order its shape states them, as a framework stores
-    /// one: `values`, its buffer bound under its logical shape and strides, its values packed as
-    /// `scheme` stores them, and its block scales and its per-tensor scale, where `scheme` has one,
-    /// each bound where it lies. The scales are laid in rows and bound on whole words, as
-    /// [`new`](Self::new) takes them.
+    /// A quantized matrix over `dimensions`, in the order its shape states them, as a framework
+    /// stores one: `values`, its buffer bound under its logical shape and strides, its values
+    /// packed as `scheme` stores them, and its block scales and its per-tensor scale, where
+    /// `scheme` has one, each bound where it lies. The words and the block scales are read as their
+    /// buffers lie ([`PlainTensor::in_buffer_order`]): a transposed view of a packed matrix, a tied
+    /// embedding read as a head, is the matrix it views, its rows along the dimension its words do
+    /// not run along. The scales are laid in rows and bound on whole words, as [`new`](Self::new)
+    /// takes them. Values laid in tile order are read in tile order
+    /// (`of_tile_order`).
     ///
     /// # Errors
     ///
-    /// [`SCALES_NOT_ALONG_WORDS`], and [`PACKED_NOT_ONE_MATRIX_IN_ROWS`].
+    /// [`SCALES_NOT_ALONG_WORDS`], and [`PACKED_NOT_ONE_MATRIX_IN_ROWS`]; for values in tile order,
+    /// [`STORED_TILES_UNREAD`].
     ///
     /// # Panics
     ///
@@ -140,17 +243,29 @@ impl PackedTensor {
         values: TensorBinding,
         scheme: QuantScheme,
         block_scales: PlainTensor,
-        global_scale: Option<PlainTensor>,
-        axes: [Axis; 2],
-    ) -> Result<Self, Refusal> {
-        let operand = Operand::axis_of(&scheme, axes)
-            .and_then(|axis| Operand::of_scheme(&scheme, axis, axes))
+        outer_scales: Option<PlainTensor>,
+        dimensions: [Dimension; 2],
+    ) -> Result<Self, Decline> {
+        let operand = Operand::dimension_of(&scheme, dimensions)
+            .and_then(|dimension| Operand::of_scheme(&scheme, dimension, dimensions))
             .ok_or(SCALES_NOT_ALONG_WORDS)?;
+        if values.tiling.is_tiled() {
+            let words = PlainTensor::new(values, WORD);
+            return Self::of_tile_order(
+                client,
+                words,
+                block_scales,
+                outer_scales,
+                scheme,
+                operand,
+                dimensions,
+            );
+        }
         let shape = values.shape.clone();
-        if shape.rank() != 2 || values.tiling.is_tiled() {
+        if shape.rank() != 2 {
             return Err(PACKED_NOT_ONE_MATRIX_IN_ROWS);
         }
-        let words = Self::stored_words(values, &scheme);
+        let words = Self::stored_words(values, &scheme).in_buffer_order();
         if !words.is_contiguous() {
             return Err(PACKED_NOT_ONE_MATRIX_IN_ROWS);
         }
@@ -158,11 +273,11 @@ impl PackedTensor {
             |scale: PlainTensor| Self::bound_to_whole_words(scale.into_contiguous(client));
         Ok(Self::new(
             words,
-            in_rows_of_words(block_scales),
-            global_scale.map(in_rows_of_words),
+            in_rows_of_words(block_scales.in_buffer_order()),
+            outer_scales.map(in_rows_of_words),
             scheme,
             operand,
-            [(axes[0], shape[0]), (axes[1], shape[1])],
+            [(dimensions[0], shape[0]), (dimensions[1], shape[1])],
         ))
     }
 
@@ -172,31 +287,20 @@ impl PackedTensor {
     ///
     /// # Errors
     ///
-    /// [`PACKED_STACK_UNREAD`]: words stored in tiles, or slabs that split a read, a scale's block,
-    /// or a word of block scales.
-    pub fn stacked(self, slabs: usize, along: Axis) -> Result<Self, Refusal> {
+    /// [`PACKED_STACK_UNREAD`]: slabs that split a read, a scale's block, or a word of block
+    /// scales; and for words stored in tiles, slabs along `K`, or that split a strip of tiles.
+    pub fn stacked(self, slabs: usize, along: Dimension) -> Result<Self, Decline> {
         let extent = self.extent(along);
-        if self.operand.tile_order().is_some() || slabs == 0 || !extent.is_multiple_of(slabs) {
+        if !slabs_are_whole(&self.operand, along, extent, slabs) {
             return Err(PACKED_STACK_UNREAD);
         }
         let slab = extent / slabs;
-        let operand = &self.operand;
-        let blocks_whole = match operand.grouping(along, extent) {
-            Some(block) => {
-                slab.is_multiple_of(block)
-                    && (slab / block).is_multiple_of(operand.scales_per_word())
-            }
-            None => true,
-        };
-        if !slab.is_multiple_of(operand.read(along)) || !blocks_whole {
-            return Err(PACKED_STACK_UNREAD);
-        }
-        let axes = self
-            .axes
-            .map(|(axis, extent)| (axis, if axis == along { slab } else { extent }));
+        let dimensions = self
+            .dimensions
+            .map(|(dimension, extent)| (dimension, if dimension == along { slab } else { extent }));
         Ok(Self {
-            axes,
-            stack: Some(PackedStack { slabs, along }),
+            dimensions,
+            stack: Some(PackedStack::Slabs { slabs, along }),
             ..self
         })
     }
@@ -207,25 +311,28 @@ impl PackedTensor {
     /// time, and where the order keeps them in tiles of their own ([`TileWords::BlockByBlock`]),
     /// its scales a read at a time beside them. The operand keeps the order.
     ///
-    /// The tile order stores a matrix over `K` and the axis it lies across
-    /// ([`values_axes`](tile_order::values_axes)), so only one over `K` then another axis is read
-    /// from it.
+    /// The tile order stores a matrix over `K` and the dimension it lies across
+    /// ([`values_dimensions`](tile_order::values_dimensions)): a weight states it `[k, n]`, an
+    /// activation `[m, k]`, which is read swapped ([`swapped`](tile_order::swapped)).
     ///
     /// # Errors
     ///
-    /// [`STORED_TILES_UNREAD`]: a matrix over other axes, values in rows or at another block than
-    /// this matrix's, or in tiles no read takes whole.
+    /// [`STORED_TILES_UNREAD`]: a matrix not over `K` and one other dimension, values in rows or at
+    /// another block than this matrix's, or in tiles no read takes whole.
     pub fn read_in_tiles(
         hw: &Hardware,
-        sized: [(Axis, usize); 2],
+        sized: [(Dimension, usize); 2],
         operand: Operand,
         matrix: &Metadata,
-    ) -> Result<Operand, Refusal> {
-        let [(K, k), (across, _)] = sized else {
-            return Err(STORED_TILES_UNREAD);
+    ) -> Result<Operand, Decline> {
+        // Tile order reads a matrix stated `[k, rows]`; an `[m, k]` input states it swapped.
+        let (k, across, matrix) = match sized {
+            [(K, k), (across, _)] => (k, across, matrix.clone()),
+            [(across, _), (K, k)] => (k, across, tile_order::swapped(matrix)),
+            _ => return Err(STORED_TILES_UNREAD),
         };
         let block = operand.grouping(K, k).ok_or(STORED_TILES_UNREAD)?;
-        let order = TileOrder::of_operand(&operand, matrix).ok_or(STORED_TILES_UNREAD)?;
+        let order = TileOrder::of_operand(&operand, &matrix).ok_or(STORED_TILES_UNREAD)?;
         if order.block() != block {
             return Err(STORED_TILES_UNREAD);
         }
@@ -234,9 +341,96 @@ impl PackedTensor {
             .ok_or(STORED_TILES_UNREAD)
     }
 
+    /// This matrix read as `batches` matrices laid end to end along its rows, each its rows divided
+    /// by `batches`, its rows those of the dimension its words do not run along: a leading dim over
+    /// `dimension` the launch walks, as every head of a cache is one matrix of its positions.
+    /// [`stacked`](Self::stacked)'s split, walked rather than picked by a table, so the words and
+    /// scales stay bound over the whole matrix. Read before a [`window`](Self::window) of it.
+    ///
+    /// # Errors
+    ///
+    /// [`PACKED_BATCH_UNREAD`]: words stored in tiles, a two-level scheme, a stack or a window
+    /// already, or rows `batches` does not divide.
+    pub fn batched(self, batches: usize, dimension: Dimension) -> Result<Self, Decline> {
+        let rows_dimension = self.rows_dimension();
+        let rows = self.extent(rows_dimension);
+        let unread = self.operand.tile_order().is_some()
+            || self.outer_scales.is_some()
+            || self.stack.is_some()
+            || self.window.is_some()
+            || batches == 0
+            || !rows.is_multiple_of(batches);
+        if unread {
+            return Err(PACKED_BATCH_UNREAD);
+        }
+        let pitch = rows / batches;
+        let dimensions = self
+            .dimensions
+            .map(|(own, extent)| (own, if own == rows_dimension { pitch } else { extent }));
+        Ok(Self {
+            dimensions,
+            stack: Some(PackedStack::Batch {
+                batches,
+                pitch,
+                dimension,
+            }),
+            ..self
+        })
+    }
+
+    /// This matrix's rows `at..at + count` read where they lie, of the dimension its words do not
+    /// run along: a matrix of `count` rows whose launch reads `at` as a dynamic offset, so one
+    /// compiled launch reads every run of `count`, as a cache's write and read land at any
+    /// position. Every matrix of a batch is read at the same rows. Its block scales are read as
+    /// fields ([`BlockScales::Fields`]).
+    ///
+    /// # Errors
+    ///
+    /// [`PACKED_BATCH_UNREAD`]: words stored in tiles, a two-level scheme, slabs or a window
+    /// already, or rows past the matrix's.
+    pub fn window(self, at: usize, count: usize) -> Result<Self, Decline> {
+        let rows_dimension = self.rows_dimension();
+        let stored = self.extent(rows_dimension);
+        let unread = self.operand.tile_order().is_some()
+            || self.outer_scales.is_some()
+            || matches!(self.stack, Some(PackedStack::Slabs { .. }))
+            || self.window.is_some()
+            || at + count > stored
+            || i32::try_from(at).is_err();
+        if unread {
+            return Err(PACKED_BATCH_UNREAD);
+        }
+        let dimensions = self.dimensions.map(|(dimension, extent)| {
+            (
+                dimension,
+                if dimension == rows_dimension {
+                    count
+                } else {
+                    extent
+                },
+            )
+        });
+        Ok(Self {
+            dimensions,
+            window: Some(RowWindow { at, stored }),
+            ..self
+        })
+    }
+
+    /// The matrices it holds where it is read as a batch ([`batched`](Self::batched)).
+    pub fn batches(&self) -> Option<usize> {
+        match self.stack {
+            Some(PackedStack::Batch { batches, .. }) => Some(batches),
+            Some(PackedStack::Slabs { .. }) | None => None,
+        }
+    }
+
     /// The slabs it holds where it is read as a stack ([`stacked`](Self::stacked)).
     pub fn slabs(&self) -> Option<usize> {
-        self.stack.map(|stack| stack.slabs)
+        match self.stack {
+            Some(PackedStack::Slabs { slabs, .. }) => Some(slabs),
+            Some(PackedStack::Batch { .. }) | None => None,
+        }
     }
 
     /// The tensor holding its words.
@@ -247,7 +441,7 @@ impl PackedTensor {
     /// The tensors holding its scales: the block scales, then the per-tensor scale where its
     /// scheme has one.
     pub fn scales(&self) -> impl Iterator<Item = &PlainTensor> {
-        core::iter::once(&self.block_scales).chain(&self.global_scale)
+        core::iter::once(&self.block_scales).chain(&self.outer_scales)
     }
 
     /// How its values are packed and scaled.
@@ -255,9 +449,19 @@ impl PackedTensor {
         self.scheme
     }
 
-    /// What one read of it brings and what one of its scales covers, over its axes.
+    /// What one read of it brings and what one of its scales covers, over its dimensions.
     pub fn operand(&self) -> Operand {
         self.operand
+    }
+
+    /// This matrix read as `operand` states, a launch's planned reads of the same bytes
+    /// ([`MatmulMicrokernel::planned_space`](cubek_microkernel::matmul::MatmulMicrokernel::planned_space)):
+    /// its words a load at a time, its block scales bound a word or one to a read.
+    pub fn read_as(&self, operand: Operand) -> Self {
+        Self {
+            operand,
+            ..self.clone()
+        }
     }
 
     /// How it is packed: its reads and scales, and its scheme.
@@ -268,21 +472,34 @@ impl PackedTensor {
         }
     }
 
-    /// The matrix's two axes, in the order its caller stated them.
-    pub fn axes(&self) -> [Axis; 2] {
-        self.axes.map(|(axis, _)| axis)
+    /// The matrix's two dimensions, in the order its caller stated them.
+    pub fn dimensions(&self) -> [Dimension; 2] {
+        self.dimensions.map(|(dimension, _)| dimension)
     }
 
-    /// This matrix with its axis `from` named `to`: the same bytes, read by a kernel that names
-    /// the matrix's axes otherwise.
-    pub fn renamed(self, from: Axis, to: Axis) -> Self {
-        let rename = |axis: Axis| if axis == from { to } else { axis };
+    /// This matrix with its dimension `from` named `to`: the same bytes, read by a kernel that
+    /// names the matrix's dimensions otherwise.
+    pub fn renamed(self, from: Dimension, to: Dimension) -> Self {
+        let rename = |dimension: Dimension| if dimension == from { to } else { dimension };
         Self {
             operand: self.operand.renamed(from, to),
-            axes: self.axes.map(|(axis, extent)| (rename(axis), extent)),
-            stack: self.stack.map(|stack| PackedStack {
-                along: rename(stack.along),
-                ..stack
+            dimensions: self
+                .dimensions
+                .map(|(dimension, extent)| (rename(dimension), extent)),
+            stack: self.stack.map(|stack| match stack {
+                PackedStack::Slabs { slabs, along } => PackedStack::Slabs {
+                    slabs,
+                    along: rename(along),
+                },
+                PackedStack::Batch {
+                    batches,
+                    pitch,
+                    dimension,
+                } => PackedStack::Batch {
+                    batches,
+                    pitch,
+                    dimension: rename(dimension),
+                },
             }),
             ..self
         }
@@ -298,49 +515,55 @@ impl PackedTensor {
         (order.words() == TileWords::RowByRow).then_some(MatmulStoredTile { rows, columns })
     }
 
-    /// What `axis` of the matrix measures.
+    /// What `dimension` of the matrix measures.
+    ///
+    /// # Assumptions
+    ///
+    /// `dimension` is one of the matrix's two.
     ///
     /// # Panics
     ///
-    /// On an axis the matrix does not have.
-    pub fn extent(&self, axis: Axis) -> usize {
-        self.axes
+    /// On a dimension the matrix does not have, against its Assumption.
+    pub fn extent(&self, dimension: Dimension) -> usize {
+        self.dimensions
             .iter()
-            .find(|&&(own, _)| own == axis)
+            .find(|&&(own, _)| own == dimension)
             .map(|&(_, extent)| extent)
-            .unwrap_or_else(|| panic!("{axis:?} is not one of the packed matrix's axes"))
+            .unwrap_or_else(|| panic!("{dimension:?} is not one of the packed matrix's dimensions"))
     }
 
     /// The dims [`restated`](Self::restated) states dense rows of `rows` by `columns`, each with
-    /// its extent, `step` apart, in: one for each axis of the block-split space, `(axis, extent,
-    /// stride)`, coarsest first. A dim's blocks are left out where there is one.
+    /// its extent, `step` apart, in: one for each dimension of the block-split space, `(dimension,
+    /// extent, stride)`, coarsest first. A dim's blocks are left out where there is one.
     pub fn restated_dims(
         &self,
-        rows: (Axis, usize),
-        columns: (Axis, usize),
+        rows: (Dimension, usize),
+        columns: (Dimension, usize),
         step: usize,
-    ) -> Vec<(Axis, usize, usize)> {
+    ) -> Vec<(Dimension, usize, usize)> {
         let mut dims = Vec::new();
-        for ((dim, extent), dim_step) in [(rows, step), (columns, 1)] {
-            let [(blocks, block_count), (inside, inside_count)] = self.operand.axes(dim, extent);
+        for ((dimension, extent), dimension_step) in [(rows, step), (columns, 1)] {
+            let [(blocks, block_count), (inside, inside_count)] =
+                self.operand.dimensions(dimension, extent);
             if block_count > 1 {
-                dims.push((blocks, block_count, inside_count * dim_step));
+                dims.push((blocks, block_count, inside_count * dimension_step));
             }
-            dims.push((inside, inside_count, dim_step));
+            dims.push((inside, inside_count, dimension_step));
         }
         dims
     }
 
-    /// `tensor`, dense rows of `rows` by `columns`, each with its extent, restated over the axes
-    /// each is in the block-split space, and those axes: the same bytes, a dim an axis, which the
-    /// tile engine stages and masks as it lies. A dim's blocks are left out where there is one, the
-    /// tensor constant along them; its inside always stays, so the tensor is a matrix.
+    /// `tensor`, dense rows of `rows` by `columns`, each with its extent, restated over the
+    /// dimensions each is in the block-split space, and those dimensions: the same bytes, a dim a
+    /// dimension, which the tile engine stages and masks as it lies. A dim's blocks are left out
+    /// where there is one, the tensor constant along them; its inside always stays, so the tensor
+    /// is a matrix.
     pub fn restated(
         &self,
         tensor: &PlainTensor,
-        rows: (Axis, usize),
-        columns: (Axis, usize),
-    ) -> (PlainTensor, Vec<Axis>) {
+        rows: (Dimension, usize),
+        columns: (Dimension, usize),
+    ) -> (PlainTensor, Vec<Dimension>) {
         let dense = tensor.as_rows(rows.1, columns.1);
         let dims = self.restated_dims(rows, columns, dense.binding.strides[0]);
         let meta = Metadata::new(
@@ -353,166 +576,187 @@ impl PackedTensor {
         );
         (
             dense.viewed(meta),
-            dims.iter().map(|&(axis, _, _)| axis).collect(),
+            dims.iter().map(|&(dimension, _, _)| dimension).collect(),
         )
     }
 
     /// The matrix as one tile under `launcher`, its words `width` values wide and moved into a
     /// stage as `delivery` says: the words under their block scales, read as `scales` says, under
-    /// the per-tensor scale where the scheme has one.
+    /// the per-tensor scale where the scheme has one, multiplied in as `outer` says.
     ///
     /// Every level binds as the words it lies in and is served every scale a word holds: the unit
     /// that reads a word of scales holds the blocks of every field in it.
+    ///
+    /// # Assumptions
+    ///
+    /// - `launcher` was built for the problem of the product this matrix is an operand of.
+    /// - `width` is a multiple of the values a word of its scheme packs.
+    /// - Its scales are blocks along one of its dimensions: its scheme is block-scaled.
+    ///
+    /// # Errors
+    ///
+    /// [`Decline::Broken`] where the tile engine refuses what the routine prepared, and on block
+    /// scales read as words that lie in tiles or under a window of rows.
+    ///
+    /// # Panics
+    ///
+    /// Where its scheme is not block-scaled, an Assumption above.
     pub fn bind(
         &self,
         launcher: &Launcher,
         width: usize,
         scales: BlockScales,
+        outer: OuterScale,
         delivery: Delivery,
-    ) -> TileTensorLaunch {
+    ) -> Result<TileTensorLaunch, Decline> {
         let operand = &self.operand;
         let lined = operand.lined();
         // The buffer steps its rows before its words, so its dims are named that way.
-        let rows_along = self.other_axis(lined);
-        let rows = self.extent(rows_along);
-        let axes = self
+        let rows_along = self.other_dimension(lined);
+        // Bound over every row it stores; a window reads its run of them.
+        let rows = self.stored_rows();
+        let dimensions = self
             .stack_dim()
-            .dim(self.dim(rows_along))
-            .dim(self.dim(lined))
+            .axis(self.rows_dim(rows_along))
+            .axis(self.dim(lined))
             .build();
-        let across = self.other_axis(K);
-        let values_axes = tile_order::values_axes(across);
-        // The axes the bound words carry: every split axis of both axes in rows, the stored dims'
-        // in tiles.
-        let (words_axes, words): (Vec<Axis>, _) = match operand.tile_order() {
+        let across = self.other_dimension(K);
+        let values_dimensions = tile_order::values_dimensions(across);
+        let values_bound: Vec<Dimension> = self.stacked_dimensions(&values_dimensions).collect();
+        let scales_dimensions = tile_order::scales_dimensions(across);
+        let scales_bound: Vec<Dimension> = self.stacked_dimensions(&scales_dimensions).collect();
+        // The dimensions the bound words carry: every split dimension of both dimensions in rows,
+        // the stored dims' in tiles.
+        let (words_dimensions, words): (Vec<Dimension>, _) = match operand.tile_order() {
             None => (
                 [rows_along, lined]
                     .into_iter()
-                    .flat_map(|axis| {
-                        let (blocks, within) = blocked(axis);
-                        [blocks, within]
-                    })
+                    .flat_map(|dimension| <[Dimension; 2]>::from(blocked(dimension)))
                     .collect(),
+                // Strides in stored words, each the scheme's values: a read may take several
+                // ([`Operand::by_block`]).
                 launcher
                     .arg(
                         self.per_slab(self.words.rows_unpacked(
                             rows,
                             self.extent(lined),
-                            operand.read(lined),
+                            self.scheme.num_quants(),
                         )),
                         WORD,
                     )
-                    .gathered(axes.clone()),
+                    .gathered(dimensions),
             ),
             // Stated for the read the launch takes, in the tile the matrix is stored in: the
             // same bytes at every read.
             Some(order) => (
-                values_axes.to_vec(),
+                values_dimensions.to_vec(),
                 launcher
                     .arg(
-                        self.words.bound_as(order.kernel_values_read(
-                            self.extent(K),
-                            (across, self.extent(across)),
-                            width / self.scheme.num_quants(),
-                        )),
+                        self.words.bound_as(
+                            self.values_in_tiles(order, width / self.scheme.num_quants()),
+                        ),
                         WORD,
                     )
-                    .axes(&values_axes),
+                    .dimensions(&values_bound),
             ),
         };
         let words = words.vectorize(width).delivery(delivery);
-        // The scales count the blocks of the axis they are constant inside.
+        // The scales count the blocks of the dimension they are constant inside.
         let tiled_along = operand
             .scaled_along()
-            .expect("a block-scaled matrix groups one of its axes");
-        let (blocks_axis, inside) = blocked(tiled_along);
+            .expect("a block-scaled matrix groups one of its dimensions");
+        let (blocks_dimension, inside) = blocked(tiled_along);
         let blocks = self.extent(tiled_along) / launcher.space().extent(inside);
-        // A scale is looked up at its value's coordinates, so it names only the axes the values
-        // carry: values in tiles carry the position inside the rows' axis, not its blocks, which
-        // no scale groups.
+        // A scale is looked up at its value's coordinates, so it names only the dimensions the
+        // values carry: values in tiles carry the position inside the rows' dimension, not its
+        // blocks, which no scale groups.
         let scale_rows = match operand.tile_order() {
-            None => self.dim(rows_along),
+            None => self.rows_dim(rows_along),
             Some(_) => PhysicalAxisMap::of(blocked(rows_along).1),
         };
-        let global = self.global_scale.as_ref().map(|scale| {
-            launcher
-                .arg(scale.rows(1, 1), WORD)
-                .gathered(Self::over_whole_matrix(&words_axes, tiled_along))
-        });
+        let outer_scales = self.outer_scales(launcher, &words_dimensions, tiled_along)?;
         match scales {
-            BlockScales::Fields => {
-                let scales_axes = tile_order::scales_axes(across);
-                // In the tiles tile order stores them in beside the words, where it does, stated
-                // for the read the operand takes of them, which they are bound at below: the rows
-                // a read of the words spans, side by side.
-                let in_tiles = operand.tile_order().and_then(|order| {
-                    order.kernel_scales_read(
-                        self.extent(K),
-                        (across, self.extent(across)),
-                        operand.scale_read(across),
-                    )
-                });
-                let block_scales = match in_tiles {
-                    None => launcher
-                        .arg(self.per_slab(self.block_scales.rows(rows, blocks)), WORD)
-                        .gathered(
-                            self.stack_dim()
-                                .dim(scale_rows)
-                                .dim(self.dim(lined))
-                                .build()
-                                .scales_per(blocks_axis),
-                        ),
-                    Some(stated) => launcher
-                        .arg(self.block_scales.bound_as(stated), WORD)
-                        .axes(&scales_axes),
-                }
-                // A whole read of the scales at once: the scales of every row a read spans.
-                .vectorize(operand.scale_read_values());
-                quantized_arg(
-                    &self.scheme,
-                    words,
-                    [block_scales].into_iter().chain(global),
-                )
-            }
-            BlockScales::Words => {
-                // A launch taking its scales as words declines scales in tiles before it binds
-                // (`MATMUL_SCALE_WORDS_IN_TILES`): their rows are no tile's.
-                assert_ne!(
-                    operand.tile_order().map(TileOrder::words),
-                    Some(TileWords::BlockByBlock),
-                    "bind: block scales are bound as words of their rows, and these lie in tiles"
+            // A read taking its one scale alone ([`Packing::by_block`]): each bound as the element
+            // it is, a `ue4m3` the `e4m3` byte with its sign clear, so a unit loads the scale it
+            // uses rather than the word around it.
+            BlockScales::Fields if self.packing().reads_scales_alone() => {
+                let block_scales = self.scales_alone(
+                    launcher,
+                    rows,
+                    blocks,
+                    scale_rows,
+                    blocks_dimension,
+                    &scales_bound,
                 );
-                let per_word = operand.scales_per_word();
-                let block_scales = launcher
-                    .arg(
-                        self.per_slab(self.block_scale_words(rows, blocks / per_word)),
-                        WORD,
-                    )
-                    .gathered(
-                        self.stack_dim()
-                            .dim(scale_rows)
-                            .dim(PhysicalAxisMap::of(blocks_axis).over(per_word))
-                            .build(),
-                    );
-                self.under_scale_words(words, block_scales, global)
+                self.shifted_words(words).and_then(|words| {
+                    Ok(Self::under_scales(
+                        words,
+                        self.shifted(block_scales.build()?.arg()),
+                        outer_scales,
+                        outer,
+                    ))
+                })
             }
+            BlockScales::Fields => {
+                let block_scales = self.scale_fields(
+                    launcher,
+                    rows,
+                    blocks,
+                    scale_rows,
+                    blocks_dimension,
+                    &scales_bound,
+                );
+                self.shifted_words(words).and_then(|words| {
+                    let field = Field::of_scale(self.scheme.finest().dtype);
+                    let block_scales = self.shifted(block_scales.packed(field).build()?.arg());
+                    Ok(Self::under_scales(words, block_scales, outer_scales, outer))
+                })
+            }
+            // A window of rows reads its block scales as fields, and a launch taking its scales as
+            // words declines scales in tiles before it binds (`MATMUL_SCALE_WORDS_IN_TILES`):
+            // their rows are no tile's.
+            BlockScales::Words
+                if self.window.is_some()
+                    || operand.tile_order().is_some_and(TileOrder::scales_in_tiles) =>
+            {
+                Breakable::broken(SCALE_WORDS_OF_WHOLE_ROWS)
+            }
+            BlockScales::Words => self
+                .scale_words(launcher, scale_rows, blocks_dimension, blocks, None)
+                .and_then(|block_scales| {
+                    let words = words.packed(self.scheme.value).build()?.arg();
+                    Ok(Self::under_scales(words, block_scales, outer_scales, outer))
+                }),
         }
-        .expect(ADMITTED_PLAN_RUNS)
+        .or_broken(ADMITTED_PLAN_RUNS)
     }
 
-    /// The matrix as one tile under `launcher` as [`bind`](Self::bind) binds it under
-    /// `BlockScales::Fields`, served `width` values wide, its words moved by the TMA engine
-    /// through a descriptor over the tiles they are stored in
-    /// ([`TileOrder::words_in_tiles`]): a box of `stage_rows` rows by `stage_k` values of `k`,
-    /// landing row by row, swizzled as `swizzle` says. Its block scales, kept beside the words, are
-    /// handed to the copy engine: a stage's row of them is a few bytes, short of the 16 a
-    /// descriptor's row lands, so the units that fill issue them beside the descriptors rather
-    /// than loading and storing them.
+    /// The matrix as one tile under `launcher` as [`bind`](Self::bind) binds it under `scales`,
+    /// served `width` values wide, its words moved by the TMA engine through a descriptor over
+    /// the rows or the tiles ([`TileOrder::words_in_tiles`]) they are stored in: a box of
+    /// `stage_rows` rows by `stage_k` values of `k`, swizzled as `swizzle` says. Its block scales
+    /// are kept beside the words. As [`BlockScales::Words`], a word of a step's scales one load
+    /// straight into the instruction's register, those in tiles of their own are landed by the
+    /// engine too, a box of the stage's rows one tile deep
+    /// ([`TileOrder::scale_words_in_tiles`]); those in rows are handed to the copy engine, a
+    /// stage's row of them a few bytes, short of the 16 a descriptor's row lands, so the units that
+    /// fill issue them beside the descriptors. As [`BlockScales::Fields`], each scale is read and
+    /// narrowed on its own, by the copy engine.
+    ///
+    /// # Assumptions
+    ///
+    /// As [`bind`](Self::bind).
+    ///
+    /// # Errors
+    ///
+    /// As [`bind`](Self::bind), and [`Decline::Broken`] on words in tiles laid block by block,
+    /// whose tile rows are no row's run; on a stage not whole tiles along its rows, nor whole
+    /// tiles or a part dividing one along `k`; on a stack; on words in rows not one dense run a row;
+    /// on scales in tiles and a stage not whole strips of a tile's rows.
     ///
     /// # Panics
     ///
-    /// On words in rows or in tiles laid block by block, whose tile rows are no row's run, or a
-    /// stage not whole tiles along its rows, nor whole tiles or a part dividing one along `k`.
+    /// As [`bind`](Self::bind).
     pub fn bind_by_tma(
         &self,
         launcher: &Launcher,
@@ -520,27 +764,170 @@ impl PackedTensor {
         stage_rows: usize,
         stage_k: usize,
         swizzle: TensorMapSwizzle,
-    ) -> TileTensorLaunch {
+        scales: BlockScales,
+    ) -> Result<TileTensorLaunch, Decline> {
+        // The engine lands the words as they lie, so a stage keeps one scale beside them.
+        let outer = OuterScale::Factored;
+        let across = self.other_dimension(K);
+        let values_dimensions = tile_order::values_dimensions(across);
+        let words = match self.operand.tile_order() {
+            None => self.words_by_tma_in_rows(stage_rows, stage_k, swizzle, &values_dimensions)?,
+            Some(order) if order.words() == TileWords::RowByRow => {
+                self.words_by_tma_in_tiles(order, stage_rows, stage_k, swizzle, &values_dimensions)?
+            }
+            Some(_) => return Breakable::broken(TMA_FILLS_FROM_ROWS),
+        }
+        .served_wide(width / self.scheme.num_quants())
+        .packed(Field::from(self.scheme.value).read_on(launcher.client()));
         let operand = &self.operand;
-        let Some(order) = operand
-            .tile_order()
-            .filter(|order| order.words() == TileWords::RowByRow)
-        else {
-            panic!("bind_by_tma: words stored in tiles laid row by row only");
-        };
-        let tile = order.tile();
-        let (tile_k, tile_rows) = tile;
         let lined = operand.lined();
-        let rows_along = self.other_axis(lined);
+        let rows_along = self.other_dimension(lined);
         let rows = self.extent(rows_along);
-        let across = self.other_axis(K);
+        let words_dimensions = values_dimensions.to_vec();
+        let tiled_along = operand
+            .scaled_along()
+            .expect("a block-scaled matrix groups one of its dimensions");
+        let (blocks_dimension, inside) = blocked(tiled_along);
+        let blocks = self.extent(tiled_along) / launcher.space().extent(inside);
+        let scale_rows = PhysicalAxisMap::of(blocked(rows_along).1);
+        let scales_dimensions = tile_order::scales_dimensions(across);
+        let outer_scales = self.outer_scales(launcher, &words_dimensions, tiled_along)?;
+        match scales {
+            // Each scale read alone, as `bind` binds it, beside the words the engine lands.
+            BlockScales::Fields if self.packing().reads_scales_alone() => {
+                let block_scales = self
+                    .scales_alone(
+                        launcher,
+                        rows,
+                        blocks,
+                        scale_rows,
+                        blocks_dimension,
+                        &scales_dimensions,
+                    )
+                    .delivery(Delivery::AsyncPerUnit)
+                    .build()
+                    .or_broken(ADMITTED_PLAN_RUNS)?
+                    .arg();
+                Ok(Self::under_scales(words, block_scales, outer_scales, outer))
+            }
+            BlockScales::Fields => {
+                let field = Field::of_scale(self.scheme.finest().dtype);
+                let block_scales = self
+                    .scale_fields(
+                        launcher,
+                        rows,
+                        blocks,
+                        scale_rows,
+                        blocks_dimension,
+                        &scales_dimensions,
+                    )
+                    .delivery(Delivery::AsyncPerUnit)
+                    .packed(field)
+                    .build()
+                    .or_broken(ADMITTED_PLAN_RUNS)?
+                    .arg();
+                Ok(Self::under_scales(words, block_scales, outer_scales, outer))
+            }
+            // Words of a step's scales, each one load straight into the instruction's register. In
+            // tiles of their own, landed by the engine beside the words it lands, on their
+            // barrier: a tile's scales are one run, a box's worth.
+            BlockScales::Words if operand.tile_order().is_some_and(TileOrder::scales_in_tiles) => {
+                let order = operand
+                    .tile_order()
+                    .expect("scales in tiles are a tile order's");
+                let block_scales = self.scale_words_by_tma_in_tiles(
+                    order,
+                    stage_rows,
+                    [blocked(rows_along).1, blocks_dimension],
+                    blocks,
+                )?;
+                Ok(Self::under_scales(words, block_scales, outer_scales, outer))
+            }
+            // In rows, handed to the copy engine as the words they are stored in: a stage's row of
+            // them is a few bytes, short of the 16 a descriptor's row lands.
+            BlockScales::Words => self
+                .scale_words(
+                    launcher,
+                    scale_rows,
+                    blocks_dimension,
+                    blocks,
+                    Some(Delivery::AsyncPerUnit),
+                )
+                .map(|block_scales| Self::under_scales(words, block_scales, outer_scales, outer))
+                .or_broken(ADMITTED_PLAN_RUNS),
+        }
+    }
+}
+
+impl PackedTensor {
+    /// A quantized matrix whose `words` are laid in tile order. Values are read in the order
+    /// stated by the bindings ([`read_in_tiles`](Self::read_in_tiles)): its words as they are
+    /// stored, and its block scales where it keeps them. The per-tensor scale is bound as
+    /// [`of_quantized`](Self::of_quantized) binds it.
+    ///
+    /// # Errors
+    ///
+    /// [`STORED_TILES_UNREAD`]: anything but one matrix, or tiles no read takes whole.
+    fn of_tile_order(
+        client: &Client,
+        words: PlainTensor,
+        block_scales: PlainTensor,
+        outer_scales: Option<PlainTensor>,
+        scheme: QuantScheme,
+        operand: Operand,
+        dimensions: [Dimension; 2],
+    ) -> Result<Self, Decline> {
+        let shape = words.shape();
+        if shape.rank() != 2 {
+            return Err(STORED_TILES_UNREAD);
+        }
+        let sized = [(dimensions[0], shape[0]), (dimensions[1], shape[1])];
+        let hw = Hardware::from_client(client);
+        let operand = Self::read_in_tiles(&hw, sized, operand, &words.meta())?;
+        let in_rows_of_words =
+            |scale: PlainTensor| Self::bound_to_whole_words(scale.into_contiguous(client));
+        // Where the scales lie is the order's own answer, whichever way its words lie.
+        let block_scales = match operand.tile_order().is_some_and(TileOrder::scales_in_tiles) {
+            true => Self::bound_to_whole_words(block_scales),
+            false => in_rows_of_words(block_scales.in_buffer_order()),
+        };
+        Ok(Self::new(
+            words,
+            block_scales,
+            outer_scales.map(in_rows_of_words),
+            scheme,
+            operand,
+            sized,
+        ))
+    }
+
+    /// The words stored in `order`'s tiles laid row by row, through a descriptor over the tiles
+    /// ([`TileOrder::words_in_tiles`]): a box of `stage_rows` rows by `stage_k` values of `k`,
+    /// landing row by row, swizzled as `swizzle` says, over `values_dimensions`.
+    ///
+    /// # Errors
+    ///
+    /// [`Decline::Broken`] on a stack, or a stage not whole tiles along its rows, nor whole tiles or
+    /// a part dividing one along `k`.
+    fn words_by_tma_in_tiles(
+        &self,
+        order: TileOrder,
+        stage_rows: usize,
+        stage_k: usize,
+        swizzle: TensorMapSwizzle,
+        values_dimensions: &[Dimension; 3],
+    ) -> Result<TileTensorLaunch, Decline> {
+        if self.stack.is_some() {
+            return Breakable::broken(TMA_FILLS_FROM_ONE_SLAB);
+        }
+        let (tile_k, tile_rows) = order.tile();
+        let across = self.other_dimension(K);
         let (k, rows_across) = (self.extent(K), self.extent(across));
-        assert!(
-            (stage_k.is_multiple_of(tile_k) || tile_k.is_multiple_of(stage_k))
-                && stage_rows.is_multiple_of(tile_rows),
-            "bind_by_tma: a stage of {stage_rows} x {stage_k} is not whole {tile:?} tiles along \
-             its rows, nor whole tiles or a part dividing one along k"
-        );
+        if !(stage_k.is_multiple_of(tile_k) || tile_k.is_multiple_of(stage_k))
+            || !stage_rows.is_multiple_of(tile_rows)
+        {
+            return Breakable::broken(TMA_STAGE_OF_WHOLE_TILES);
+        }
         let words = self.words.bound_as(order.words_in_tiles(k, rows_across));
         let map = tma_operand_tiled_typed(
             words,
@@ -549,100 +936,360 @@ impl PackedTensor {
             WORD,
             swizzle,
         );
-        let values_axes = tile_order::values_axes(across);
         // The descriptor after a row landing: the strips of rows, a row in the strip, the
         // tiles along `k`, a word in the tile; a box starts on whole tiles both ways.
         let coordinates = TmaCoordinates {
-            dims: vec![
-                vec![TmaTerm::axis(0).over(tile_rows as u32)],
+            axes: vec![
+                vec![TmaTerm::dimension(0).over(tile_rows as u32)],
                 vec![],
                 vec![
-                    TmaTerm::axis(1)
+                    TmaTerm::dimension(1)
                         .times(order.block() as u32)
                         .over(tile_k as u32),
                 ],
                 vec![
-                    TmaTerm::axis(1)
+                    TmaTerm::dimension(1)
                         .times(order.block() as u32)
                         .modulo(tile_k as u32)
                         .over(order.values_per_word() as u32),
                 ],
             ],
         };
-        let words = TileTensorLaunch::tensor_map_folded(
+        Ok(TileTensorLaunch::tensor_map_folded(
             map,
-            &values_axes,
+            values_dimensions,
             &[
                 rows_across as u32,
                 (k / order.block()) as u32,
                 order.block() as u32,
             ],
             coordinates,
-        )
-        .served_wide(width / self.scheme.num_quants())
-        .packed(Field::from(self.scheme.value).read_on(launcher.client()));
-        let words_axes = values_axes.to_vec();
-        let tiled_along = operand
-            .scaled_along()
-            .expect("a block-scaled matrix groups one of its axes");
-        let (blocks_axis, inside) = blocked(tiled_along);
-        let blocks = self.extent(tiled_along) / launcher.space().extent(inside);
-        let scale_rows = PhysicalAxisMap::of(blocked(rows_along).1);
-        let block_scales = launcher
-            .arg(self.per_slab(self.block_scales.rows(rows, blocks)), WORD)
-            .gathered(
-                self.stack_dim()
-                    .dim(scale_rows)
-                    .dim(self.dim(lined))
-                    .build()
-                    .scales_per(blocks_axis),
-            )
-            .vectorize(operand.scale_read_values())
-            .delivery(Delivery::AsyncPerUnit);
-        let fields = self
-            .scheme
-            .block_scale()
-            .map(|block| block.dtype)
-            .into_iter()
-            .chain(self.scheme.tensor_scale())
-            .map(Field::of_scale);
-        let global = self.global_scale.as_ref().map(|scale| {
-            launcher
-                .arg(scale.rows(1, 1), WORD)
-                .gathered(Self::over_whole_matrix(&words_axes, tiled_along))
-        });
-        let mut tile = words;
-        for (scale, field) in [block_scales].into_iter().chain(global).zip(fields) {
-            tile = tile.scales(scale.packed(field).build().expect(ADMITTED_PLAN_RUNS).arg());
-        }
-        tile
+        ))
     }
 
-    /// `words` under `block_scales`, words of block scales read whole, each word the scheme's
-    /// block-scale field four or more times, under `global`, the per-tensor scale packed as the
-    /// scheme's field for it: what [`quantized_arg`] binds, but for the block scales' level. The
-    /// words state their field: the block-scaled instruction reads an `e4m3` scale and a `ue8m0`
-    /// one as different types, and a word that states none is read as one scale.
-    fn under_scale_words(
+    /// The block scales laid row by row in `order`'s tiles, as the words a block-scaled instruction
+    /// takes, through a descriptor over the tiles ([`tma_scale_words_in_tiles`]): a box of
+    /// `stage_rows` rows one tile deep, landing a row's words of the tile one run, the rows one
+    /// after another, as a stage of scales holds them. Over `scale_dimensions`, the rows and `KB`,
+    /// the latter `blocks` long.
+    ///
+    /// # Errors
+    ///
+    /// [`Decline::Broken`] on a stack, or a stage that is not whole strips of the tile's rows.
+    fn scale_words_by_tma_in_tiles(
         &self,
-        words: Arg<'_, Labelled>,
-        block_scales: Arg<'_, Labelled>,
-        global: Option<Arg<'_, Labelled>>,
-    ) -> Result<TileTensorLaunch, Refusal> {
-        let block = self
-            .scheme
-            .block_scale()
-            .expect("block scales bound as words are a block-scaled scheme's");
-        let mut tile = words.packed(self.scheme.value).build()?.arg().scales(
-            block_scales
-                .words(Field::of_scale(block.dtype))
-                .build()?
-                .arg(),
-        );
-        if let (Some(global), Some(field)) = (global, self.scheme.tensor_scale()) {
-            tile = tile.scales(global.packed(Field::of_scale(field)).build()?.arg());
+        order: TileOrder,
+        stage_rows: usize,
+        scale_dimensions: [Dimension; 2],
+        blocks: usize,
+    ) -> Result<TileTensorLaunch, Decline> {
+        if self.stack.is_some() {
+            return Breakable::broken(TMA_FILLS_FROM_ONE_SLAB);
         }
-        Ok(tile)
+        let (tile_k, tile_rows) = order.tile();
+        if !stage_rows.is_multiple_of(tile_rows) {
+            return Breakable::broken(TMA_STAGE_OF_WHOLE_STRIPS);
+        }
+        let across = self.other_dimension(K);
+        let (k, rows_across) = (self.extent(K), self.extent(across));
+        let scales = self
+            .block_scales
+            .bound_as(order.scale_words_in_tiles(k, rows_across));
+        let map = tma_scale_words_in_tiles(scales, stage_rows / tile_rows);
+        // The descriptor's dims: the strips of rows, the tiles along `k`, a tile's words; a box
+        // starts on a whole strip and a whole tile, and takes the tile's words whole.
+        let coordinates = TmaCoordinates {
+            axes: vec![
+                vec![TmaTerm::dimension(0).over(tile_rows as u32)],
+                vec![TmaTerm::dimension(1).over((tile_k / order.block()) as u32)],
+                vec![],
+            ],
+        };
+        // Read as the units' gather reads them, a word every few blocks, so a stage of them is
+        // the compacted window of words the box lands.
+        let per_word = self.operand.scales_per_word();
+        let projection = Projection::new(
+            &scale_dimensions,
+            &[
+                PhysicalAxisMap::of(scale_dimensions[0]),
+                PhysicalAxisMap::of(scale_dimensions[1]).over(per_word),
+            ],
+        );
+        Ok(TileTensorLaunch::tensor_map_with_coordinates_through(
+            map,
+            projection,
+            &[rows_across as u32, blocks as u32],
+            coordinates,
+        )
+        .words(self.block_scale_field()))
+    }
+
+    /// The words stored in rows, through a descriptor over the rows: `k`'s words cut into rows of
+    /// the swizzle's span, so a box of `stage_rows` rows by `stage_k` values of `k` lands a
+    /// stage's blocks of `K` side by side, as a float operand's descriptor lands them, over
+    /// `values_dimensions`.
+    ///
+    /// # Errors
+    ///
+    /// [`Decline::Broken`] on a stack, or on rows whose words are not one dense run each: a
+    /// descriptor over the rows steps them by the run.
+    fn words_by_tma_in_rows(
+        &self,
+        stage_rows: usize,
+        stage_k: usize,
+        swizzle: TensorMapSwizzle,
+        values_dimensions: &[Dimension; 3],
+    ) -> Result<TileTensorLaunch, Decline> {
+        if self.stack.is_some() {
+            return Breakable::broken(TMA_FILLS_FROM_ONE_SLAB);
+        }
+        let across = self.other_dimension(K);
+        let (k, rows) = (self.extent(K), self.extent(across));
+        let per_word = self.scheme.num_quants();
+        let block = self
+            .operand
+            .scale(K)
+            .expect("a block-scaled matrix groups k");
+        let words_k = k / per_word;
+        if self.words.row_step().unwrap_or(words_k) != words_k {
+            return Breakable::broken(TMA_ROWS_DENSE);
+        }
+        let stage_words = stage_k / per_word;
+        // A box row is the swizzle's span, or the stage's depth where it swizzles nothing.
+        let row = swizzle_span_bytes(swizzle)
+            .map_or(stage_words, |span| span / size_of::<u32>())
+            .min(stage_words);
+        let metadata = Metadata::new(
+            Shape::new([rows, words_k / row, row]),
+            Strides::new(&[words_k, row, 1]),
+        );
+        let map = TensorMapArg {
+            tensor: self.words.rows(rows, words_k).into_tensor_arg(),
+            metadata: tma_meta_tiled(
+                metadata,
+                Shape::new([stage_rows, stage_words / row, row]),
+                WORD,
+                swizzle,
+            ),
+            _kind: PhantomData,
+        };
+        // A box starts on a stage's first block of `K`, a whole number of rows in.
+        let coordinates = TmaCoordinates {
+            axes: vec![
+                vec![TmaTerm::dimension(0)],
+                vec![
+                    TmaTerm::dimension(1)
+                        .times((block / per_word) as u32)
+                        .over(row as u32),
+                ],
+                vec![],
+            ],
+        };
+        Ok(TileTensorLaunch::tensor_map_folded(
+            map,
+            values_dimensions,
+            &[rows as u32, (k / block) as u32, block as u32],
+            coordinates,
+        ))
+    }
+
+    /// `words` under `block_scales`, and under `outer_scales` where the scheme has a second level,
+    /// grouped as `outer` says where those are multiplied in.
+    fn under_scales(
+        words: TileTensorLaunch,
+        block_scales: TileTensorLaunch,
+        outer_scales: Option<TileTensorLaunch>,
+        outer: OuterScale,
+    ) -> TileTensorLaunch {
+        match (outer, outer_scales) {
+            (OuterScale::Factored, Some(scales)) => words.scales(block_scales).scales(scales),
+            (OuterScale::Kept, Some(scales)) => words
+                .scales(block_scales.scales(scales))
+                .scales(TileTensorLaunch::one()),
+            (OuterScale::Factored | OuterScale::Kept, None) => {
+                words.scales(block_scales).scales(TileTensorLaunch::one())
+            }
+        }
+    }
+
+    /// Its outer scales under `launcher`, where its scheme has some, over the dimensions the bound
+    /// words carry: one for each of its rows, gathered over the rows, or one over all of it.
+    fn outer_scales(
+        &self,
+        launcher: &Launcher,
+        words_dimensions: &[Dimension],
+        tiled_along: Dimension,
+    ) -> Result<Option<TileTensorLaunch>, Decline> {
+        let lined = self
+            .dimensions()
+            .iter()
+            .position(|&dimension| dimension == self.operand.lined());
+        let (Some(level), Some(scales), Some(lined)) = (
+            self.scheme.levels().nth(1),
+            self.outer_scales.as_ref(),
+            lined,
+        ) else {
+            return Ok(None);
+        };
+        let Some(along) = Operand::constant_along(&level, lined) else {
+            return Ok(None);
+        };
+        let (binding, projection) = match along {
+            None => (
+                scales.bound_as(Metadata::new(ONE_SCALE, ONE_SCALE)),
+                Self::over_whole_matrix(words_dimensions, tiled_along),
+            ),
+            Some(_) => self.outer_scales_of_rows(scales),
+        };
+        let outer = launcher
+            .arg(binding, ElemType::from_scale_dtype(level.dtype))
+            .gathered(projection)
+            .build()
+            .or_broken(ADMITTED_PLAN_RUNS)?;
+        Ok(Some(outer.arg()))
+    }
+
+    /// `scales`, one for each row, bound as a dim of them, once per slab where
+    /// the slabs lie along the rows; slabs along the other dimension share a row's.
+    fn outer_scales_of_rows(&self, scales: &PlainTensor) -> (TensorBinding, Projection) {
+        // The rows are one block, the position inside it the whole of them.
+        let row = PhysicalAxisMap::of(blocked(self.rows_dimension()).1);
+        let binding = scales.bound_as(Metadata::new([self.stored_rows(), 1], ONE_SCALE));
+        let shared = matches!(self.stack, Some(PackedStack::Slabs { along, .. }) if along == self.operand.lined());
+        let (binding, axes) = match shared {
+            true => (binding, Projection::axes()),
+            false => (self.per_slab(binding), self.stack_dim()),
+        };
+        (
+            binding,
+            axes.axis(row).axis(PhysicalAxisMap::broadcast()).build(),
+        )
+    }
+
+    /// `words` packed as the scheme's values, read from a window's start where it has one
+    /// ([`window`](Self::window)).
+    fn shifted_words(&self, words: Arg<'_, Labelled>) -> Result<TileTensorLaunch, Decline> {
+        Ok(self.shifted(words.packed(self.scheme.value).build()?.arg()))
+    }
+
+    /// `arg` read from a window's start where it has one ([`window`](Self::window)): the dynamic
+    /// offset its projection shifts its rows by. No window holds a per-tensor scale.
+    fn shifted(&self, arg: TileTensorLaunch) -> TileTensorLaunch {
+        match self.runtime_offsets() {
+            offsets if offsets.is_empty() => arg,
+            offsets => arg.runtime_map(Vec::new(), offsets),
+        }
+    }
+
+    /// Its block scales bound one to a read ([`Packing::by_block`]), each as the element it is, a
+    /// `ue4m3` the `e4m3` byte with its sign clear, so a unit loads the scale it uses rather than
+    /// the word around it: in the tiles tile order stores them in, where it does, stated a row a
+    /// read, counted in scales; gathered over `scale_rows` and the blocks otherwise. What every
+    /// engine that moves the words binds them as.
+    fn scales_alone<'l>(
+        &self,
+        launcher: &'l Launcher,
+        rows: usize,
+        blocks: usize,
+        scale_rows: PhysicalAxisMap,
+        blocks_dimension: Dimension,
+        scales_dimensions: &'l [Dimension],
+    ) -> Arg<'l, Labelled> {
+        let scale = ElemType::from_scale_dtype(self.scheme.finest().dtype);
+        match self.scales_in_tiles(1) {
+            None => launcher
+                .arg(self.per_slab(self.block_scale_bytes(rows, blocks)), scale)
+                .gathered(self.scales_gathered(scale_rows, blocks_dimension)),
+            Some(stated) => launcher
+                .arg(self.block_scales.bound_as(stated), scale)
+                .dimensions(scales_dimensions),
+        }
+        .vectorize(1)
+    }
+
+    /// Its block scales bound a whole read at a time as the words they are stored in, the scales of
+    /// every row a read of the words spans: in the tiles tile order stores them in, where it does,
+    /// since read as rows only a tile's first strip of rows would find its own; gathered over
+    /// `scale_rows` and the blocks otherwise.
+    fn scale_fields<'l>(
+        &self,
+        launcher: &'l Launcher,
+        rows: usize,
+        blocks: usize,
+        scale_rows: PhysicalAxisMap,
+        blocks_dimension: Dimension,
+        scales_dimensions: &'l [Dimension],
+    ) -> Arg<'l, Labelled> {
+        let rows_a_read = self.operand.scale_read(self.other_dimension(K));
+        match self.scales_in_tiles(rows_a_read) {
+            None => launcher
+                .arg(self.per_slab(self.block_scales.rows(rows, blocks)), WORD)
+                .gathered(self.scales_gathered(scale_rows, blocks_dimension)),
+            Some(stated) => launcher
+                .arg(self.block_scales.bound_as(stated), WORD)
+                .dimensions(scales_dimensions),
+        }
+        .vectorize(self.operand.scale_read_values())
+    }
+
+    /// Where its block scales in rows are read at a value's coordinates, over `scale_rows` and the
+    /// blocks.
+    fn scales_gathered(
+        &self,
+        scale_rows: PhysicalAxisMap,
+        blocks_dimension: Dimension,
+    ) -> Projection {
+        self.stack_dim()
+            .axis(scale_rows)
+            .axis(self.dim(self.operand.lined()))
+            .build()
+            .scales_per(blocks_dimension)
+    }
+
+    /// The block scales a byte apiece, `blocks` a row, each row stepped at its stride counted in
+    /// scales: a buffer holding them in wider elements steps its rows in those.
+    fn block_scale_bytes(&self, rows: usize, blocks: usize) -> TensorBinding {
+        // Counted in scales: a row's run of stored elements, each so many scales.
+        let scale = ElemType::from_scale_dtype(self.scheme.finest().dtype).size();
+        let per_element = self.block_scales.elem.size();
+        let step = self
+            .block_scales
+            .row_step()
+            .map_or(blocks, |step| step * per_element / scale);
+        self.block_scales
+            .bound_as(Metadata::new([rows, blocks], [step, 1]))
+    }
+
+    /// The block scales as the `u32` words a block-scaled instruction takes, each row a run of
+    /// whole words read through a gather over `scale_rows` and `KB`, a word every
+    /// [`scales_per_word`](Operand::scales_per_word) blocks: a stage of them is compacted to the
+    /// words its window holds. Moved into a stage as `delivery` says where it states one.
+    fn scale_words(
+        &self,
+        launcher: &Launcher,
+        scale_rows: PhysicalAxisMap,
+        blocks_dimension: Dimension,
+        blocks: usize,
+        delivery: Option<Delivery>,
+    ) -> Result<TileTensorLaunch, Decline> {
+        let per_word = self.operand.scales_per_word();
+        let rows = self.stored_rows();
+        let arg = launcher
+            .arg(
+                self.per_slab(self.block_scale_words(rows, blocks / per_word)),
+                WORD,
+            )
+            .gathered(
+                self.stack_dim()
+                    .axis(scale_rows)
+                    .axis(PhysicalAxisMap::of(blocks_dimension).over(per_word))
+                    .build(),
+            );
+        let arg = match delivery {
+            Some(delivery) => arg.delivery(delivery),
+            None => arg,
+        };
+        Ok(arg.words(self.block_scale_field()).build()?.arg())
     }
 
     /// The block scales as the `u32` words they are stored in, `words` a row: each row a run of
@@ -653,57 +1300,132 @@ impl PackedTensor {
             .bound_as(Metadata::new([rows, words], [pitch / 4, 1]))
     }
 
-    /// The dims a binding of words or scales starts with: the slabs, where this tensor is a stack.
-    fn stack_dim(&self) -> DimsBuilder {
+    /// The field a word of block scales holds, the scheme's block-scale type.
+    fn block_scale_field(&self) -> Field {
+        Field::of_scale(self.scheme.finest().dtype)
+    }
+
+    /// The dimension the matrices it holds past its first are bound along: the slabs' [`EXPERT`],
+    /// or a batch's own. `None` for one matrix.
+    fn stack_dimension(&self) -> Option<Dimension> {
         match self.stack {
-            Some(_) => Projection::dims().dim(PhysicalAxisMap::of(EXPERT)),
-            None => Projection::dims(),
+            Some(PackedStack::Slabs { .. }) => Some(EXPERT),
+            Some(PackedStack::Batch { dimension, .. }) => Some(dimension),
+            None => None,
         }
     }
 
-    /// `binding`, words or scales of one matrix over its two axes in the order the buffer steps
-    /// them, rows then line, once per slab where this tensor is a stack: the slabs a leading dim,
-    /// each one slab's run of the dim the stack lies along further. As it is otherwise.
+    /// The dims a binding of words or scales starts with: the slabs, where this tensor is a stack.
+    fn stack_dim(&self) -> AxesBuilder {
+        match self.stack_dimension() {
+            Some(dimension) => Projection::axes().axis(PhysicalAxisMap::of(dimension)),
+            None => Projection::axes(),
+        }
+    }
+
+    /// `dimensions`, the dimensions one matrix's words or scales in tiles are bound over, led by
+    /// the [`stack_dimension`](Self::stack_dimension) where it holds several.
+    fn stacked_dimensions(&self, dimensions: &[Dimension]) -> impl Iterator<Item = Dimension> {
+        self.stack_dimension()
+            .into_iter()
+            .chain(dimensions.iter().copied())
+    }
+
+    /// Its values in `order`'s tiles as the kernel states them, `words_per_load` words a load, by
+    /// slab where it is a stack.
+    fn values_in_tiles(&self, order: TileOrder, words_per_load: usize) -> Metadata {
+        let (k, across) = (self.extent(K), self.other_dimension(K));
+        stated_by_slab(self.slabs(), self.extent(across), |rows| {
+            Some(order.kernel_values_read(k, (across, rows), words_per_load))
+        })
+        .expect("tile order states the values of any matrix it stores")
+    }
+
+    /// Its block scales as the kernel states them, `rows_a_read` rows a read, by slab where it is a
+    /// stack. `None` where they are not stored in tiles of their own.
+    fn scales_in_tiles(&self, rows_a_read: usize) -> Option<Metadata> {
+        let (k, across) = (self.extent(K), self.other_dimension(K));
+        let order = self.operand.tile_order()?;
+        stated_by_slab(self.slabs(), self.extent(across), |rows| {
+            order.kernel_scales_read(k, (across, rows), rows_a_read)
+        })
+    }
+
+    /// `binding`, words or scales of one matrix over its two dimensions in the order the buffer
+    /// steps them, rows then line, once per matrix where this tensor holds several: a leading dim,
+    /// each slab one slab's run of the dim the stack lies along further, each matrix of a batch its
+    /// pitch of rows. As it is otherwise.
     fn per_slab(&self, binding: TensorBinding) -> TensorBinding {
-        let Some(PackedStack { slabs, along }) = self.stack else {
-            return binding;
+        let (count, step) = match self.stack {
+            None => return binding,
+            Some(PackedStack::Slabs { slabs, along }) => {
+                let dim = usize::from(along == self.operand.lined());
+                (slabs, binding.shape[dim] * binding.strides[dim])
+            }
+            Some(PackedStack::Batch { batches, pitch, .. }) => {
+                (batches, pitch * binding.strides[0])
+            }
         };
-        let dim = usize::from(along == self.operand.lined());
-        let step = binding.shape[dim] * binding.strides[dim];
-        let lead = |slab: usize, dims: &[usize]| [&[slab][..], dims].concat();
+        let lead = |first: usize, dims: &[usize]| [&[first][..], dims].concat();
         TensorBinding {
-            shape: lead(slabs, &binding.shape).into(),
+            shape: lead(count, &binding.shape).into(),
             strides: lead(step, &binding.strides).into(),
             ..binding
         }
     }
 
-    /// The matrix's axis other than `axis`.
-    fn other_axis(&self, axis: Axis) -> Axis {
-        match self.axes {
-            [(first, _), (second, _)] if first == axis => second,
+    /// The dimension the matrix's rows run along: the one its words do not.
+    fn rows_dimension(&self) -> Dimension {
+        self.other_dimension(self.operand.lined())
+    }
+
+    /// The rows its words and scales are bound over: every row stored, past a window's.
+    fn stored_rows(&self) -> usize {
+        self.window
+            .map_or(self.extent(self.rows_dimension()), |window| window.stored)
+    }
+
+    /// The rows' dim, as [`dim`](Self::dim), shifted by a window's dynamic offset where it has one.
+    fn rows_dim(&self, rows_along: Dimension) -> PhysicalAxisMap {
+        match self.window {
+            Some(_) => self.dim(rows_along).shifted(Offset::Dynamic),
+            None => self.dim(rows_along),
+        }
+    }
+
+    /// The value of each dynamic offset its parts' projections hold: a window's start.
+    fn runtime_offsets(&self) -> Vec<i32> {
+        self.window
+            .map(|window| vec![i32::try_from(window.at).expect("a window's start fits an i32")])
+            .unwrap_or_default()
+    }
+
+    /// The matrix's dimension other than `dimension`.
+    fn other_dimension(&self, dimension: Dimension) -> Dimension {
+        match self.dimensions {
+            [(first, _), (second, _)] if first == dimension => second,
             [(first, _), _] => first,
         }
     }
 
-    /// `axis` of the matrix as one dim over the two axes it is split into, the blocks and the position inside
-    /// one.
-    fn dim(&self, axis: Axis) -> PhysicalAxisMap {
-        split(&self.operand.axes(axis, self.extent(axis)))
+    /// `dimension` of the matrix as one dim over the two dimensions it is split into, the blocks
+    /// and the position inside one.
+    fn dim(&self, dimension: Dimension) -> PhysicalAxisMap {
+        split(&self.operand.dimensions(dimension, self.extent(dimension)))
     }
 
-    /// One value over the whole matrix: every axis of `words_axes`, the axes the bound words
-    /// carry, that its block scales span, none addressed. A factor is looked up at the values'
-    /// coordinates, so it spans no axis they do not carry.
-    fn over_whole_matrix(words_axes: &[Axis], tiled_along: Axis) -> Projection {
+    /// One value over the whole matrix: every dimension of `words_dimensions`, the dimensions the
+    /// bound words carry, that its block scales span, none addressed. A factor is looked up at the
+    /// values' coordinates, so it spans no dimension they do not carry.
+    fn over_whole_matrix(words_dimensions: &[Dimension], tiled_along: Dimension) -> Projection {
         let inside = blocked(tiled_along).1;
-        let axes: Vec<Axis> = words_axes
+        let dimensions: Vec<Dimension> = words_dimensions
             .iter()
             .copied()
-            .filter(|&axis| axis != inside)
+            .filter(|&dimension| dimension != inside)
             .collect();
         Projection::new(
-            &axes,
+            &dimensions,
             &[PhysicalAxisMap::broadcast(), PhysicalAxisMap::broadcast()],
         )
     }
@@ -733,14 +1455,184 @@ impl PackedTensor {
         }
     }
 
-    /// `tensor`, contiguous, its binding ending on the `u32` word that holds its last element: the
-    /// routines read scales a word at a time. A quantized buffer starts each region on a word, so the
-    /// word's tail is allocated.
+    /// `tensor`, its binding ending on the `u32` word that holds its last element, the gaps between
+    /// its rows or its tiles included: the routines read scales a word at a time. A quantized
+    /// buffer starts each region on a word, so the word's tail is allocated.
     fn bound_to_whole_words(mut tensor: PlainTensor) -> PlainTensor {
+        let (shape, strides) = (&tensor.binding.shape, &tensor.binding.strides);
+        let elements = match shape.num_elements() {
+            0 => 0,
+            _ => {
+                1 + (0..shape.rank())
+                    .map(|dim| (shape[dim] - 1) * strides[dim])
+                    .sum::<usize>()
+            }
+        };
+        let bytes = (elements * tensor.elem.size()) as u64;
         let handle = &mut tensor.binding.handle;
-        let bytes = (tensor.binding.shape.num_elements() * tensor.elem.size()) as u64;
         let end = handle.offset_start.unwrap_or(0) + bytes.next_multiple_of(4);
         handle.offset_end = Some(handle.size - end);
         tensor
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use cubek_std::layout::tile_order::nvfp4_scheme;
+    use cubek_std::matmul_dimensions::N;
+    use cubek_test_utils::client;
+
+    /// Values of `k` each matrix holds.
+    const DEPTH: usize = 256;
+
+    /// Rows each matrix holds: three strips of eight.
+    const ROWS: usize = 24;
+
+    /// NVFP4 in rows: eight values a word, sixteen a scale, four scales a word.
+    fn in_rows() -> Operand {
+        Operand::of_scheme(&nvfp4_scheme(), K, [K, N]).expect("NVFP4 blocks k")
+    }
+
+    /// NVFP4 in tiles of eight rows, row by row.
+    fn in_tiles() -> (Operand, TileOrder) {
+        let order = TileOrder::laid(&nvfp4_scheme(), TileWords::RowByRow, (128, 8))
+            .expect("NVFP4 is tile order");
+        let operand = in_rows()
+            .in_tile_order(order, N, 4)
+            .expect("tile order is read");
+        (operand, order)
+    }
+
+    /// A matrix read as `operand`, over buffers of zeros.
+    fn matrix(operand: Operand) -> PackedTensor {
+        let words = DEPTH / operand.read(K).min(8);
+        let blocks = DEPTH / 16;
+        let client = client();
+        let u8s = ElemType::UInt(UIntKind::U8);
+        PackedTensor::new(
+            PlainTensor::zeros(&client, &[ROWS, words], vec![words, 1], WORD),
+            PlainTensor::zeros(&client, &[ROWS, blocks], vec![blocks, 1], u8s),
+            Some(PlainTensor::zeros(&client, &[1, 1], vec![1, 1], WORD)),
+            nvfp4_scheme(),
+            operand,
+            [(K, DEPTH), (N, ROWS)],
+        )
+    }
+
+    #[test]
+    fn no_slab_is_whole() {
+        assert!(!slabs_are_whole(&in_rows(), N, ROWS, 0));
+    }
+
+    #[test]
+    fn slabs_that_do_not_divide_the_extent_are_not_whole() {
+        assert!(!slabs_are_whole(&in_rows(), N, ROWS, 5));
+    }
+
+    /// Unscaled reads of four values, two slabs of six.
+    #[test]
+    fn slabs_that_split_a_read_are_not_whole() {
+        assert!(!slabs_are_whole(&Operand::packed(K, 4, K, 1, 1), K, 12, 2));
+    }
+
+    #[test]
+    fn slabs_that_split_a_scale_s_block_are_not_whole() {
+        assert!(!slabs_are_whole(&in_rows(), K, DEPTH, 32));
+    }
+
+    #[test]
+    fn slabs_that_split_a_word_of_scales_are_not_whole() {
+        assert!(!slabs_are_whole(&in_rows(), K, DEPTH, 8));
+    }
+
+    #[test]
+    fn slabs_of_whole_words_of_scales_are_whole() {
+        assert!(slabs_are_whole(&in_rows(), K, DEPTH, 4));
+    }
+
+    #[test]
+    fn slabs_in_tiles_that_split_a_strip_are_not_whole() {
+        assert!(!slabs_are_whole(&in_tiles().0, N, ROWS, 2));
+    }
+
+    /// In tiles, slabs along `k` lie across every strip.
+    #[test]
+    fn slabs_in_tiles_along_k_are_not_whole() {
+        assert!(!slabs_are_whole(&in_tiles().0, K, DEPTH, 2));
+    }
+
+    #[test]
+    fn slabs_in_tiles_of_whole_strips_are_whole() {
+        assert!(slabs_are_whole(&in_tiles().0, N, ROWS, 3));
+    }
+
+    #[test]
+    fn a_stack_whose_slabs_are_not_whole_is_refused() {
+        let stacked = matrix(in_tiles().0).stacked(2, N);
+        assert_eq!(stacked.err(), Some(PACKED_STACK_UNREAD));
+    }
+
+    #[test]
+    fn a_stack_measures_one_slab_along_its_slabs() {
+        let stacked = matrix(in_tiles().0).stacked(3, N).expect("whole strips");
+        assert_eq!(stacked.extent(N), ROWS / 3);
+    }
+
+    /// A stack states the matrix its slabs are stored as, split into them.
+    #[test]
+    fn a_stack_states_its_values_by_slab() {
+        let (operand, order) = in_tiles();
+        let stack = matrix(operand).stacked(3, N).expect("whole strips");
+        let whole = order.kernel_values_read(DEPTH, (N, ROWS), 4);
+        assert_eq!(
+            Some(stack.values_in_tiles(order, 4)),
+            TileOrder::stacked(&whole, 3)
+        );
+    }
+
+    #[test]
+    fn one_matrix_states_its_values_whole() {
+        let (operand, order) = in_tiles();
+        assert_eq!(
+            matrix(operand).values_in_tiles(order, 4),
+            order.kernel_values_read(DEPTH, (N, ROWS), 4)
+        );
+    }
+
+    #[test]
+    fn a_stack_states_its_scales_by_slab() {
+        let (operand, order) = in_tiles();
+        let stack = matrix(operand).stacked(3, N).expect("whole strips");
+        let whole = order
+            .kernel_scales_read(DEPTH, (N, ROWS), 1)
+            .expect("scales in tiles");
+        assert_eq!(stack.scales_in_tiles(1), TileOrder::stacked(&whole, 3));
+    }
+
+    #[test]
+    fn scales_in_rows_are_stated_in_no_tiles() {
+        assert_eq!(matrix(in_rows()).scales_in_tiles(1), None);
+    }
+
+    /// A descriptor addresses one matrix: it picks no slab by a table.
+    #[test]
+    fn a_stack_in_tiles_is_landed_by_no_descriptor() {
+        let (operand, order) = in_tiles();
+        let stack = matrix(operand).stacked(3, N).expect("whole strips");
+        let landed = stack.words_by_tma_in_tiles(
+            order,
+            8,
+            128,
+            TensorMapSwizzle::None,
+            &tile_order::values_dimensions(N),
+        );
+        assert_eq!(
+            landed.err(),
+            Some(Decline::Broken {
+                condition: TMA_FILLS_FROM_ONE_SLAB,
+                cause: None,
+            })
+        );
     }
 }

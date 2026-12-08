@@ -12,7 +12,7 @@
 [package]
 edition = "2024"
 name = "cubek-convolution"
-version = "0.4.0-pre.2"
+version = "0.4.0-pre.3"
 authors = [
     "Genna Wingert",
     "louisfd <louisfd94@gmail.com>",
@@ -68,29 +68,40 @@ path = "tests/lib.rs"
 version = "1.16.1"
 
 [dependencies.cubecl]
-version = "=0.12.0-pre.2"
+version = "=0.12.0-pre.3"
 features = ["tile"]
 default-features = false
 
 [dependencies.cubecl-common]
-version = "=0.12.0-pre.2"
+version = "=0.12.0-pre.3"
 default-features = false
 
 [dependencies.cubecl-ir]
-version = "=0.12.0-pre.2"
+version = "=0.12.0-pre.3"
 default-features = false
 
 [dependencies.cubek-matmul]
-version = "0.4.0-pre.2"
-features = ["multi-level"]
+version = "0.4.0-pre.3"
+features = [
+    "multi-level",
+    "tiled",
+]
+default-features = false
+
+[dependencies.cubek-microkernel]
+version = "0.4.0-pre.3"
+features = [
+    "std",
+    "matmul",
+]
 default-features = false
 
 [dependencies.cubek-std]
-version = "0.4.0-pre.2"
+version = "0.4.0-pre.3"
 default-features = false
 
 [dependencies.cubek-test-utils]
-version = "0.4.0-pre.2"
+version = "0.4.0-pre.3"
 optional = true
 default-features = false
 
@@ -113,12 +124,12 @@ features = [
 default-features = false
 
 [dev-dependencies.cubecl]
-version = "=0.12.0-pre.2"
+version = "=0.12.0-pre.3"
 features = ["test-runtime"]
 default-features = false
 
 [dev-dependencies.cubek-test-utils]
-version = "0.4.0-pre.2"
+version = "0.4.0-pre.3"
 default-features = false
 
 [lints.clippy]

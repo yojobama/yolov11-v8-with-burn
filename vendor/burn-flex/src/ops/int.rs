@@ -709,7 +709,7 @@ impl IntTensorOps<Flex> for Flex {
     }
 
     fn int_add(lhs: IntTensor<Flex>, rhs: IntTensor<Flex>) -> IntTensor<Flex> {
-        int_binary_op(lhs, rhs, |a, b| a + b)
+        int_binary_op(lhs, rhs, i64::wrapping_add)
     }
 
     fn int_add_scalar(lhs: IntTensor<Flex>, rhs: Scalar) -> IntTensor<Flex> {
@@ -718,11 +718,11 @@ impl IntTensorOps<Flex> for Flex {
                 a.wrapping_add(b)
             });
         }
-        int_scalar_op(lhs, rhs.to_i64().unwrap(), |a, b| a + b)
+        int_scalar_op(lhs, rhs.to_i64().unwrap(), i64::wrapping_add)
     }
 
     fn int_sub(lhs: IntTensor<Flex>, rhs: IntTensor<Flex>) -> IntTensor<Flex> {
-        int_binary_op(lhs, rhs, |a, b| a - b)
+        int_binary_op(lhs, rhs, i64::wrapping_sub)
     }
 
     fn int_sub_scalar(lhs: IntTensor<Flex>, rhs: Scalar) -> IntTensor<Flex> {
@@ -731,11 +731,11 @@ impl IntTensorOps<Flex> for Flex {
                 a.wrapping_sub(b)
             });
         }
-        int_scalar_op(lhs, rhs.to_i64().unwrap(), |a, b| a - b)
+        int_scalar_op(lhs, rhs.to_i64().unwrap(), i64::wrapping_sub)
     }
 
     fn int_mul(lhs: IntTensor<Flex>, rhs: IntTensor<Flex>) -> IntTensor<Flex> {
-        int_binary_op(lhs, rhs, |a, b| a * b)
+        int_binary_op(lhs, rhs, i64::wrapping_mul)
     }
 
     fn int_mul_scalar(lhs: IntTensor<Flex>, rhs: Scalar) -> IntTensor<Flex> {
@@ -744,7 +744,7 @@ impl IntTensorOps<Flex> for Flex {
                 a.wrapping_mul(b)
             });
         }
-        int_scalar_op(lhs, rhs.to_i64().unwrap(), |a, b| a * b)
+        int_scalar_op(lhs, rhs.to_i64().unwrap(), i64::wrapping_mul)
     }
 
     fn int_div(lhs: IntTensor<Flex>, rhs: IntTensor<Flex>) -> IntTensor<Flex> {
@@ -894,28 +894,28 @@ impl IntTensorOps<Flex> for Flex {
 
     fn int_cumsum(tensor: IntTensor<Flex>, dim: usize) -> IntTensor<Flex> {
         match tensor.dtype() {
-            DType::I64 => crate::ops::cumulative::cumsum::<i64>(tensor, dim),
-            DType::I32 => crate::ops::cumulative::cumsum::<i32>(tensor, dim),
-            DType::I16 => crate::ops::cumulative::cumsum::<i16>(tensor, dim),
-            DType::I8 => crate::ops::cumulative::cumsum::<i8>(tensor, dim),
-            DType::U64 => crate::ops::cumulative::cumsum::<u64>(tensor, dim),
-            DType::U32 => crate::ops::cumulative::cumsum::<u32>(tensor, dim),
-            DType::U16 => crate::ops::cumulative::cumsum::<u16>(tensor, dim),
-            DType::U8 => crate::ops::cumulative::cumsum::<u8>(tensor, dim),
+            DType::I64 => crate::ops::cumulative::cumsum_int::<i64>(tensor, dim),
+            DType::I32 => crate::ops::cumulative::cumsum_int::<i32>(tensor, dim),
+            DType::I16 => crate::ops::cumulative::cumsum_int::<i16>(tensor, dim),
+            DType::I8 => crate::ops::cumulative::cumsum_int::<i8>(tensor, dim),
+            DType::U64 => crate::ops::cumulative::cumsum_int::<u64>(tensor, dim),
+            DType::U32 => crate::ops::cumulative::cumsum_int::<u32>(tensor, dim),
+            DType::U16 => crate::ops::cumulative::cumsum_int::<u16>(tensor, dim),
+            DType::U8 => crate::ops::cumulative::cumsum_int::<u8>(tensor, dim),
             dt => panic!("int_cumsum: unsupported dtype {:?}", dt),
         }
     }
 
     fn int_cumprod(tensor: IntTensor<Flex>, dim: usize) -> IntTensor<Flex> {
         match tensor.dtype() {
-            DType::I64 => crate::ops::cumulative::cumprod::<i64>(tensor, dim),
-            DType::I32 => crate::ops::cumulative::cumprod::<i32>(tensor, dim),
-            DType::I16 => crate::ops::cumulative::cumprod::<i16>(tensor, dim),
-            DType::I8 => crate::ops::cumulative::cumprod::<i8>(tensor, dim),
-            DType::U64 => crate::ops::cumulative::cumprod::<u64>(tensor, dim),
-            DType::U32 => crate::ops::cumulative::cumprod::<u32>(tensor, dim),
-            DType::U16 => crate::ops::cumulative::cumprod::<u16>(tensor, dim),
-            DType::U8 => crate::ops::cumulative::cumprod::<u8>(tensor, dim),
+            DType::I64 => crate::ops::cumulative::cumprod_int::<i64>(tensor, dim),
+            DType::I32 => crate::ops::cumulative::cumprod_int::<i32>(tensor, dim),
+            DType::I16 => crate::ops::cumulative::cumprod_int::<i16>(tensor, dim),
+            DType::I8 => crate::ops::cumulative::cumprod_int::<i8>(tensor, dim),
+            DType::U64 => crate::ops::cumulative::cumprod_int::<u64>(tensor, dim),
+            DType::U32 => crate::ops::cumulative::cumprod_int::<u32>(tensor, dim),
+            DType::U16 => crate::ops::cumulative::cumprod_int::<u16>(tensor, dim),
+            DType::U8 => crate::ops::cumulative::cumprod_int::<u8>(tensor, dim),
             dt => panic!("int_cumprod: unsupported dtype {:?}", dt),
         }
     }

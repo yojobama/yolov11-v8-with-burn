@@ -1,15 +1,15 @@
 use super::packed::*;
 use super::problem::{MatmulProblem, OperandKind};
 use super::selector::{BLOCK_SCALED_TENSOR_CORES_UNSERVED, measured_autotune};
-use super::{MatmulKernel, MatmulKernelHeuristic, MatmulOpStrategy};
-use crate::kernels::tune::{
-    FLOAT_FEW_ROWS, MatmulAutotune, MatmulAutotuneGroups, QUANTIZED_FEW_ROWS, quantized_few_rows,
+use super::{
+    FLOAT_FEW_ROWS, MatmulAutotune, MatmulKernel, MatmulKernelHeuristic, MatmulOpStrategy,
+    QUANTIZED_FEW_ROWS, quantized_few_rows, stub_measured,
 };
 use MatmulKernel as K;
 use MatmulKernelHeuristic as H;
 use MatmulOpStrategy::*;
 use cubecl::quant::scheme::{QuantMode, QuantScheme, QuantStore, QuantValue, ScaleDtype};
-use cubecl::tile::launch::Refusal;
+use cubecl::tile::launch::Decline;
 use cubek_microkernel::matmul::{MatmulOperand, MatmulOperands};
 use cubek_std::plan::Plan;
 use cubek_std::{Hardware, devices};
@@ -73,12 +73,12 @@ fn select(
     strategy: MatmulOpStrategy,
     problem: &MatmulProblem,
     hw: &Hardware,
-) -> Result<String, Refusal> {
-    super::selector::select(strategy, problem, hw, MatmulAutotuneGroups::default())
+) -> Result<String, Decline> {
+    super::selector::select(strategy, problem, hw, &stub_measured)
         .map(|plan| plan.tree().to_string())
 }
 
-/// The fastest candidate of `autotune`.
+/// The caller's measured choice on `autotune`, as the stub names it.
 fn fastest(autotune: MatmulAutotune) -> String {
     format!("fastest({})", autotune.name())
 }
@@ -122,7 +122,7 @@ fn decoded(plan: String) -> String {
 }
 
 /// Whether `plan` dequantizes its packed inputs by the framework first.
-fn framework_dequantized(plan: &Result<String, Refusal>) -> bool {
+fn framework_dequantized(plan: &Result<String, Decline>) -> bool {
     matches!(plan, Ok(tree) if tree.starts_with("framework-dequantized("))
 }
 
@@ -175,7 +175,7 @@ fn with_float_rhs(problem: MatmulProblem) -> MatmulProblem {
     }
 }
 
-/// NVFP4 over an `[m, k]` lhs: its words and blocks running along `k`, its last axis.
+/// NVFP4 over an `[m, k]` lhs: its words and blocks running along `k`, its last dimension.
 fn nvfp4_lhs() -> QuantScheme {
     nvfp4_scheme()
 }
@@ -252,35 +252,46 @@ fn an_unread_scheme_on_either_input_is_dequantized_by_the_framework() {
     assert!(burn(&with_packed_lhs(quantized(8, q4()), per_tensor())));
 }
 
-/// Autotune never sends two NVFP4 inputs to the 4-bit tensor cores, whatever the device: the
-/// few-rows autotune at the decode rows, the many-rows autotune past them, on a GPU with the 4-bit
-/// instruction as on one without. Only its pin runs the block-scaled autotune.
+/// Autotune sends two NVFP4 inputs to the 4-bit tensor cores past a decode's rows on a GPU with the
+/// 4-bit instruction, and keeps a decode's rows on the few-rows autotune; on a GPU without it the
+/// rows decide alone. One packed input never reaches the block-scaled autotune: the other would be
+/// rounded to the instruction's format.
 #[test]
-fn autotune_never_names_the_4_bit_kernel() {
-    for hw in [block_scaled(), devices::h100()] {
+fn autotune_names_the_4_bit_kernel_past_a_decode_on_two_nvfp4_inputs() {
+    let nvfp4 = |rows| with_packed_lhs(quantized(rows, nvfp4_along_k()), nvfp4_lhs());
+    for (hw, many_rows) in [
+        (block_scaled(), MatmulAutotune::BlockScaled),
+        (devices::h100(), MatmulAutotune::ManyRows),
+    ] {
         for (rows, autotune) in [
             (1, MatmulAutotune::FewRows),
             (QUANTIZED_FEW_ROWS, MatmulAutotune::FewRows),
-            (QUANTIZED_FEW_ROWS + 1, MatmulAutotune::ManyRows),
-            (2048, MatmulAutotune::ManyRows),
+            (QUANTIZED_FEW_ROWS + 1, many_rows),
+            (2048, many_rows),
         ] {
             assert_eq!(
-                select(
-                    Autotune,
-                    &with_packed_lhs(quantized(rows, nvfp4_along_k()), nvfp4_lhs()),
-                    &hw
-                ),
+                select(Autotune, &nvfp4(rows), &hw),
                 Ok(fastest(autotune)),
+                "{rows} rows on {hw:?}"
+            );
+            assert_eq!(
+                measured_autotune(Autotune, &nvfp4(rows), &hw),
+                Some(autotune),
                 "{rows} rows on {hw:?}"
             );
         }
     }
+    assert_eq!(
+        select(Autotune, &quantized(2048, nvfp4_along_k()), &block_scaled()),
+        Ok(fastest(MatmulAutotune::ManyRows))
+    );
 }
 
 /// Named, the 4-bit tensor-core kernel runs two NVFP4 inputs whose words run down `k`, on a GPU
 /// with the 4-bit instruction, at any row count, and nothing else: it refuses a float input,
-/// another scheme, and a GPU without the instruction. No policy names it: a policy picks by rule
-/// and never measures, and this kernel's settings are chosen by measuring.
+/// another scheme, and a GPU without the instruction. No rule names it: a rule never measures, and
+/// this kernel's settings are chosen by measuring. Autotune's own reach is
+/// [`autotune_names_the_4_bit_kernel_past_a_decode_on_two_nvfp4_inputs`].
 #[test]
 fn the_named_block_scaled_kernel_serves_two_nvfp4_inputs_only_on_a_gpu_with_the_instruction() {
     let named = Specific(K::BlockScaledTensorCores);
@@ -307,7 +318,7 @@ fn the_named_block_scaled_kernel_serves_two_nvfp4_inputs_only_on_a_gpu_with_the_
         }
         for strategy in MatmulOpStrategy::all()
             .into_iter()
-            .filter(MatmulOpStrategy::is_policy)
+            .filter(|strategy| strategy.is_policy() && *strategy != Autotune)
         {
             assert_ne!(
                 select(strategy, &nvfp4, &block_scaled()),
@@ -538,12 +549,12 @@ fn the_quantized_bound_holds_its_edges() {
     assert!(!quantized_few_rows(QUANTIZED_FEW_ROWS + 1));
 }
 
-/// A packed input reaches its few-rows autotune by its own row ceiling, past the float one: the packed
-/// kernels stream to [`QUANTIZED_FEW_ROWS`], a float one to [`FLOAT_FEW_ROWS`].
+/// A packed input reaches its few-rows autotune by its own row ceiling, past the float one: the
+/// packed kernels stream to [`QUANTIZED_FEW_ROWS`], a float one to [`FLOAT_FEW_ROWS`].
 ///
 /// The two being different numbers is the property. Routing a float width past the float bound to
-/// the few-rows autotune would put it on an autotune whose every candidate declines it, and the widths between
-/// the bounds would be answered by the floor rather than a kernel.
+/// the few-rows autotune would put it on an autotune whose every candidate declines it, and the
+/// widths between the bounds would be answered by the floor rather than a kernel.
 #[test]
 fn a_packed_input_reaches_its_autotune_by_its_own_row_ceiling() {
     let hw = devices::strix_halo();
@@ -576,11 +587,11 @@ fn a_policy_never_names_a_kernel_that_can_decline() {
         .into_iter()
         .filter(MatmulOpStrategy::is_policy)
     {
-        // An input stored in tiles is the exception, and not checked here: only the packed
-        // routines read one, so they are what every strategy runs. A pin's kernel
-        // declines on what these rules cannot see: the plane shuffle on strides, cubek's selector on
-        // "no accelerated path on this device" at the launch, the packed plane routine on a
-        // contraction its steps do not close. A policy names a kernel with a fallback, never a pin.
+        // An input stored in tiles is the exception, and not checked here: only the packed routines
+        // read one, so they are what every strategy runs. A pin's kernel declines on what these
+        // rules cannot see: the plane shuffle on strides, cubek's selector on "no accelerated path
+        // on this device" at the launch, the packed plane routine on a contraction its steps do not
+        // close. A policy names a kernel with a fallback, never a pin.
         for problem in [
             quantized(1, q4()),
             quantized(4, q4()),
@@ -650,18 +661,18 @@ mod float {
     use super::super::problem::*;
     use super::super::selector::*;
     use super::super::*;
+    use super::super::{FLOAT_FEW_ROWS, MatmulAutotune, float_few_rows};
     use super::{fastest, float_pin, float_rule};
-    use crate::kernels::tune::{FLOAT_FEW_ROWS, MatmulAutotune, float_few_rows};
     use MatmulKernel as K;
     use MatmulKernelHeuristic as H;
     use MatmulOpStrategy::*;
-    use cubecl::tile::launch::Refusal;
+    use cubecl::tile::launch::Decline;
     use cubek_microkernel::matmul::MatmulOperands;
     use cubek_std::devices;
 
     /// The kernel `strategy` chooses for the float `problem`: the selection, which reads a float
     /// input on any device alike.
-    fn select(strategy: MatmulOpStrategy, problem: &MatmulProblem) -> Result<String, Refusal> {
+    fn select(strategy: MatmulOpStrategy, problem: &MatmulProblem) -> Result<String, Decline> {
         super::select(strategy, problem, &devices::cpu_12())
     }
 
@@ -727,9 +738,9 @@ mod float {
         }
     }
 
-    /// The float bound is what every float few-rows candidate holds: the plane shuffle compiles at most
-    /// that many rows in, so a wider float width routed to the few-rows autotune would meet a candidate
-    /// that declines it and be answered by the fallback.
+    /// The float bound is what every float few-rows candidate holds: the plane shuffle compiles at
+    /// most that many rows in, so a wider float width routed to the few-rows autotune would meet a
+    /// candidate that declines it and be answered by the fallback.
     #[test]
     fn the_float_bound_is_what_the_plane_shuffle_holds() {
         use cubek_microkernel::matmul::plane::PlaneShuffleMicrokernel;

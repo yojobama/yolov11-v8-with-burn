@@ -1,20 +1,21 @@
 use super::base::{self, CubeStagedMatmulRoutineBlueprint, CubeStagedPlacement};
 use super::block_scaled::{self, StagedShape};
+use super::tma::CubeStagedTmaBinding;
 use crate::kernels::CubeStagedMatmulRoutine;
 use crate::kernels::{
     MatmulBinding, MatmulOutput, MatmulPartitioning, MatmulRoutine, MatmulRoutineProblem,
     MatmulTensors, cube_order_name,
 };
-use cubecl::tile::launch::{DestinationLaunch, Refusal, Vectorization};
+use cubecl::tile::launch::{Decline, DestinationLaunch, Vectorization};
 use cubecl::tile::space::CubeOrder;
-use cubecl::tile::{StageStorage, TileTensorLaunch};
+use cubecl::tile::{Launcher, StageStorage, TileTensorLaunch};
 use cubek_microkernel::matmul::MatmulOperand;
 use cubek_microkernel::matmul::MatmulRowsKind;
 use cubek_microkernel::matmul::cube::{
     CubeStagedDelivery, CubeStagedFill, CubeStagedMicrokernel, CubeStagedMicrokernelSettings,
     CubeStagedStore, MatmulPlaneLayout,
 };
-use cubek_microkernel::matmul::plane::{PlaneFragmentMicrokernelSettings, PlaneFragmentTransport};
+use cubek_microkernel::matmul::plane::PlaneFragmentMicrokernelSettings;
 use cubek_std::Hardware;
 use cubek_std::microkernel::KernelEstimate;
 use cubek_std::microkernel::StageRing;
@@ -25,9 +26,11 @@ use cubek_std::routine::{Grid, Routine};
 /// slot's barrier after the fill returns ([`CubeStagedDelivery::AsyncCopy`]). Its planes store
 /// their own fragments.
 ///
-/// Refused where the device has no copy engine, where the ring holds its next stage in registers,
-/// which the engine never passes through, and where a line it would copy is not 4, 8 or 16 bytes
-/// ([`CubeStagedAsyncCopyRefusal`](cubek_microkernel::matmul::cube::CubeStagedAsyncCopyRefusal)).
+/// Declined where the device has no copy engine, where the ring holds its next stage in registers,
+/// which the engine never passes through, and where a line it would copy is not 4, 8 or 16 bytes,
+/// as the delivery itself answers ([`Delivery::runs_on`](cubecl::tile::launch::Delivery::runs_on),
+/// [`holds`](cubecl::tile::launch::Delivery::holds),
+/// [`moves_lines`](cubecl::tile::launch::Delivery::moves_lines)).
 /// A packed input its fill decodes is loaded by the units; the engine copies the others.
 #[derive(Debug, Clone, Copy, Default, PartialEq, Eq)]
 pub struct CubeStagedAsyncCopyMatmulRoutine;
@@ -55,14 +58,19 @@ impl CubeStagedAsyncCopyMatmulRoutine {
         CubeStagedMicrokernelSettings::in_steps((4, 2), (2, 4), StageRing::DOUBLE);
 
     /// The settings a product against a packed input races on `hw`: the box handing its float
-    /// input to the engine (`PACKED_FLOAT_ON_ENGINE`), then the boxes staged as stored
-    /// (`CubeStagedMatmulRoutine::STORED`), which by the units never were the fastest. None
-    /// without a copy engine. Its cubes in the grid's order.
+    /// input to the engine (`PACKED_FLOAT_ON_ENGINE`) at every count of steps of `K` a stage
+    /// holds ([`CubeStagedMatmulRoutine::PACKED_STAGE_STEPS`]), then the boxes staged as stored (`CubeStagedMatmulRoutine::STORED`), which by the
+    /// units never were the fastest. None without a copy engine. Its cubes in the grid's order.
+    ///
+    /// On an RTX PRO 6000 at Qwen3.8 27B's down projection at 512 rows, the box two steps a stage
+    /// took MXFP4 to 381 µs, as NVFP4's four, where MXFP4's four outgrew shared memory.
     pub fn packed_settings(&self, hw: &Hardware) -> Vec<CubeStagedAsyncCopyMatmulRoutineSettings> {
         if !hw.unit_async_copy() {
             return Vec::new();
         }
-        [Self::PACKED_FLOAT_ON_ENGINE]
+        let decoding = Self::PACKED_FLOAT_ON_ENGINE;
+        CubeStagedMatmulRoutine::PACKED_STAGE_STEPS
+            .map(|steps| decoding.stage_steps(steps))
             .into_iter()
             .chain(CubeStagedMatmulRoutine::STORED)
             .map(|microkernel| CubeStagedAsyncCopyMatmulRoutineSettings {
@@ -99,7 +107,7 @@ impl CubeStagedAsyncCopyMatmulRoutine {
             shape((1, 1, 1), (1, 1), 4, double),
             shape((1, 2, 4), (1, 2), 2, double),
         ];
-        block_scaled::block_scaled_settings(hw, *self, &shapes, |microkernel| {
+        block_scaled::block_scaled_settings::<Self>(hw, &shapes, |microkernel| {
             CubeStagedAsyncCopyMatmulRoutineSettings {
                 microkernel,
                 cube_order: CubeOrder::RowMajor,
@@ -129,13 +137,11 @@ impl Routine for CubeStagedAsyncCopyMatmulRoutine {
     /// The units routine's lead and named boxes, and the rings that fill in their slots, their
     /// stages handed to the engine: whether it beats the units' loads moves with the box, by a few
     /// percent either way on an L4. A ring that prefetches through registers is not listed, which
-    /// the engine refuses. None without a copy engine. The multi-row box's cubes walk in strips
-    /// along `m` (`CubeStagedMatmulRoutine::cube_order_of`).
-    fn settings(&self, hw: &Hardware) -> Vec<Self::Settings> {
+    /// the engine refuses. None without a copy engine.
+    fn settings(hw: &Hardware) -> Vec<Self::Settings> {
         if !hw.unit_async_copy() {
             return Vec::new();
         }
-        use PlaneFragmentTransport::Mma;
         let boxed = |(along_m, along_n, depth), (planes_m, planes_n)| {
             CubeStagedMicrokernelSettings::boxed(
                 PlaneFragmentMicrokernelSettings::grid(along_m, along_n, depth),
@@ -145,7 +151,6 @@ impl Routine for CubeStagedAsyncCopyMatmulRoutine {
         let lead = CubeStagedMicrokernelSettings::DEFAULT;
         let deep = boxed((4, 4, 2), (2, 4));
         let small_on_2x2 = boxed((2, 4, 2), (2, 2));
-        let multi_row = CubeStagedMicrokernelSettings::MULTI_ROW;
         [
             lead,
             deep,
@@ -153,21 +158,16 @@ impl Routine for CubeStagedAsyncCopyMatmulRoutine {
             boxed((4, 4, 2), (4, 2)),
             boxed((2, 4, 2), (2, 1)),
             small_on_2x2,
-            multi_row,
-            deep.through(Mma),
-            small_on_2x2.through(Mma),
             lead.ringed(StageRing::DOUBLE),
-            multi_row.ringed(StageRing::DOUBLE),
         ]
         .map(|microkernel| Self::Settings {
             microkernel,
-            cube_order: CubeStagedMatmulRoutine::cube_order_of(&microkernel),
+            cube_order: CubeOrder::RowMajor,
         })
         .into()
     }
 
     fn vectorize(
-        &self,
         microkernel: &CubeStagedMicrokernel,
         partitioning: &MatmulPartitioning,
         vectorization: &mut Vectorization<MatmulOperand>,
@@ -176,7 +176,6 @@ impl Routine for CubeStagedAsyncCopyMatmulRoutine {
     }
 
     fn estimate(
-        &self,
         problem: &MatmulRoutineProblem,
         blueprint: &CubeStagedMatmulRoutineBlueprint,
         grid: &Grid,
@@ -188,18 +187,26 @@ impl Routine for CubeStagedAsyncCopyMatmulRoutine {
     /// As [`CubeStagedMatmulRoutine`]'s, the copy engine checked against the ring, then against
     /// the widths the blueprint binds.
     fn prepare(
-        &self,
         hw: &Hardware,
         problem: &MatmulRoutineProblem,
         settings: &Self::Settings,
-    ) -> Result<(Self::Blueprint, Grid), Refusal> {
-        let placement = CubeStagedPlacement::new(
+    ) -> Result<(Self::Blueprint, Grid), Decline> {
+        // The problem its microkernel plans on, every packed input read as it reads it.
+        let (read, picked) = CubeStagedPlacement::planned(
             hw,
             problem,
+            &settings.microkernel,
+            Self::FILL,
+            CubeStagedStore::Fragments,
+        )?;
+        let placement = CubeStagedPlacement::new(
+            hw,
+            &read,
             &settings.microkernel,
             settings.cube_order,
             Self::FILL,
             CubeStagedStore::Fragments,
+            picked,
         )?;
         placement.check_copy_engine(hw)?;
         let contracted = placement.contracted;
@@ -213,13 +220,25 @@ impl MatmulRoutine<CubeStagedMicrokernel, StageStorage> for CubeStagedAsyncCopyM
     /// A cube owns a box of the rows.
     const ROWS_KIND: MatmulRowsKind = MatmulRowsKind::Tiled;
 
+    type Extras = CubeStagedTmaBinding;
+
+    fn bind_extras<Out: MatmulOutput>(
+        &self,
+        tensors: &MatmulTensors<Out>,
+        launcher: &Launcher,
+        blueprint: &CubeStagedMatmulRoutineBlueprint,
+    ) -> Result<CubeStagedTmaBinding, Decline> {
+        base::bind_extras(tensors, launcher, blueprint)
+    }
+
     fn dispatch<O: DestinationLaunch, Out: MatmulOutput>(
         &self,
         tensors: &MatmulTensors<Out>,
         binding: MatmulBinding<O::Operand, TileTensorLaunch, TileTensorLaunch>,
+        tma: CubeStagedTmaBinding,
         blueprint: CubeStagedMatmulRoutineBlueprint,
         grid: Grid,
     ) {
-        base::dispatch::<O, Out>(tensors, binding, blueprint, grid);
+        base::dispatch::<O, Out>(tensors, binding, tma, blueprint, grid)
     }
 }

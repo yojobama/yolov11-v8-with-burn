@@ -40,7 +40,6 @@
 //! - `remote`, `remote-server`, `remote-websocket`: devices hosted by another machine.
 //! - `capture`: record operation graphs instead of executing them.
 //! - `extension`: access to backend primitives for backend extensions.
-//! - `tracing`: instrument operations with the `tracing` crate.
 //!
 //! # Note for contributors: `*_impl` helpers
 //!
@@ -103,6 +102,12 @@ pub use execution::*;
 
 mod environment;
 pub use environment::*;
+
+burn_std::native_persistence! {
+    // Reading a saved compute environment's file.
+    mod environment_bundle;
+    pub use environment_bundle::*;
+}
 
 /// Configure a wgpu runtime or share an application's existing wgpu setup.
 #[cfg(feature = "wgpu")]

@@ -1,22 +1,29 @@
 use super::{MatmulCall, MatmulCallInput};
 use crate::kernels::PlaneDequantizeMatmulRoutine;
 use crate::kernels::tensor::{PackedTensor, PlainTensor, StoredTensor};
-use cubecl::tile::launch::Refusal;
-use cubek_std::matmul_axes::{K, M, N};
+use cubecl::tile::launch::Decline;
+use cubek_std::matmul_dimensions::{K, M, N};
 use cubek_std::plan::{Declined, Step};
 
 /// Every packed input decoded into a float one of the call's element by this crate's decode
 /// ([`PlaneDequantizeMatmulRoutine`]), or by the framework's dequantize where the decode declines
-/// it. A float input passes through as it is.
+/// it, and every scaled input dequantized by the framework. A float input passes through as it is.
 pub struct Decoded;
 
-/// Every packed input dequantized by the framework into a float one of the call's element: what a
+/// Every packed or scaled input dequantized by the framework into a float one of the call's element: what a
 /// scheme no kernel here reads goes through. A float input passes through as it is.
 pub struct FrameworkDequantized;
 
 /// A packed input the framework is not asked about.
-const NO_FRAMEWORK_DEQUANTIZE: Refusal = Refusal::Declined {
+const NO_FRAMEWORK_DEQUANTIZE: Decline = Decline::Unserved {
     why: "the caller states no framework dequantize for this packed input",
+};
+
+/// A packed input stored in tiles that the decode declines, which the framework's dequantize is
+/// not asked about: it reads a buffer by its strides alone, and would answer wrong.
+const TILED_INPUT_UNDECODED: Decline = Decline::Unserved {
+    why: "a packed input stored in tiles is decoded by this crate's decode alone, and it declines \
+          this one",
 };
 
 impl Decoded {
@@ -25,12 +32,9 @@ impl Decoded {
     ///
     /// # Errors
     ///
-    /// Where the decode declines the input and the caller states no framework dequantize for it.
-    ///
-    /// # Panics
-    ///
-    /// Where the decode declines an input stored in tiles, which the framework's dequantize reads
-    /// by its strides alone and would answer wrong.
+    /// A [`Decline::Broken`] of the decode, as it is. Where the decode declines the input:
+    /// [`TILED_INPUT_UNDECODED`] with the decode's reason for an input stored in tiles, and where
+    /// the caller states no framework dequantize for it, why that declines.
     pub fn input(
         &self,
         call: &MatmulCall,
@@ -38,23 +42,18 @@ impl Decoded {
     ) -> Result<MatmulCallInput, Declined> {
         match &input.tensor {
             StoredTensor::Plain(_) => Ok(input.clone()),
-            StoredTensor::Packed(packed) => decode(call, packed)
-                .or_else(|why| match packed.words().is_tiled() {
-                    true => panic!(
-                        "the decode declines this input stored in tiles ({why}); store it untiled"
-                    ),
-                    false => framework_dequantized(input),
-                })
-                .map_err(|why| Declined {
-                    plan: self.name(),
-                    why: why.to_string(),
-                }),
+            StoredTensor::Scaled(_) => framework_dequantized(input).map_err(|why| why.to_string()),
+            StoredTensor::Packed(packed) => decoded(call, input, packed),
         }
+        .map_err(|why| Declined {
+            plan: self.name(),
+            why,
+        })
     }
 }
 
 impl Step<MatmulCall> for Decoded {
-    /// # Panics
+    /// # Errors
     ///
     /// As [`Decoded::input`].
     fn apply(&self, call: &MatmulCall) -> Result<MatmulCall, Declined> {
@@ -74,10 +73,11 @@ impl Step<MatmulCall> for FrameworkDequantized {
     fn apply(&self, call: &MatmulCall) -> Result<MatmulCall, Declined> {
         let dequantized = |input: &MatmulCallInput| match &input.tensor {
             StoredTensor::Plain(_) => Ok(input.clone()),
-            StoredTensor::Packed(_) => framework_dequantized(input).map_err(|why| Declined {
-                plan: self.name(),
-                why: why.to_string(),
-            }),
+            StoredTensor::Scaled(_) | StoredTensor::Packed(_) => framework_dequantized(input)
+                .map_err(|why| Declined {
+                    plan: self.name(),
+                    why: why.to_string(),
+                }),
         };
         Ok(MatmulCall {
             lhs: dequantized(&call.lhs)?,
@@ -91,13 +91,28 @@ impl Step<MatmulCall> for FrameworkDequantized {
     }
 }
 
+/// `packed`, `input`'s words, decoded by this crate's decode, or by the framework's dequantize
+/// where the decode declines an input not stored in tiles.
+fn decoded(
+    call: &MatmulCall,
+    input: &MatmulCallInput,
+    packed: &PackedTensor,
+) -> Result<MatmulCallInput, String> {
+    match decode(call, packed) {
+        Ok(decoded) => Ok(decoded),
+        Err(why) if why.is_broken() => Err(why.to_string()),
+        Err(why) if packed.words().is_tiled() => Err(format!("{TILED_INPUT_UNDECODED}: {why}")),
+        Err(_) => framework_dequantized(input).map_err(|why| why.to_string()),
+    }
+}
+
 /// `packed` decoded by this crate's decode into a float input of the call's element.
 ///
-/// The decode names a packed matrix's axes `K` and `N`: an `[m, k]` input's rows are its `N`, and
-/// the `[k, rows]` it writes is read back transposed.
-fn decode(call: &MatmulCall, packed: &PackedTensor) -> Result<MatmulCallInput, Refusal> {
+/// The decode names a packed matrix's dimensions `K` and `N`: an `[m, k]` input's rows are its `N`,
+/// and the `[k, rows]` it writes is read back transposed.
+fn decode(call: &MatmulCall, packed: &PackedTensor) -> Result<MatmulCallInput, Decline> {
     let matrix = packed.clone().renamed(M, N);
-    let laid_along_k = matrix.axes()[0] == K;
+    let laid_along_k = matrix.dimensions()[0] == K;
     let handle = PlaneDequantizeMatmulRoutine.launch_on(
         &call.hw,
         &call.client,
@@ -113,7 +128,7 @@ fn decode(call: &MatmulCall, packed: &PackedTensor) -> Result<MatmulCallInput, R
 }
 
 /// `input` dequantized by the framework, as its caller bound it.
-fn framework_dequantized(input: &MatmulCallInput) -> Result<MatmulCallInput, Refusal> {
+fn framework_dequantized(input: &MatmulCallInput) -> Result<MatmulCallInput, Decline> {
     let dequantize = input
         .framework_dequantize
         .as_ref()

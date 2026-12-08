@@ -5,6 +5,7 @@
 //! [`CubeStagedPlacement::prepare`].
 
 use super::kernel::cube_staged_matmul_kernel;
+use super::tma::CubeStagedTmaBinding;
 use crate::kernels::{
     CubeStagedMatmulRoutine, MATMUL_INDEX_UNREAD_BY_TMA, MATMUL_ONE_ELEMENT_ROWS_UNMOVED_BY_TMA,
     MATMUL_PACKED_WALK_PAST_K, MatmulBinding, MatmulBlueprint, MatmulOutput, MatmulPartitioning,
@@ -12,25 +13,26 @@ use crate::kernels::{
 };
 use cubecl::ir::ElemType;
 use cubecl::tile::launch::{
-    DestinationLaunch, Refusal, TmaStored, VectorRequirement, Vectorization,
+    Decline, Delivery, DestinationLaunch, TmaStored, VectorRequirement, Vectorization,
 };
 use cubecl::tile::layout::ElemAlignment;
 use cubecl::tile::space::CubeOrder;
 use cubecl::tile::stage::RowChunks;
-use cubecl::tile::{StageStorage, TileTensorLaunch};
+use cubecl::tile::{Launcher, StageStorage, TileTensorLaunch};
 use cubek_microkernel::matmul::cube::{
-    CubeStagedAsyncCopyRefusal, CubeStagedDelivery, CubeStagedFill, CubeStagedMicrokernel,
-    CubeStagedMicrokernelSettings, CubeStagedResolved, CubeStagedStore, CubeStagedTmaRefusal,
-    CubeStagedTmaStoreRefusal, MatmulCubeSpace, MatmulCubeWrite,
+    CubeStagedDelivery, CubeStagedFill, CubeStagedMicrokernel, CubeStagedMicrokernelSettings,
+    CubeStagedResolved, CubeStagedStore, CubeStagedTmaDecline, CubeStagedTmaStoreDecline,
+    MatmulCubeSpace, MatmulCubeWrite,
 };
 use cubek_microkernel::matmul::{
     MatmulBlocks, MatmulDim, MatmulMicrokernel, MatmulOperand, MatmulOperands, MatmulWorkItem,
 };
 use cubek_std::Hardware;
 use cubek_std::layout::BindingOrder;
-use cubek_std::matmul_axes::{K, KB, KI, MI, N, NI};
+use cubek_std::matmul_dimensions::{K, KB, KI, MI, N, NI};
 use cubek_std::microkernel::{CubeStaging, GlobalStream, KernelEstimate, Microkernel};
 use cubek_std::routine::{CubeResources, Grid};
+use std::borrow::Cow;
 
 /// The cube routines' blueprint: how a stage its microkernel walks holds its cells is the one
 /// layout of shared memory that depends on the problem; the rest is the microkernel's.
@@ -54,9 +56,9 @@ pub(crate) struct CubeStagedPlacement<'a> {
 impl<'a> CubeStagedPlacement<'a> {
     /// The first of `settings`' microkernels on `hw` for `problem`, its stages filled by `fill`
     /// and its box stored by `store`, placed one cube a box in `cube_order` and resolved. A
-    /// microkernel decoding a packed input reads it in whole steps ([`MatmulView::check_steps`]).
+    /// microkernel decoding a packed input reads it in whole steps ([`MatmulView::check_reads`]).
     /// A box the TMA engine stores is checked before resolving, which sizes the shared memory it
-    /// is drained into ([`CubeStagedTmaStoreRefusal`]).
+    /// is drained into ([`CubeStagedTmaStoreDecline`]).
     /// A stage an engine fills lands as it lies, so there a float product's planes read their
     /// stages undecoded, never rounded by the units on the way in.
     pub(crate) fn new(
@@ -66,31 +68,22 @@ impl<'a> CubeStagedPlacement<'a> {
         cube_order: CubeOrder,
         fill: CubeStagedFill,
         store: CubeStagedStore,
-    ) -> Result<Self, Refusal> {
+        picked: Option<CubeStagedMicrokernel>,
+    ) -> Result<Self, Decline> {
         let view = MatmulView::new(problem, CubeStagedMatmulRoutine::ROWS_KIND)?;
         let item = view.work_item();
-        CubeStagedMicrokernel::admits(&item)?;
-        let by_units = fill.delivery == CubeStagedDelivery::Copy;
-        let microkernel = CubeStagedMicrokernel::candidates(hw, &item, settings)
-            .find(|candidate| {
-                by_units || item.blocks.is_some() || candidate.walk().decoded().is_none()
-            })
-            .ok_or(Refusal::Declined {
-                why: CubeStagedMicrokernel::decline(settings),
-            })?;
-        let microkernel = CubeStagedMicrokernel {
-            fill,
-            store,
-            ..microkernel
+        let microkernel = match picked {
+            Some(microkernel) => microkernel,
+            None => Self::pick(hw, &item, settings, fill, store)?,
         };
         if microkernel.walk().decoded().is_some() {
-            view.check_steps(hw)?;
+            view.check_reads(hw)?;
         }
         let contracted = microkernel.contracted(&item);
         let cube_space = view
             .partitioning(
                 microkernel.tiling(),
-                &[item.axes.m, item.axes.n],
+                &[item.dimensions.m, item.dimensions.n],
                 cube_order,
                 MatmulView::ONE_CUBE_A_BOX,
             )
@@ -98,7 +91,8 @@ impl<'a> CubeStagedPlacement<'a> {
         if store == CubeStagedStore::Tma {
             check_tma_store(hw, problem, &contracted, &cube_space, &microkernel)?;
         }
-        let resolved = microkernel.resolve(hw, &contracted, &cube_space)?;
+        let packings = item.packings();
+        let resolved = microkernel.resolve(hw, &contracted, packings, &cube_space)?;
         Ok(Self {
             problem,
             view,
@@ -110,24 +104,75 @@ impl<'a> CubeStagedPlacement<'a> {
         })
     }
 
+    /// The problem `settings`' microkernel plans and is bound on, its stages filled by `fill` and
+    /// its box stored by `store`: `problem` with every packed input read as that microkernel reads
+    /// it ([`MatmulMicrokernel::planned_space`]), which [`new`](Self::new) then places. Beside it,
+    /// the microkernel, where `problem` is read as it was stated, so `new` need not pick it again.
+    pub(crate) fn planned<'p>(
+        hw: &Hardware,
+        problem: &'p MatmulRoutineProblem,
+        settings: &CubeStagedMicrokernelSettings,
+        fill: CubeStagedFill,
+        store: CubeStagedStore,
+    ) -> Result<(Cow<'p, MatmulRoutineProblem>, Option<CubeStagedMicrokernel>), Decline> {
+        let item = MatmulView::new(problem, CubeStagedMatmulRoutine::ROWS_KIND)?.work_item();
+        let microkernel = Self::pick(hw, &item, settings, fill, store)?;
+        Ok(match problem.read_as(microkernel.planned_space()) {
+            Cow::Borrowed(stated) => (Cow::Borrowed(stated), Some(microkernel)),
+            read => (read, None),
+        })
+    }
+
+    /// The first of `settings`' microkernels on `hw` for `item`, its stages filled by `fill` and its
+    /// box stored by `store`, summed as `item` sums. An operand the TMA engine lands is read in the
+    /// instruction the tile layer picks for landed operands: the planes take the first candidate
+    /// whose sum it opens, as it opens it.
+    fn pick(
+        hw: &Hardware,
+        item: &MatmulWorkItem,
+        settings: &CubeStagedMicrokernelSettings,
+        fill: CubeStagedFill,
+        store: CubeStagedStore,
+    ) -> Result<CubeStagedMicrokernel, Decline> {
+        CubeStagedMicrokernel::admits(item)?;
+        let by_units = fill.delivery == CubeStagedDelivery::Copy;
+        CubeStagedMicrokernel::candidates(hw, item, settings)
+            .filter(|candidate| {
+                by_units || item.blocks.is_some() || candidate.walk().decoded().is_none()
+            })
+            .find_map(|candidate| {
+                CubeStagedMicrokernel {
+                    fill,
+                    store,
+                    ..candidate
+                }
+                .summed(hw, item)
+            })
+            .ok_or(Decline::Unserved {
+                why: CubeStagedMicrokernel::decline(settings),
+            })
+    }
+
     fn microkernel(&self) -> &CubeStagedMicrokernel {
         &self.resolved.microkernel
     }
 
-    /// Whether the TMA engine can fill its stages: a box lands each stage as its instruction
-    /// reads it ([`CubeStagedTmaRefusal`]), the operands are read through no index, and no
-    /// input's rows are one element wide.
-    pub(crate) fn check_tma_fill(&self, hw: &Hardware) -> Result<(), Refusal> {
+    /// Whether the TMA engine can fill its stages: the device has it and the ring holds what it
+    /// lands ([`Delivery::runs_on`], [`Delivery::holds`]), a box lands each stage as its
+    /// instruction reads it ([`CubeStagedTmaDecline`]), the operands are read through no index,
+    /// and no input's rows are one element wide.
+    pub(crate) fn check_tma_fill(&self, hw: &Hardware) -> Result<(), Decline> {
         let microkernel = self.microkernel();
+        Delivery::Tma.runs_on(&hw.properties)?;
+        Delivery::Tma.holds(microkernel.ring.prefetch)?;
         let orders = microkernel.plane.orders;
-        if let Some(refusal) = CubeStagedTmaRefusal::new(
-            hw,
+        if let Some(decline) = CubeStagedTmaDecline::new(
             &self.contracted,
             &self.problem.buffers(orders),
             &self.cube_space,
             microkernel,
         ) {
-            return Err(refusal.into());
+            return Err(decline.into());
         }
         if self.problem.index.is_some() {
             return Err(MATMUL_INDEX_UNREAD_BY_TMA);
@@ -142,14 +187,12 @@ impl<'a> CubeStagedPlacement<'a> {
         }
     }
 
-    /// Whether the copy engine can fill its stages through its ring
-    /// ([`CubeStagedAsyncCopyRefusal::new`]); the lines it copies are checked once the blueprint
-    /// binds their widths ([`check_copy_engine_lines`]).
-    pub(crate) fn check_copy_engine(&self, hw: &Hardware) -> Result<(), Refusal> {
-        match CubeStagedAsyncCopyRefusal::new(hw, &self.microkernel().ring) {
-            Some(refusal) => Err(refusal.into()),
-            None => Ok(()),
-        }
+    /// Whether the copy engine can fill its stages through its ring: the device has it, and the
+    /// ring holds what it lands ([`Delivery::runs_on`], [`Delivery::holds`]); the lines it copies
+    /// are checked once the blueprint binds their widths ([`check_copy_engine_lines`]).
+    pub(crate) fn check_copy_engine(&self, hw: &Hardware) -> Result<(), Decline> {
+        Delivery::AsyncPerUnit.runs_on(&hw.properties)?;
+        Delivery::AsyncPerUnit.holds(self.microkernel().ring.prefetch)
     }
 
     /// Its launch: launched beside the planes its fill sets aside, on a grid of the box's cubes,
@@ -157,7 +200,7 @@ impl<'a> CubeStagedPlacement<'a> {
     pub(crate) fn prepare(
         self,
         hw: &Hardware,
-    ) -> Result<(CubeStagedMatmulRoutineBlueprint, Grid), Refusal> {
+    ) -> Result<(CubeStagedMatmulRoutineBlueprint, Grid), Decline> {
         let Self {
             problem,
             view,
@@ -167,19 +210,24 @@ impl<'a> CubeStagedPlacement<'a> {
             ..
         } = self;
         let microkernel = resolved.microkernel;
-        problem.check_block_scales(microkernel.block_scales())?;
+        problem.check_block_scales(
+            microkernel.block_scales(),
+            microkernel.fill.delivery == CubeStagedDelivery::Tma,
+        )?;
+        let inside = microkernel.launch_tiling();
         let partitioning = view.partitioning(
-            microkernel.launch_tiling(),
-            &[item.axes.m, item.axes.n],
+            inside.clone(),
+            &[item.dimensions.m, item.dimensions.n],
             cube_order,
             MatmulView::ONE_CUBE_A_BOX,
         );
+        partitioning.check_groups_boxed(&inside)?;
         // Only a block-split space has `KB` and `KI` to ask about: a float product's has `K`, and
         // masks its reads past it.
         let past_k = || {
             [KB, KI]
                 .into_iter()
-                .any(|axis| partitioning.as_tile().overhangs(axis))
+                .any(|dimension| partitioning.as_tile().overhangs(dimension))
         };
         if item.blocks.is_some() && past_k() {
             return Err(MATMUL_PACKED_WALK_PAST_K);
@@ -198,8 +246,8 @@ impl<'a> CubeStagedPlacement<'a> {
     }
 }
 
-/// Whether the TMA engine can store `microkernel`'s box of `problem`, stated as `contracted`, in the
-/// box `cube_space`, each cube writing its own box once ([`CubeStagedTmaStoreRefusal`]), the
+/// Whether the TMA engine can store `microkernel`'s box of `problem`, stated as `contracted`, in
+/// the box `cube_space`, each cube writing its own box once ([`CubeStagedTmaStoreDecline`]), the
 /// output's rows more than one element wide.
 fn check_tma_store(
     hw: &Hardware,
@@ -207,9 +255,9 @@ fn check_tma_store(
     contracted: &MatmulWorkItem,
     cube_space: &MatmulCubeSpace,
     microkernel: &CubeStagedMicrokernel,
-) -> Result<(), Refusal> {
+) -> Result<(), Decline> {
     let orders = microkernel.plane.orders;
-    if let Some(refusal) = CubeStagedTmaStoreRefusal::new(
+    if let Some(decline) = CubeStagedTmaStoreDecline::new(
         hw,
         contracted,
         &problem.buffers(orders),
@@ -217,7 +265,7 @@ fn check_tma_store(
         MatmulCubeWrite::Replace,
         microkernel.planes_along_k,
     ) {
-        return Err(refusal.into());
+        return Err(decline.into());
     }
     match problem.rows_one_element_wide(MatmulOperand::Out, orders.out) {
         true => Err(MATMUL_ONE_ELEMENT_ROWS_UNMOVED_BY_TMA),
@@ -226,20 +274,19 @@ fn check_tma_store(
 }
 
 /// Whether the copy engine copies whole every line `blueprint` binds of the inputs it hands it,
-/// those its fill does not decode, of `contracted`: 4, 8 or 16 bytes
-/// ([`CubeStagedAsyncCopyRefusal::LineSize`]).
+/// those its fill does not decode, of `contracted` ([`Delivery::moves_lines`]).
 pub(crate) fn check_copy_engine_lines(
     blueprint: &CubeStagedMatmulRoutineBlueprint,
     contracted: &MatmulWorkItem,
-) -> Result<(), Refusal> {
-    let copied: Vec<MatmulOperand> = MatmulOperand::INPUTS
+) -> Result<(), Decline> {
+    MatmulOperand::INPUTS
         .into_iter()
         .filter(|&operand| blueprint.microkernel.reads.get(operand).staged().is_none())
-        .collect();
-    match CubeStagedAsyncCopyRefusal::of_widths(&copied, &blueprint.widths, contracted) {
-        Some(refusal) => Err(refusal.into()),
-        None => Ok(()),
-    }
+        .try_for_each(|operand| {
+            // Bits rather than bytes: an `e2m1` value is half of one.
+            let bits = blueprint.widths.get(operand) * contracted.elements.get(operand).size_bits();
+            Delivery::AsyncPerUnit.moves_lines(bits)
+        })
 }
 
 /// What every cube staged routine's cubes access: nothing of the routine's own, which only walks
@@ -280,12 +327,95 @@ pub(crate) fn estimate(
     }
 }
 
-/// Every cube staged routine's launch: the operands the units fill the stages from, or the tensor
-/// maps the TMA engine fills them from; the output its fragments store, or the box the TMA engine
-/// stores.
+/// What the TMA engine moves for every cube staged routine, bound under `launcher`: the tensor
+/// maps it fills the stages from, where the fill's delivery is the engine, and the one it stores
+/// the box through, where the store is.
+///
+/// # Errors
+///
+/// [`Decline::Broken`] where a descriptor finds false what `prepare` claimed of the stage or the
+/// output.
+pub(crate) fn bind_extras<Out: MatmulOutput>(
+    tensors: &MatmulTensors<Out>,
+    launcher: &Launcher,
+    blueprint: &CubeStagedMatmulRoutineBlueprint,
+) -> Result<CubeStagedTmaBinding, Decline> {
+    let stage = blueprint.partitioning.stage();
+    let inputs = match blueprint.microkernel.fill.delivery {
+        CubeStagedDelivery::Copy | CubeStagedDelivery::AsyncCopy => None,
+        // A packed product's inputs through descriptors over its block-split space.
+        CubeStagedDelivery::Tma if tensors.work_item().blocks.is_some() => {
+            Some(tensors.tma_packed_operands(
+                launcher,
+                &stage,
+                &blueprint.shared_memory,
+                blueprint.microkernel.plane.orders,
+                blueprint.widths,
+                blueprint.microkernel.block_scales(),
+                blueprint.microkernel.planned_space(),
+            )?)
+        }
+        CubeStagedDelivery::Tma => Some(tensors.tma_operands(
+            &stage,
+            &blueprint.shared_memory,
+            blueprint.microkernel.plane.orders,
+        )?),
+    };
+    let output = match blueprint.microkernel.store {
+        CubeStagedStore::Fragments => None,
+        CubeStagedStore::Tma => Some(tensors.tma_output(&stage)?),
+    };
+    Ok(CubeStagedTmaBinding { inputs, output })
+}
+
+/// Every cube staged routine's launch: over the operands the units fill the stages from, or the
+/// tensor maps the TMA engine fills them from; into the output its fragments store, or through the
+/// tensor map the TMA engine stores the box through ([`bind_extras`]).
 pub(crate) fn dispatch<O: DestinationLaunch, Out: MatmulOutput>(
     tensors: &MatmulTensors<Out>,
     binding: MatmulBinding<O::Operand, TileTensorLaunch, TileTensorLaunch>,
+    tma: CubeStagedTmaBinding,
+    blueprint: CubeStagedMatmulRoutineBlueprint,
+    grid: Grid,
+) {
+    let MatmulBinding {
+        launcher,
+        lhs,
+        rhs,
+        out,
+    } = binding;
+    let (lhs, rhs) = tma.inputs.unwrap_or((lhs, rhs));
+    match tma.output {
+        None => launch_through::<O, Out>(
+            tensors,
+            MatmulBinding {
+                launcher,
+                lhs,
+                rhs,
+                out,
+            },
+            blueprint,
+            grid,
+        ),
+        Some(out) => launch_through::<TmaStored, Out>(
+            tensors,
+            MatmulBinding {
+                launcher,
+                lhs,
+                rhs,
+                out,
+            },
+            blueprint,
+            grid,
+        ),
+    }
+}
+
+/// The cube staged kernel launched over `binding`, its box reaching the output through the
+/// destination `D`.
+fn launch_through<D: DestinationLaunch, Out: MatmulOutput>(
+    tensors: &MatmulTensors<Out>,
+    binding: MatmulBinding<D::Operand, TileTensorLaunch, TileTensorLaunch>,
     blueprint: CubeStagedMatmulRoutineBlueprint,
     grid: Grid,
 ) {
@@ -295,73 +425,35 @@ pub(crate) fn dispatch<O: DestinationLaunch, Out: MatmulOutput>(
         .microkernel
         .contracted(&tensors.work_item())
         .kernel_elements();
-    let client = tensors.client();
-    let stage = blueprint.partitioning.stage();
-    let out_width = blueprint.widths.out;
-    // The fill's delivery is who moves the operands into the stages: the cube's units from the
-    // bound operands, or the TMA engine from descriptors over the same tensors.
-    let (lhs, rhs) = match blueprint.microkernel.fill.delivery {
-        CubeStagedDelivery::Copy | CubeStagedDelivery::AsyncCopy => (binding.lhs, binding.rhs),
-        // A packed product's inputs through descriptors over its block-split space.
-        CubeStagedDelivery::Tma if tensors.work_item().blocks.is_some() => tensors
-            .tma_packed_operands(
-                &binding.launcher,
-                &stage,
-                &blueprint.shared_memory,
-                blueprint.microkernel.plane.orders,
-                blueprint.widths,
-            ),
-        CubeStagedDelivery::Tma => tensors.tma_operands(
-            &stage,
-            &blueprint.shared_memory,
-            blueprint.microkernel.plane.orders,
-        ),
-    };
     // SAFETY: every operand is bound through the launcher, which masks the reads and writes
     // of a tile the problem's edge cuts short, or by a descriptor, whose copies fill what lies
     // past the operand with zeros and whose stores leave what lies past it unwritten; the
     // kernel indexes no buffer but through its tiles. Its shared memory is sized by the planes
     // of the grid it launches on: the stage fill counts `grid.launch.cube_dim`'s units, the
     // scratch windows `grid.planes()`.
-    match blueprint.microkernel.store {
-        CubeStagedStore::Fragments => unsafe {
-            cube_staged_matmul_kernel::launch_unchecked::<O>(
-                client,
-                grid.launch.cube_count.clone(),
-                grid.launch.cube_dim,
-                out_width,
-                lhs,
-                rhs,
-                O::arg(binding.out),
-                binding.launcher.partitioning_arg(),
-                blueprint.microkernel.walk(),
-                blueprint.shared_memory,
-                elements,
-            );
-        },
-        CubeStagedStore::Tma => unsafe {
-            cube_staged_matmul_kernel::launch_unchecked::<TmaStored>(
-                client,
-                grid.launch.cube_count.clone(),
-                grid.launch.cube_dim,
-                out_width,
-                lhs,
-                rhs,
-                tensors.tma_output(&stage),
-                binding.launcher.partitioning_arg(),
-                blueprint.microkernel.walk(),
-                blueprint.shared_memory,
-                elements,
-            );
-        },
+    unsafe {
+        cube_staged_matmul_kernel::launch_unchecked::<D>(
+            tensors.client(),
+            grid.launch.cube_count.clone(),
+            grid.launch.cube_dim,
+            blueprint.widths.out,
+            binding.lhs,
+            binding.rhs,
+            D::arg(binding.out),
+            binding.launcher.partitioning_arg(),
+            blueprint.microkernel.walk(),
+            blueprint.shared_memory,
+            elements,
+        );
     }
 }
 
-/// A cube staged routine's estimate over a block-split space: each cube reads its box's rows of the lhs
-/// and its columns of the rhs over the whole of `K`, a packed input its words and a float one
-/// its values, a stage's depth of `K` at a time, and writes its box of the output once. Then
-/// its planes, for the work, on the item they contract: the packed inputs decoded where its
-/// stages decode them, read as stored where it stages them as they lie.
+/// A cube staged routine's estimate over a block-split space: each cube reads its box's rows of the
+/// lhs and its columns of the rhs over the whole of `K`, a packed input its words and a float one
+/// its values, a stage's depth of `K` at a time, and writes its box of the output once; its
+/// stages hold each input as its fill writes them, a packed one decoded where it decodes it
+/// ([`CubeStagedMicrokernel::count_shared`]). Then its planes, for the work, on the item they contract: the packed inputs decoded where its stages
+/// decode them, read as stored where it stages them as they lie.
 fn estimate_in_blocks(
     problem: &MatmulRoutineProblem,
     blueprint: &CubeStagedMatmulRoutineBlueprint,
@@ -377,12 +469,13 @@ fn estimate_in_blocks(
     let stage = blueprint.partitioning.stage();
     let stage_depth: usize = [KB, KI]
         .into_iter()
-        .filter(|&axis| stage.space().contains(axis))
-        .map(|axis| stage.extent(axis))
+        .filter(|&dimension| stage.space().contains(dimension))
+        .map(|dimension| stage.extent(dimension))
         .product();
     let k = problem.k;
     let size = |operand: MatmulOperand| item.elements.get(operand).size();
-    let input = |operand: MatmulOperand, extent: usize| match problem.packings.get(operand) {
+    let input = |operand: MatmulOperand, extent: usize| match problem.inputs.get(operand).packing()
+    {
         Some(packing) => GlobalStream {
             bytes: packing.values_bytes(extent * k) as u64,
             run_bytes: packing.values_bytes(block),
@@ -393,6 +486,8 @@ fn estimate_in_blocks(
         },
     };
     estimate.staging = Some(CubeStaging {
+        shared_reads: 0,
+        shared_writes: 0,
         operations: 2.0 * (rows * columns * k) as f64,
         reads: vec![
             input(MatmulOperand::Lhs, rows),
@@ -402,10 +497,17 @@ fn estimate_in_blocks(
             bytes: (rows * columns * size(MatmulOperand::Out)) as u64,
             run_bytes: columns * size(MatmulOperand::Out),
         }],
-        stages: k.div_ceil(stage_depth * blueprint.microkernel.planes_along_k.get()) as u64,
+        // The stage spans every plane along `K`'s blocks already.
+        stages: k.div_ceil(stage_depth) as u64,
         stages_in_flight: blueprint.microkernel.ring.stages_in_flight.get() as u32,
         drain_atomics: 0,
     });
+    let boxes = MatmulOperands {
+        lhs: (rows * k) as u64,
+        rhs: (columns * k) as u64,
+        out: (rows * columns) as u64,
+    };
+    blueprint.microkernel.count_shared(&item, boxes, estimate);
     blueprint
         .microkernel
         .plane
@@ -458,7 +560,7 @@ fn blueprint_in_blocks(
 /// what [`blueprint_in_blocks`] holds, and every routine whose cubes
 /// run that microkernel over such a space. A packed input its fill decodes binds at
 /// [`decoded_width`]; every other input at a device's load of the element
-/// its planes contract it at, at most a block, a float one narrowed as its axes require
+/// its planes contract it at, at most a block, a float one narrowed as its dimensions require
 /// ([`float_width_in_blocks`]); the output one value wide.
 pub(crate) fn widths_in_blocks(
     hw: &Hardware,
@@ -481,8 +583,17 @@ pub(crate) fn widths_in_blocks(
         ),
         None => {
             let widest = hw.load_values(contracted.elements.get(operand)).min(block);
-            match problem.packings.get(operand) {
-                Some(_) => widest,
+            match problem.inputs.get(operand).packing() {
+                // In tile order a read is the load the input is bound at, as its microkernel
+                // planned it; in rows a read is a word, and a load as many as the device takes,
+                // within a unit's run where its planes decode the input as they load it.
+                Some(packing) => match packing.operand.tile_order() {
+                    Some(_) => packing.operand.read_values().min(widest),
+                    None => microkernel
+                        .plane
+                        .decoding_run()
+                        .map_or(widest, |run| widest.min(run)),
+                },
                 None => float_width_in_blocks(problem, &blocks, partitioning, operand, widest),
             }
         }
@@ -497,8 +608,8 @@ pub(crate) fn widths_in_blocks(
 /// The width float `operand` of `problem` binds at over its block-split space `blocks`, at most
 /// `widest`. Restated there it lies as its own dense rows
 /// ([`PlainTensor::restated`](crate::kernels::tensor::PlainTensor::restated)), along the inside
-/// of its columns' axis: the lhs's `KI`, which a box holds whole blocks of, and the rhs's
-/// `NI`, its buffer's rows, which a box may reach past. So it owes that axis what any operand
+/// of its columns' dimension: the lhs's `KI`, which a box holds whole blocks of, and the rhs's
+/// `NI`, its buffer's rows, which a box may reach past. So it owes that dimension what any operand
 /// owes its innermost one ([`MatmulBlueprint::new`]): its buffer's alignment and its start's,
 /// and, where the tiles overhang it, a width dividing its extent, the widest line the tile
 /// engine masks at an edge.
@@ -513,7 +624,7 @@ fn float_width_in_blocks(
         MatmulOperand::Lhs => K,
         _ => N,
     };
-    let [_, (inside, _)] = blocks.axes(columns);
+    let [_, (inside, _)] = blocks.dimensions(columns);
     let mut vectorization = Vectorization::new();
     vectorization.require(VectorRequirement::Aligned {
         operand,
@@ -546,6 +657,85 @@ fn decoded_width(step: usize, storage: &StageStorage, decoded: ElemType) -> usiz
             chunks: RowChunks::Swizzled,
             ..
         } => step.min(RowChunks::CHUNK_BYTES / decoded.size()),
-        StageStorage::Tiled { .. } | StageStorage::Strided | StageStorage::Lines { .. } => step,
+        StageStorage::Tiled { .. } | StageStorage::Strided { .. } | StageStorage::Lines { .. } => {
+            step
+        }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::kernels::CubeStagedTmaStoredMatmulRoutine;
+    use crate::kernels::select::packed::nvfp4_scheme;
+    use cubecl::ir::{FloatKind, UIntKind};
+    use cubecl::quant::scheme::QuantScheme;
+    use cubecl::tile::Dimension;
+    use cubek_microkernel::matmul::MatmulStoredTile;
+    use cubek_std::devices;
+    use cubek_std::layout::stored::{Operand, Packing};
+    use cubek_std::layout::tile_order::{self, TileOrder, TileWords};
+    use cubek_std::matmul_dimensions::M;
+    use cubek_std::routine::Routine;
+
+    /// A packed lhs whose tiles lay its words block by block is declined by the routines the TMA
+    /// engine fills, before anything binds, beside an rhs in tiles a descriptor lands: a
+    /// descriptor lands a row's run, and a tile row laid block by block is none, though the
+    /// problem states no stored tile for it, as for rows.
+    #[test]
+    fn an_lhs_laid_block_by_block_is_declined_by_a_tma_fill() {
+        let hw = devices::offering_nvfp4(devices::rtx_pro_6000());
+        let packing = |scheme: QuantScheme, dimensions: [Dimension; 2], across, words| {
+            let order = TileOrder::laid(&tile_order::nvfp4_scheme(), words, (128, 8))
+                .expect("NVFP4 lays a 128 x 8 tile");
+            let read = hw.load_values(ElemType::UInt(UIntKind::U32));
+            Packing {
+                operand: Operand::of_scheme(&scheme, K, dimensions)
+                    .and_then(|operand| operand.in_tile_order(order, across, read))
+                    .expect("NVFP4 reads in tile order"),
+                scheme,
+            }
+        };
+        let problem = MatmulRoutineProblem {
+            stored_tiles: MatmulOperands {
+                lhs: None,
+                rhs: Some(MatmulStoredTile {
+                    rows: 8,
+                    columns: 128,
+                }),
+                out: None,
+            },
+            ..MatmulRoutineProblem::packed(
+                512,
+                5120,
+                5120,
+                ElemType::Float(FloatKind::F16),
+                MatmulOperands {
+                    lhs: Some(packing(nvfp4_scheme(), [M, K], M, TileWords::BlockByBlock)),
+                    rhs: Some(packing(
+                        tile_order::nvfp4_scheme(),
+                        [K, N],
+                        N,
+                        TileWords::RowByRow,
+                    )),
+                    out: None,
+                },
+            )
+        };
+
+        let prepared: Vec<_> = CubeStagedTmaStoredMatmulRoutine
+            .block_scaled_settings(&hw)
+            .iter()
+            .map(|settings| CubeStagedTmaStoredMatmulRoutine::prepare(&hw, &problem, settings))
+            .collect();
+
+        let in_tiles: Decline = CubeStagedTmaDecline::StoredInTiles(MatmulOperand::Lhs).into();
+        assert!(prepared.iter().all(Result::is_err));
+        assert!(
+            prepared
+                .iter()
+                .any(|prepared| prepared.as_ref().err() == Some(&in_tiles)),
+            "a TMA fill declines an lhs laid block by block as stored in tiles it cannot land"
+        );
     }
 }

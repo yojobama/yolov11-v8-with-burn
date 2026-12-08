@@ -1,4 +1,4 @@
-use cubecl::tile::launch::Destination;
+use cubecl::tile::launch::{Destination, ServedDestination, ServedDestinationExpand};
 use cubecl::tile::{Partitioning, StageStorage, TileTensor};
 use cubecl::{self as cubecl, cube, prelude::*};
 use cubek_microkernel::matmul::cube::{CubeStagedWalk, cube_staged_microkernel};
@@ -31,7 +31,7 @@ pub fn cube_staged_matmul_kernel<
 >(
     lhs: &TileTensor<'_>,
     rhs: &TileTensor<'_>,
-    out: &O::Arg<E>,
+    out: &mut O::Arg<E>,
     partitioning: Partitioning,
     #[comptime] walk: CubeStagedWalk,
     #[comptime] storage: StageStorage,
@@ -39,17 +39,19 @@ pub fn cube_staged_matmul_kernel<
 ) {
     let a = lhs.tile(&partitioning);
     let b = rhs.tile(&partitioning);
-    let c = O::tile::<E, VO>(out, &partitioning);
+    let dest = O::serve::<E, VO>(out, &partitioning);
 
     for cube in &partitioning {
         let b = b.at(&cube);
-        cube_staged_microkernel::<EA, EL>(
+        cube_staged_microkernel::<EA, O::Served<E>>(
             cube.walk_within(&b),
             &a.at(&cube),
             &b,
-            &c.at(&cube),
+            &dest,
+            &cube,
             walk,
             storage.clone(),
         );
     }
+    dest.finish();
 }

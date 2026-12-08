@@ -11,8 +11,9 @@
 
 [package]
 edition = "2024"
+rust-version = "1.95"
 name = "cubecl-wgpu"
-version = "0.12.0-pre.2"
+version = "0.12.0-pre.3"
 authors = ["nathanielsimard <nathaniel.simard.42@gmail.com>"]
 build = "build.rs"
 autolib = false
@@ -75,12 +76,6 @@ std = [
     "cubecl-opt/std",
     "pliron/std",
 ]
-tracing = [
-    "dep:tracing",
-    "cubecl-server/tracing",
-    "cubecl-common/tracing",
-    "cubecl-core/tracing",
-]
 vulkan-validate = []
 
 [lib]
@@ -92,6 +87,14 @@ name = "graph_bench"
 path = "examples/graph_bench.rs"
 
 [[test]]
+name = "abandoned_read"
+path = "tests/abandoned_read.rs"
+
+[[test]]
+name = "compile_only_failures"
+path = "tests/compile_only_failures.rs"
+
+[[test]]
 name = "device"
 path = "tests/device.rs"
 
@@ -100,8 +103,8 @@ name = "device_poisoned"
 path = "tests/device_poisoned.rs"
 
 [[test]]
-name = "discarded_launch_profiling"
-path = "tests/discarded_launch_profiling.rs"
+name = "discarded_launch_timing"
+path = "tests/discarded_launch_timing.rs"
 
 [[test]]
 name = "graph"
@@ -110,6 +113,14 @@ path = "tests/graph.rs"
 [[test]]
 name = "launch_errors"
 path = "tests/launch_errors.rs"
+
+[[test]]
+name = "mapped_write"
+path = "tests/mapped_write.rs"
+
+[[test]]
+name = "out_of_memory"
+path = "tests/out_of_memory.rs"
 
 [[test]]
 name = "profile_window"
@@ -130,29 +141,29 @@ version = "1.16.1"
 version = "1.0.0"
 
 [dependencies.cubecl-common]
-version = "0.12.0-pre.2"
+version = "0.12.0-pre.3"
 default-features = false
 
 [dependencies.cubecl-core]
-version = "0.12.0-pre.2"
+version = "0.12.0-pre.3"
 default-features = false
 
 [dependencies.cubecl-cpp]
-version = "0.12.0-pre.2"
+version = "0.12.0-pre.3"
 features = ["metal"]
 optional = true
 default-features = false
 
 [dependencies.cubecl-environment]
-version = "0.12.0-pre.2"
+version = "0.12.0-pre.3"
 default-features = false
 
 [dependencies.cubecl-ir]
-version = "0.12.0-pre.2"
+version = "0.12.0-pre.3"
 default-features = false
 
 [dependencies.cubecl-monitoring]
-version = "0.12.0-pre.2"
+version = "0.12.0-pre.3"
 features = [
     "amdgpu-busy-percent",
     "gpu-engine-counters",
@@ -163,15 +174,15 @@ features = [
 default-features = false
 
 [dependencies.cubecl-opt]
-version = "0.12.0-pre.2"
+version = "0.12.0-pre.3"
 default-features = false
 
 [dependencies.cubecl-server]
-version = "0.12.0-pre.2"
+version = "0.12.0-pre.3"
 default-features = false
 
 [dependencies.cubecl-spirv]
-version = "0.12.0-pre.2"
+version = "0.12.0-pre.3"
 optional = true
 default-features = false
 
@@ -227,12 +238,6 @@ default-features = false
 version = "0.39.5"
 optional = true
 
-[dependencies.tracing]
-version = "^0.1.43"
-features = ["attributes"]
-optional = true
-default-features = false
-
 [dependencies.tracy-client]
 version = "0.18.0"
 optional = true
@@ -242,12 +247,12 @@ version = "^30.0.0"
 optional = true
 
 [dev-dependencies.cubecl-core]
-version = "0.12.0-pre.2"
+version = "0.12.0-pre.3"
 features = ["export_tests"]
 default-features = true
 
 [dev-dependencies.cubecl-std]
-version = "0.12.0-pre.2"
+version = "0.12.0-pre.3"
 features = ["export_tests"]
 default-features = true
 

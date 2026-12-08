@@ -14,8 +14,10 @@ use serde::{Deserialize, Serialize};
 /// that kernel.
 #[derive(Clone, Copy, Debug, PartialEq, Eq, Hash, Default, Serialize, Deserialize)]
 pub enum MatmulOpStrategy {
-    /// Pick by measurement: every kernel that can serve the problem joins an
-    /// autotune and the fastest runs, per problem and per device.
+    /// Pick by measurement: every kernel that can serve the problem joins the race
+    /// its rows go to ([`MatmulAutotune`](super::MatmulAutotune)) and the fastest runs, per
+    /// problem and per device. The caller measures: cubek states the race, and the caller
+    /// hands the selection the plan of its measured choice.
     ///
     /// The default. The rules cannot know where the
     /// crossover between a streaming kernel and a staged one falls on a device
@@ -28,7 +30,7 @@ pub enum MatmulOpStrategy {
     /// a wrapper. The routines are named and launched directly instead, which
     /// is what makes every candidate a kernel.
     ///
-    /// Which kernels join, and in what order, is the autotune's own answer,
+    /// Which kernels join, and in what order, is the measuring caller's own answer,
     /// because its candidate set is built once per process and no
     /// strategy passed per call could change it.
     #[default]
@@ -78,10 +80,10 @@ pub enum MatmulKernel {
     #[serde(alias = "PlaneFold")]
     PlaneShuffle,
     /// Two packed inputs multiplied on the GPU's block-scaled tensor cores, both read as they are
-    /// stored: NVFP4, MXFP4, or any pair of formats the device has an instruction for. The inputs
-    /// a caller rounded to a format are its choice of what the product computes, so no policy runs
-    /// it. Named here for a benchmark or a test; two packed inputs a block-scaled instruction of
-    /// the GPU takes, only.
+    /// stored: NVFP4, MXFP4, or any pair of formats the device has an instruction for, at every
+    /// row count. Autotune reaches the same kernels past a decode's rows (`MatmulAutotune::
+    /// BlockScaled`); named, they serve a benchmark or a test at any rows. Two packed inputs a
+    /// block-scaled instruction of the GPU takes, only.
     // A strategy written down under the pin's earlier name still reads as this one.
     #[serde(alias = "Nvfp4TensorCores")]
     BlockScaledTensorCores,

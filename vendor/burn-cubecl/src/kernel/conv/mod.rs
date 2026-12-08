@@ -8,6 +8,8 @@ mod deform_conv_transpose2d;
 mod direct;
 mod forward;
 mod im2col;
+#[cfg(feature = "autotune")]
+mod tile;
 
 mod tune_key;
 #[cfg(any(feature = "autotune", test))]
@@ -29,6 +31,8 @@ pub use forward::implicit_gemm::conv_forward_probe;
 pub use forward::out_dtype::conv_forward_out_dtype;
 pub use conv_transpose2d::{ConvTranspose2dStrategy, conv_transpose2d};
 pub use conv_transpose3d::{ConvTranspose3dStrategy, conv_transpose3d};
+#[cfg(feature = "autotune")]
+pub use tile::*;
 
 pub(crate) use tune_key::*;
 

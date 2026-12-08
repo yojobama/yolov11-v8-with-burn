@@ -1,4 +1,4 @@
-use cubecl::tile::launch::Destination;
+use cubecl::tile::launch::{Destination, ServedDestination, ServedDestinationExpand};
 use cubecl::tile::{Partitioning, TileTensor};
 use cubecl::{self as cubecl, cube, prelude::*};
 
@@ -8,15 +8,17 @@ use cubecl::{self as cubecl, cube, prelude::*};
 #[cube(launch_unchecked)]
 pub fn plane_dequantize_kernel<ER: Numeric, VO: Size, O: Destination>(
     packed: &TileTensor<'_>,
-    out: &O::Arg<ER>,
+    out: &mut O::Arg<ER>,
     partitioning: Partitioning,
     #[define(ER)] _element: ElemType,
 ) {
     let packed = packed.tile(&partitioning);
-    let c = O::tile::<ER, VO>(out, &partitioning);
+    let dest = O::serve::<ER, VO>(out, &partitioning);
+    let c = dest.tile();
 
     for plane in &partitioning {
         let mut c = c.at(&plane);
         c.dequantize_from(&packed.at(&plane));
     }
+    dest.finish();
 }

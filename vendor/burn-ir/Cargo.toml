@@ -12,7 +12,7 @@
 [package]
 edition = "2024"
 name = "burn-ir"
-version = "0.23.0-pre.2"
+version = "0.23.0-pre.3"
 authors = [
     "laggui <lagrange.guillaume.1@gmail.com>",
     "nathanielsimard <nathaniel.simard.42@gmail.com>",
@@ -49,22 +49,21 @@ std = [
     "burn-backend/std",
     "burn-std/std",
 ]
-tracing = ["burn-backend/tracing"]
 
 [lib]
 name = "burn_ir"
 path = "src/lib.rs"
 
 [dependencies.burn-backend]
-version = "0.23.0-pre.2"
+version = "0.23.0-pre.3"
 default-features = false
 
 [dependencies.burn-std]
-version = "0.23.0-pre.2"
+version = "0.23.0-pre.3"
 default-features = false
 
 [dependencies.hashbrown]
-version = "0.16"
+version = "0.17"
 
 [dependencies.serde]
 version = "1.0.229"

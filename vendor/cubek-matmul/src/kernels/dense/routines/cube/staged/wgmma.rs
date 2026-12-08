@@ -1,11 +1,12 @@
 use super::base::{self, CubeStagedMatmulRoutineBlueprint, CubeStagedPlacement};
+use super::tma::CubeStagedTmaBinding;
 use crate::kernels::{
     MatmulBinding, MatmulOutput, MatmulPartitioning, MatmulRoutine, MatmulRoutineProblem,
     MatmulTensors, cube_order_name,
 };
-use cubecl::tile::launch::{DestinationLaunch, Refusal, Vectorization};
-use cubecl::tile::space::CubeOrder;
-use cubecl::tile::{StageStorage, TileTensorLaunch};
+use cubecl::tile::launch::{Decline, DestinationLaunch, Vectorization};
+use cubecl::tile::space::{ComputeScope, CubeOrder};
+use cubecl::tile::{Launcher, StageStorage, TileTensorLaunch};
 use cubek_microkernel::matmul::MatmulOperand;
 use cubek_microkernel::matmul::MatmulRowsKind;
 use cubek_microkernel::matmul::cube::MatmulPlaneLayout;
@@ -13,17 +14,17 @@ use cubek_microkernel::matmul::cube::{
     CubeStagedDelivery, CubeStagedFill, CubeStagedMicrokernel, CubeStagedMicrokernelSettings,
     CubeStagedStore,
 };
-use cubek_microkernel::matmul::plane::{PlaneFragmentMicrokernelSettings, PlaneFragmentTransport};
+use cubek_microkernel::matmul::plane::PlaneFragmentMicrokernelSettings;
 use cubek_std::Hardware;
 use cubek_std::microkernel::KernelEstimate;
 use cubek_std::microkernel::StageRing;
 use cubek_std::routine::{Grid, Routine};
 
-/// `out = lhs · rhs` on a warpgroup MMA: groups of planes issue each instruction together out of
+/// `out = lhs · rhs` on a plane group MMA: groups of planes issue each instruction together out of
 /// stages the TMA engine lands swizzled, issued by planes set aside to fill, which release a stage
 /// only once the MMAs reading it are done; each group's sum drains straight into its output.
 ///
-/// Refused where the device or product takes no warpgroup MMA, where the TMA engine cannot land
+/// Declined where the device or product takes no plane group MMA, where the TMA engine cannot land
 /// the stages, and where the sum would be merged, along `K` or through a bounce.
 #[derive(Debug, Clone, Copy, Default, PartialEq, Eq)]
 pub struct CubeStagedWgmmaMatmulRoutine;
@@ -35,7 +36,7 @@ pub struct CubeStagedWgmmaMatmulRoutineSettings {
 }
 
 impl CubeStagedWgmmaMatmulRoutine {
-    /// How it fills its stages: the TMA engine, issued by one plane set aside, which a warpgroup
+    /// How it fills its stages: the TMA engine, issued by one plane set aside, which a plane group
     /// MMA needs to release a stage only once its MMAs are done with it.
     const FILL: CubeStagedFill = CubeStagedFill {
         delivery: CubeStagedDelivery::Tma,
@@ -63,8 +64,8 @@ impl Routine for CubeStagedWgmmaMatmulRoutine {
 
     /// Two plane groups along `m`, each one `64 × 128` instruction four steps of `K` a stage (a
     /// 128-byte swizzle span of `f16`), two stages in flight. None without a bulk tensor copy and
-    /// a warpgroup MMA.
-    fn settings(&self, hw: &Hardware) -> Vec<Self::Settings> {
+    /// a plane group MMA.
+    fn settings(hw: &Hardware) -> Vec<Self::Settings> {
         if !hw.bulk_tensor_copy() || hw.properties.features.matmul.wgmma.iter().next().is_none() {
             return Vec::new();
         }
@@ -74,13 +75,12 @@ impl Routine for CubeStagedWgmmaMatmulRoutine {
                 MatmulPlaneLayout::new(2, 1),
             )
             .ringed(StageRing::DOUBLE)
-            .through(PlaneFragmentTransport::Wgmma),
+            .held_by(ComputeScope::MMA_PLANE_GROUP),
             cube_order: CubeOrder::RowMajor,
         }]
     }
 
     fn vectorize(
-        &self,
         microkernel: &CubeStagedMicrokernel,
         partitioning: &MatmulPartitioning,
         vectorization: &mut Vectorization<MatmulOperand>,
@@ -89,7 +89,6 @@ impl Routine for CubeStagedWgmmaMatmulRoutine {
     }
 
     fn estimate(
-        &self,
         problem: &MatmulRoutineProblem,
         blueprint: &CubeStagedMatmulRoutineBlueprint,
         grid: &Grid,
@@ -99,21 +98,29 @@ impl Routine for CubeStagedWgmmaMatmulRoutine {
     }
 
     /// As [`CubeStagedTmaFillerMatmulRoutine`](crate::kernels::CubeStagedTmaFillerMatmulRoutine)'s
-    /// over one filling plane; the microkernel refuses a warpgroup MMA its fill and drain do not
+    /// over one filling plane; the microkernel refuses a plane group MMA its fill and drain do not
     /// serve.
     fn prepare(
-        &self,
         hw: &Hardware,
         problem: &MatmulRoutineProblem,
         settings: &Self::Settings,
-    ) -> Result<(Self::Blueprint, Grid), Refusal> {
-        let placement = CubeStagedPlacement::new(
+    ) -> Result<(Self::Blueprint, Grid), Decline> {
+        // The problem its microkernel plans on, every packed input read as it reads it.
+        let (read, picked) = CubeStagedPlacement::planned(
             hw,
             problem,
+            &settings.microkernel,
+            Self::FILL,
+            CubeStagedStore::Fragments,
+        )?;
+        let placement = CubeStagedPlacement::new(
+            hw,
+            &read,
             &settings.microkernel,
             settings.cube_order,
             Self::FILL,
             CubeStagedStore::Fragments,
+            picked,
         )?;
         placement.check_tma_fill(hw)?;
         placement.prepare(hw)
@@ -124,13 +131,25 @@ impl MatmulRoutine<CubeStagedMicrokernel, StageStorage> for CubeStagedWgmmaMatmu
     /// A cube owns a box of the rows.
     const ROWS_KIND: MatmulRowsKind = MatmulRowsKind::Tiled;
 
+    type Extras = CubeStagedTmaBinding;
+
+    fn bind_extras<Out: MatmulOutput>(
+        &self,
+        tensors: &MatmulTensors<Out>,
+        launcher: &Launcher,
+        blueprint: &CubeStagedMatmulRoutineBlueprint,
+    ) -> Result<CubeStagedTmaBinding, Decline> {
+        base::bind_extras(tensors, launcher, blueprint)
+    }
+
     fn dispatch<O: DestinationLaunch, Out: MatmulOutput>(
         &self,
         tensors: &MatmulTensors<Out>,
         binding: MatmulBinding<O::Operand, TileTensorLaunch, TileTensorLaunch>,
+        tma: CubeStagedTmaBinding,
         blueprint: CubeStagedMatmulRoutineBlueprint,
         grid: Grid,
     ) {
-        base::dispatch::<O, Out>(tensors, binding, blueprint, grid);
+        base::dispatch::<O, Out>(tensors, binding, tma, blueprint, grid)
     }
 }

@@ -2,7 +2,7 @@ use std::fmt::Display;
 
 use serde::{Deserialize, Serialize};
 
-use crate::{definition::ConvBlueprint, launch::UnitStrategy};
+use crate::{definition::ConvBlueprint, kernels::tiled::ConvRoutineKind, launch::UnitStrategy};
 
 /// Top-level user-facing strategy for `launch_ref`.
 ///
@@ -29,6 +29,12 @@ pub enum Strategy {
     /// accelerated matmul. It takes its own strategy because it has no tile-matmul
     /// kind to pick, and its forced tilings span regimes autotune chooses from.
     Unit(UnitStrategy),
+    /// The forward, the weight backward or the data backward of a convolution over any number
+    /// of spatial dims, with the channels in groups where the weight's input channels state them
+    /// (not one input and one output channel a group), as one tile contraction over a gathered
+    /// input, through the routine named. A forward bias is a vector of the output channels, in
+    /// the output's element.
+    Tile(ConvRoutineKind),
 }
 
 /// The convolution-side algorithm enum. A single value here picks one concrete
@@ -89,6 +95,7 @@ impl Display for Strategy {
                 blueprint: _,
             } => write!(f, "{algorithm}_forced"),
             Strategy::Unit(strategy) => write!(f, "{strategy}"),
+            Strategy::Tile(routine) => write!(f, "{routine}"),
         }
     }
 }

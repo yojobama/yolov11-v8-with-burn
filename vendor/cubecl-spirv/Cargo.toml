@@ -11,8 +11,9 @@
 
 [package]
 edition = "2024"
+rust-version = "1.95"
 name = "cubecl-spirv"
-version = "0.12.0-pre.2"
+version = "0.12.0-pre.3"
 authors = ["Genna Wingert"]
 build = false
 autolib = false
@@ -47,12 +48,6 @@ std = [
     "cubecl-runtime/std",
     "pliron/std",
 ]
-tracing = [
-    "cubecl-runtime/tracing",
-    "cubecl-common/tracing",
-    "cubecl-core/tracing",
-    "cubecl-opt/tracing",
-]
 
 [lib]
 name = "cubecl_spirv"
@@ -63,28 +58,28 @@ version = "2.13.1"
 features = ["serde"]
 
 [dependencies.cubecl-common]
-version = "0.12.0-pre.2"
+version = "0.12.0-pre.3"
 default-features = false
 
 [dependencies.cubecl-core]
-version = "0.12.0-pre.2"
+version = "0.12.0-pre.3"
 default-features = false
 
 [dependencies.cubecl-environment]
-version = "0.12.0-pre.2"
+version = "0.12.0-pre.3"
 default-features = false
 
 [dependencies.cubecl-ir]
-version = "0.12.0-pre.2"
+version = "0.12.0-pre.3"
 features = ["spirv"]
 default-features = false
 
 [dependencies.cubecl-opt]
-version = "0.12.0-pre.2"
+version = "0.12.0-pre.3"
 default-features = false
 
 [dependencies.cubecl-runtime]
-version = "0.12.0-pre.2"
+version = "0.12.0-pre.3"
 features = ["channel-mutex"]
 default-features = false
 
@@ -136,7 +131,7 @@ features = [
 default-features = false
 
 [dev-dependencies.cubecl-core]
-version = "0.12.0-pre.2"
+version = "0.12.0-pre.3"
 features = ["export_tests"]
 default-features = true
 

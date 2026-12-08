@@ -12,7 +12,7 @@
 [package]
 edition = "2024"
 name = "burn-instrument"
-version = "0.23.0-pre.2"
+version = "0.23.0-pre.3"
 authors = ["nathanielsimard <nathaniel.simard.42@gmail.com>"]
 build = false
 autolib = false
@@ -71,6 +71,16 @@ fusion = [
     "burn-tensor/fusion",
 ]
 instrument = ["std"]
+sharded-tests-cuda = [
+    "collector-tests",
+    "burn-tensor/shard",
+    "burn-tensor/cuda",
+]
+sharded-tests-rocm = [
+    "collector-tests",
+    "burn-tensor/shard",
+    "burn-tensor/rocm",
+]
 std = [
     "burn-tensor/std",
     "dep:serde",
@@ -94,32 +104,40 @@ path = "tests/fusion_attribution.rs"
 name = "measure"
 path = "tests/measure.rs"
 
+[[test]]
+name = "sharded_collectives"
+path = "tests/sharded_collectives.rs"
+
+[[test]]
+name = "split_devices"
+path = "tests/split_devices.rs"
+
 [dependencies.burn-fusion]
-version = "0.23.0-pre.2"
+version = "0.23.0-pre.3"
 optional = true
 default-features = false
 
 [dependencies.burn-instrument-macros]
-version = "0.23.0-pre.2"
+version = "0.23.0-pre.3"
 default-features = false
 
 [dependencies.burn-ir]
-version = "0.23.0-pre.2"
+version = "0.23.0-pre.3"
 optional = true
 default-features = false
 
 [dependencies.burn-tensor]
-version = "0.23.0-pre.2"
+version = "0.23.0-pre.3"
 default-features = false
 
 [dependencies.cubecl]
-version = "=0.12.0-pre.2"
+version = "=0.12.0-pre.3"
 features = ["std"]
 optional = true
 default-features = false
 
 [dependencies.cubecl-common]
-version = "=0.12.0-pre.2"
+version = "=0.12.0-pre.3"
 features = ["std"]
 optional = true
 default-features = false
@@ -144,8 +162,11 @@ optional = true
 default-features = false
 
 [dev-dependencies.burn-tensor]
-version = "0.23.0-pre.2"
-features = ["flex"]
+version = "0.23.0-pre.3"
+features = [
+    "flex",
+    "shard",
+]
 default-features = false
 
 [lints.clippy]

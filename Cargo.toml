@@ -10,7 +10,7 @@ license = "AGPL-3.0-or-later"
 rust-version = "1.95"
 
 [workspace.dependencies]
-burn = { version = "=0.23.0-pre.2", default-features = false, features = ["std", "vulkan", "autodiff", "fusion", "autotune", "store", "safetensors", "optim", "persistence"] }
+burn = { version = "=0.23.0-pre.3", default-features = false, features = ["std", "vulkan", "autodiff", "fusion", "autotune", "store", "safetensors", "optim", "persistence"] }
 clap = { version = "4", features = ["derive"] }
 anyhow = "1"
 safetensors = "0.6"

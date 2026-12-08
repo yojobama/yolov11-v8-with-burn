@@ -12,7 +12,7 @@
 [package]
 edition = "2024"
 name = "cubek-matmul"
-version = "0.4.0-pre.2"
+version = "0.4.0-pre.3"
 authors = ["louisfd <louisfd94@gmail.com>"]
 build = false
 autolib = false
@@ -33,7 +33,6 @@ repository = "https://github.com/tracel-ai/cubek/tree/main/crates/cubek-matmul"
 resolver = "2"
 
 [features]
-autotune-checks = ["cubecl/autotune-checks"]
 benchmarks = [
     "cpu-reference",
     "dep:cubek-quant",
@@ -70,6 +69,14 @@ tiled = [
 name = "cubek_matmul"
 path = "src/lib.rs"
 
+[[example]]
+name = "nvfp4_gemv"
+path = "examples/nvfp4_gemv.rs"
+required-features = [
+    "std",
+    "tiled",
+]
+
 [[test]]
 name = "f32_precision"
 path = "tests/f32_precision.rs"
@@ -82,24 +89,21 @@ path = "tests/lib.rs"
 name = "runtime_precision"
 path = "tests/runtime_precision.rs"
 
-[dependencies.bytemuck]
-version = "1.16.1"
-
 [dependencies.cubecl]
-version = "=0.12.0-pre.2"
+version = "=0.12.0-pre.3"
 features = ["stdlib"]
 default-features = false
 
 [dependencies.cubecl-common]
-version = "=0.12.0-pre.2"
+version = "=0.12.0-pre.3"
 default-features = false
 
 [dependencies.cubecl-environment]
-version = "=0.12.0-pre.2"
+version = "=0.12.0-pre.3"
 default-features = false
 
 [dependencies.cubek-microkernel]
-version = "0.4.0-pre.2"
+version = "0.4.0-pre.3"
 features = [
     "matmul",
     "row-store",
@@ -108,17 +112,17 @@ optional = true
 default-features = false
 
 [dependencies.cubek-quant]
-version = "0.4.0-pre.2"
+version = "0.4.0-pre.3"
 features = ["kernels"]
 optional = true
 default-features = false
 
 [dependencies.cubek-std]
-version = "0.4.0-pre.2"
+version = "0.4.0-pre.3"
 default-features = false
 
 [dependencies.cubek-test-utils]
-version = "0.4.0-pre.2"
+version = "0.4.0-pre.3"
 optional = true
 default-features = false
 
@@ -140,18 +144,21 @@ features = [
 ]
 default-features = false
 
+[dev-dependencies.bytemuck]
+version = "1.16.1"
+
 [dev-dependencies.cubecl]
-version = "=0.12.0-pre.2"
+version = "=0.12.0-pre.3"
 features = ["test-runtime"]
 default-features = false
 
 [dev-dependencies.cubek-quant]
-version = "0.4.0-pre.2"
+version = "0.4.0-pre.3"
 features = ["kernels"]
 default-features = false
 
 [dev-dependencies.cubek-test-utils]
-version = "0.4.0-pre.2"
+version = "0.4.0-pre.3"
 default-features = false
 
 [dev-dependencies.num-complex]

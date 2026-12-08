@@ -12,7 +12,7 @@
 [package]
 edition = "2024"
 name = "burn-cubecl-fusion"
-version = "0.23.0-pre.2"
+version = "0.23.0-pre.3"
 authors = ["nathanielsimard <nathaniel.simard.42@gmail.com>"]
 build = false
 autolib = false
@@ -61,12 +61,6 @@ std = [
     "burn-fusion/std",
 ]
 test-util = []
-tracing = [
-    "cubecl/tracing",
-    "burn-std/tracing",
-    "burn-backend/tracing",
-    "burn-fusion/tracing",
-]
 
 [lib]
 name = "burn_cubecl_fusion"
@@ -79,20 +73,20 @@ optional = true
 default-features = false
 
 [dependencies.burn-backend]
-version = "0.23.0-pre.2"
+version = "0.23.0-pre.3"
 features = ["cubecl"]
 default-features = false
 
 [dependencies.burn-fusion]
-version = "0.23.0-pre.2"
+version = "0.23.0-pre.3"
 default-features = false
 
 [dependencies.burn-ir]
-version = "0.23.0-pre.2"
+version = "0.23.0-pre.3"
 default-features = false
 
 [dependencies.burn-std]
-version = "0.23.0-pre.2"
+version = "0.23.0-pre.3"
 features = ["default"]
 default-features = false
 
@@ -101,11 +95,11 @@ version = "0.2"
 default-features = false
 
 [dependencies.cubecl]
-version = "=0.12.0-pre.2"
+version = "=0.12.0-pre.3"
 default-features = false
 
 [dependencies.cubek]
-version = "=0.4.0-pre.2"
+version = "=0.4.0-pre.3"
 features = [
     "matmul",
     "matmul-tiled",
@@ -131,7 +125,7 @@ optional = true
 default-features = false
 
 [dependencies.hashbrown]
-version = "0.16"
+version = "0.17"
 
 [dependencies.serde]
 version = "1.0.229"
@@ -150,7 +144,7 @@ features = [
 ]
 
 [dev-dependencies.cubecl]
-version = "=0.12.0-pre.2"
+version = "=0.12.0-pre.3"
 features = ["test-runtime"]
 default-features = false
 

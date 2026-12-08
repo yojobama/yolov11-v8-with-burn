@@ -12,7 +12,7 @@
 [package]
 edition = "2024"
 name = "burn-backend"
-version = "0.23.0-pre.2"
+version = "0.23.0-pre.3"
 authors = ["nathanielsimard <nathaniel.simard.42@gmail.com>"]
 build = false
 autolib = false
@@ -87,21 +87,17 @@ std = [
     "dep:oneshot",
     "dep:log",
 ]
-tracing = [
-    "burn-std/tracing",
-    "cubecl?/tracing",
-]
 
 [lib]
 name = "burn_backend"
 path = "src/lib.rs"
 
 [dependencies.burn-std]
-version = "0.23.0-pre.2"
+version = "0.23.0-pre.3"
 default-features = false
 
 [dependencies.cubecl]
-version = "=0.12.0-pre.2"
+version = "=0.12.0-pre.3"
 optional = true
 default-features = false
 
@@ -114,7 +110,7 @@ version = "1.1.14"
 default-features = false
 
 [dependencies.hashbrown]
-version = "0.16"
+version = "0.17"
 
 [dependencies.log]
 version = "0.4.34"

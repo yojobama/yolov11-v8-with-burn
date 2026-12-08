@@ -1,11 +1,13 @@
 use super::base::{self, CubeStagedMatmulRoutineBlueprint, CubeStagedPlacement};
+use super::tma::CubeStagedTmaBinding;
 use crate::kernels::{
     CUBE_STRIPS, MatmulBinding, MatmulOutput, MatmulPartitioning, MatmulRoutine,
     MatmulRoutineProblem, MatmulTensors, cube_order_name,
 };
-use cubecl::tile::launch::{DestinationLaunch, Refusal, Vectorization};
+use cubecl::tile::launch::{Decline, DestinationLaunch, Vectorization};
 use cubecl::tile::space::CubeOrder;
-use cubecl::tile::{StageStorage, TileTensorLaunch};
+use cubecl::tile::stage::StagedOperands;
+use cubecl::tile::{Launcher, StageStorage, TileTensorLaunch};
 use cubek_microkernel::matmul::MatmulOperand;
 use cubek_microkernel::matmul::MatmulRowsKind;
 use cubek_microkernel::matmul::cube::{
@@ -85,6 +87,12 @@ impl CubeStagedMatmulRoutine {
     const PACKED_ONE_STEP_BOXES: [((usize, usize), (usize, usize)); 3] =
         [((1, 1), (1, 1)), ((1, 1), (1, 2)), ((1, 1), (1, 4))];
 
+    /// Boxes against a packed input two steps of `M` a plane, one plane high: a group of a few dozen
+    /// rows, as a prompt's routes leave each of many experts, fills one such box where a taller one
+    /// computes mostly the padding of its group.
+    const PACKED_GROUP_BOXES: [((usize, usize), (usize, usize)); 3] =
+        [((2, 2), (1, 2)), ((2, 2), (1, 4)), ((2, 4), (1, 2))];
+
     /// Planes sharing a one-step box along `K`. One plane walking all of `K` stalls on each
     /// stage's fill, and a projection with few columns has too few cubes to hide it; past eight,
     /// a stage of `K` that many planes deep outgrows shared memory.
@@ -100,6 +108,15 @@ impl CubeStagedMatmulRoutine {
         CubeStagedMicrokernelSettings::stored((4, 2, 4), (1, 8), StageRing::DOUBLE),
     ];
 
+    /// The steps of `K` a stage decoding a packed input holds, each a step of the inputs' finest
+    /// reads, which the stage then reads as widely as it holds whole: four, which over byte scales
+    /// is a word of them, NVFP4's 64 of `K` and MXFP4's 128; and two, which on an RTX PRO 6000
+    /// gave MXFP4's boxes with a second stage in flight room in shared memory at 64 of `K`, its
+    /// 27B down projection at 512 rows then running as fast as NVFP4's (672 against 674 µs), where
+    /// one block a stage lost a fifth to the barriers between twice as many stages. Tunables:
+    /// each is raced, the first a caller that measures nothing takes.
+    pub const PACKED_STAGE_STEPS: [usize; 2] = [4, 2];
+
     /// The settings a product of a handful of rows against a packed input races: one step of `M`
     /// and `N` a plane, on one, two or four planes along `N`, split four or eight ways along `K`,
     /// one stage at a time or three in flight. Measured on Qwen3-4B's projections at one to sixteen
@@ -113,7 +130,8 @@ impl CubeStagedMatmulRoutine {
                 for along_k in Self::PACKED_ONE_STEP_PLANES_ALONG_K {
                     settings.push(CubeStagedMatmulRoutineSettings::on_grid(
                         CubeStagedMicrokernelSettings::in_steps(steps, planes, ring)
-                            .split_along_k(along_k),
+                            .split_along_k(along_k)
+                            .stage_steps(Self::PACKED_STAGE_STEPS[0]),
                     ));
                 }
             }
@@ -121,34 +139,64 @@ impl CubeStagedMatmulRoutine {
         settings
     }
 
+    /// The settings a grouped product against a packed input races beside
+    /// [`packed_settings`](Self::packed_settings): the group boxes, one stage at a time. Its cubes in
+    /// the grid's order.
+    pub fn packed_group_settings(&self) -> Vec<CubeStagedMatmulRoutineSettings> {
+        Self::PACKED_GROUP_BOXES
+            .map(|(steps, planes)| {
+                CubeStagedMatmulRoutineSettings::on_grid(
+                    CubeStagedMicrokernelSettings::in_steps(steps, planes, StageRing::SINGLE)
+                        .stage_steps(Self::PACKED_STAGE_STEPS[0]),
+                )
+            })
+            .to_vec()
+    }
+
     /// The settings a product against a packed input races on `hw`: the lead, the boxes several
-    /// steps tall the float routine races, one stage at a time and with a second in flight, then
-    /// the one-step boxes ([`packed_one_step_settings`](Self::packed_one_step_settings)), then, on
-    /// a device without a copy engine, the boxes staged as stored (`STORED`). Planes splitting
-    /// `K` only on a device whose shared memory takes the atomic `f32` add they merge through:
-    /// elsewhere they would only be tried and declined. Its cubes in the grid's order.
+    /// steps tall the float routine races, one stage at a time, with a second in flight, and one
+    /// stage with the next held in registers while it is contracted, each
+    /// at every count of steps of `K` a stage holds ([`PACKED_STAGE_STEPS`](Self::PACKED_STAGE_STEPS)),
+    /// the same boxes one stage at a time with the lhs read where it lies, on a device whose units
+    /// load the 8-bit values they contract themselves, then the one-step boxes ([`packed_one_step_settings`](Self::packed_one_step_settings)), then, on
+    /// a device without a copy engine, the boxes staged as stored (`STORED`). Its cubes in the
+    /// grid's order.
     ///
-    /// None through the `mma` transport: on an L4 its boxes lead `cmma`'s on Qwen3-4B's down
-    /// projection by a few percent, and lose a third once the projection's residual add is fused
-    /// into its store, which its fragments drain into cell by cell; the race sees only the
-    /// product.
+    /// The instruction is the tile layer's, `cmma` for a sum written out: on an L4 the `mma`
+    /// transport's boxes lead `cmma`'s on Qwen3-4B's down projection by a few percent, and lose a
+    /// third once the projection's residual add is fused into its store, which its fragments
+    /// drain into cell by cell.
+    ///
+    /// A step of `K` is planned on the inputs' finest reads, one scale block where scales are
+    /// bytes ([`CubeStagedMicrokernel::planned`](cubek_microkernel::matmul::cube::CubeStagedMicrokernel::planned)).
     pub fn packed_settings(&self, hw: &Hardware) -> Vec<CubeStagedMatmulRoutineSettings> {
-        let boxed = [StageRing::SINGLE, StageRing::DOUBLE]
-            .into_iter()
-            .flat_map(|ring| {
-                Self::PACKED_BOXES.map(|(steps, planes)| {
-                    CubeStagedMicrokernelSettings::in_steps(steps, planes, ring)
-                })
-            });
+        let boxed = [
+            StageRing::SINGLE,
+            StageRing::DOUBLE,
+            StageRing::SINGLE_THROUGH_REGISTERS,
+        ]
+        .into_iter()
+        .flat_map(|ring| {
+            Self::PACKED_BOXES
+                .map(|(steps, planes)| CubeStagedMicrokernelSettings::in_steps(steps, planes, ring))
+        })
+        .flat_map(|settings| Self::PACKED_STAGE_STEPS.map(|steps| settings.stage_steps(steps)));
         let one_step = self
             .packed_one_step_settings()
             .into_iter()
             .map(|settings| settings.microkernel);
         let stored = Self::STORED.into_iter().filter(|_| !hw.unit_async_copy());
+        let lhs_in_place = Self::PACKED_BOXES
+            .map(|(steps, planes)| {
+                CubeStagedMicrokernelSettings::in_steps(steps, planes, StageRing::SINGLE)
+                    .staging(StagedOperands::Rhs)
+            })
+            .into_iter()
+            .flat_map(|settings| Self::PACKED_STAGE_STEPS.map(|steps| settings.stage_steps(steps)))
+            .filter(|_| hw.contracts_fp8_in_registers());
         let mut settings = vec![CubeStagedMicrokernelSettings::PACKED];
-        for candidate in boxed.chain(one_step).chain(stored) {
-            let merges = candidate.planes_along_k.get() > 1;
-            if (!merges || hw.shared_f32_atomic_add()) && !settings.contains(&candidate) {
+        for candidate in boxed.chain(lhs_in_place).chain(one_step).chain(stored) {
+            if !settings.contains(&candidate) {
                 settings.push(candidate);
             }
         }
@@ -156,16 +204,6 @@ impl CubeStagedMatmulRoutine {
             .into_iter()
             .map(CubeStagedMatmulRoutineSettings::on_grid)
             .collect()
-    }
-
-    /// The cube order a box's cubes walk in: in strips along `m` for the tile DSL's multi-row box
-    /// ([`MULTI_ROW`](CubeStagedMicrokernelSettings::MULTI_ROW)), in the grid's order otherwise.
-    pub(crate) fn cube_order_of(microkernel: &CubeStagedMicrokernelSettings) -> CubeOrder {
-        let [along_m, _] = CUBE_STRIPS;
-        match microkernel.same_box(&CubeStagedMicrokernelSettings::MULTI_ROW) {
-            true => along_m,
-            false => CubeOrder::RowMajor,
-        }
     }
 }
 
@@ -187,20 +225,20 @@ impl Routine for CubeStagedMatmulRoutine {
     type Blueprint = CubeStagedMatmulRoutineBlueprint;
     type Partitioning = MatmulPartitioning;
 
-    /// Its microkernel's settings ([`CubeStagedMicrokernel::settings`]), its cubes in the order
-    /// their box walks (`cube_order_of`). Then its own knob around the
+    /// Its microkernel's settings ([`CubeStagedMicrokernel::settings`]), its cubes in the grid's
+    /// order. Then its own knob around the
     /// boxes it suits: the default, the default's grid on two by two planes with its stage's rows
     /// in order, and the planes splitting `K`, in strips.
-    fn settings(&self, hw: &Hardware) -> Vec<Self::Settings> {
+    fn settings(hw: &Hardware) -> Vec<Self::Settings> {
         let [along_m, _] = CUBE_STRIPS;
         let on_grid = CubeStagedMicrokernel::settings(hw)
             .into_iter()
             .map(|microkernel| Self::Settings {
                 microkernel,
-                cube_order: Self::cube_order_of(&microkernel),
+                cube_order: CubeOrder::RowMajor,
             });
         let rows_in_order_on_2x2 = CubeStagedMicrokernelSettings {
-            stage_layout: Some(StageLayout::Blocks),
+            stage_layout: StageLayout::Blocks,
             ..CubeStagedMicrokernelSettings::boxed(
                 PlaneFragmentMicrokernelSettings::DEFAULT,
                 MatmulPlaneLayout::new(2, 2),
@@ -225,7 +263,6 @@ impl Routine for CubeStagedMatmulRoutine {
     }
 
     fn vectorize(
-        &self,
         microkernel: &CubeStagedMicrokernel,
         partitioning: &MatmulPartitioning,
         vectorization: &mut Vectorization<MatmulOperand>,
@@ -234,7 +271,6 @@ impl Routine for CubeStagedMatmulRoutine {
     }
 
     fn estimate(
-        &self,
         problem: &MatmulRoutineProblem,
         blueprint: &CubeStagedMatmulRoutineBlueprint,
         grid: &Grid,
@@ -247,18 +283,26 @@ impl Routine for CubeStagedMatmulRoutine {
     /// problem's space or, against packed inputs, its block-split space, its stages filled by its
     /// units and its fragments stored by its planes (`CubeStagedPlacement`).
     fn prepare(
-        &self,
         hw: &Hardware,
         problem: &MatmulRoutineProblem,
         settings: &Self::Settings,
-    ) -> Result<(Self::Blueprint, Grid), Refusal> {
-        CubeStagedPlacement::new(
+    ) -> Result<(Self::Blueprint, Grid), Decline> {
+        // The problem its microkernel plans on, every packed input read as it reads it.
+        let (read, picked) = CubeStagedPlacement::planned(
             hw,
             problem,
+            &settings.microkernel,
+            CubeStagedFill::BY_UNITS,
+            CubeStagedStore::Fragments,
+        )?;
+        CubeStagedPlacement::new(
+            hw,
+            &read,
             &settings.microkernel,
             settings.cube_order,
             CubeStagedFill::BY_UNITS,
             CubeStagedStore::Fragments,
+            picked,
         )?
         .prepare(hw)
     }
@@ -268,13 +312,25 @@ impl MatmulRoutine<CubeStagedMicrokernel, StageStorage> for CubeStagedMatmulRout
     /// A cube owns a box of the rows.
     const ROWS_KIND: MatmulRowsKind = MatmulRowsKind::Tiled;
 
+    type Extras = CubeStagedTmaBinding;
+
+    fn bind_extras<Out: MatmulOutput>(
+        &self,
+        tensors: &MatmulTensors<Out>,
+        launcher: &Launcher,
+        blueprint: &CubeStagedMatmulRoutineBlueprint,
+    ) -> Result<CubeStagedTmaBinding, Decline> {
+        base::bind_extras(tensors, launcher, blueprint)
+    }
+
     fn dispatch<O: DestinationLaunch, Out: MatmulOutput>(
         &self,
         tensors: &MatmulTensors<Out>,
         binding: MatmulBinding<O::Operand, TileTensorLaunch, TileTensorLaunch>,
+        tma: CubeStagedTmaBinding,
         blueprint: CubeStagedMatmulRoutineBlueprint,
         grid: Grid,
     ) {
-        base::dispatch::<O, Out>(tensors, binding, blueprint, grid);
+        base::dispatch::<O, Out>(tensors, binding, tma, blueprint, grid)
     }
 }

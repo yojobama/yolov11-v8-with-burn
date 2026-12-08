@@ -12,7 +12,7 @@
 [package]
 edition = "2024"
 name = "burn-store"
-version = "0.23.0-pre.2"
+version = "0.23.0-pre.3"
 authors = ["Dilshod Tadjibaev (@antimora)"]
 build = false
 autolib = false
@@ -127,11 +127,11 @@ path = "benches/zero_copy_loading.rs"
 harness = false
 
 [dependencies.burn-core]
-version = "0.23.0-pre.2"
+version = "0.23.0-pre.3"
 default-features = false
 
 [dependencies.burn-pack]
-version = "0.23.0-pre.2"
+version = "0.23.0-pre.3"
 default-features = false
 
 [dependencies.byteorder]
@@ -157,7 +157,7 @@ features = [
 default-features = false
 
 [dependencies.hashbrown]
-version = "0.16"
+version = "0.17"
 features = ["serde"]
 
 [dependencies.memmap2]
@@ -165,7 +165,7 @@ version = "0.9"
 optional = true
 
 [dependencies.pytorch-reader]
-version = "0.23.0-pre.2"
+version = "0.23.0-pre.3"
 optional = true
 
 [dependencies.regex]
@@ -187,12 +187,12 @@ version = "1.1.1"
 default-features = false
 
 [dev-dependencies.burn-core]
-version = "0.23.0-pre.2"
+version = "0.23.0-pre.3"
 features = ["flex"]
 default-features = false
 
 [dev-dependencies.burn-nn]
-version = "0.23.0-pre.2"
+version = "0.23.0-pre.3"
 default-features = false
 
 [dev-dependencies.divan]

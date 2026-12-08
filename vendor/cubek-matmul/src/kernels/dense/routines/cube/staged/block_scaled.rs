@@ -3,8 +3,11 @@
 //! For a prompt's rows, filled by the TMA engine through the tile DSL's transport: four by eight
 //! steps on four by two planes, the box a long rhs fills the device with; two by eight, the one a
 //! narrower rhs at a prompt's chunk of rows leaves fewer cores idle with; two by four on two by
-//! two planes, the small box the narrowest projections take; each two stages in flight, its planes
-//! storing their fragments ([`CubeStagedTmaMatmulRoutine`](crate::kernels::CubeStagedTmaMatmulRoutine)).
+//! two planes, the small box the narrowest projections take; each two stages in flight. Then four
+//! by four steps on two by four planes and two by eight on four by two, three stages in flight,
+//! the `128 × 128` boxes that win every Devstral Small 2 projection but its qkv at 512 and 2048
+//! rows once the scales reach the instruction a word at a time; its planes store their fragments
+//! ([`CubeStagedTmaMatmulRoutine`](crate::kernels::CubeStagedTmaMatmulRoutine)).
 //! Then four by four on two by four planes, and two by four on four by two or two by four planes,
 //! three stages in flight and the box stored by the TMA engine in one bulk copy, which a
 //! contraction of a few thousand finishes sooner with
@@ -38,12 +41,12 @@ use crate::kernels::{
 use core::num::NonZeroUsize;
 use cubecl::ir::{ElemType, FloatKind};
 use cubecl::quant::scheme::{QuantScheme, QuantStore, QuantValue, ScaleDtype};
-use cubecl::tile::{BlockScaledOperands, Space};
+use cubecl::tile::{BaseRegion, BlockScaledOperands, Space};
 use cubek_microkernel::matmul::cube::{CubeStagedMicrokernelSettings, MatmulPlaneLayout};
-use cubek_microkernel::matmul::plane::{PlaneFragmentMicrokernelSettings, PlaneFragmentTransport};
-use cubek_microkernel::matmul::{MatmulOperand, MatmulOperands, MatmulStep};
+use cubek_microkernel::matmul::plane::PlaneFragmentMicrokernelSettings;
+use cubek_microkernel::matmul::{MatmulOperand, MatmulOperands};
 use cubek_std::layout::stored::{Operand, Packing};
-use cubek_std::matmul_axes::{K, M, N};
+use cubek_std::matmul_dimensions::{K, M, N};
 use cubek_std::microkernel::StageRing;
 use cubek_std::routine::{Grid, Routine};
 use cubek_std::{Hardware, UNIT_REGISTERS, block_scaled_for, block_scaled_mma};
@@ -69,8 +72,7 @@ pub(crate) const QUAD: StageRing = StageRing {
 /// Registers the compiler adds around a plane's lower bound
 /// ([`registers_per_unit`](cubek_microkernel::matmul::plane::PlaneFragmentMicrokernel::registers_per_unit)):
 /// addressing, loop state and the scale registers. A margin rather than a derivation, since the
-/// compiler decides it: the four by eight box's bound of 160 compiled to 182 to 246 on
-/// `sm_120`.
+/// compiler decides it: the four by eight box's bound of 160 compiled to 182 to 246 on `sm_120`.
 const ADDRESSING_REGISTERS: u32 = 64;
 
 /// The settings of `shapes` `routine` races against a block-scaled product read as stored on `hw`,
@@ -84,7 +86,6 @@ const ADDRESSING_REGISTERS: u32 = 64;
 /// block-scaled instruction has no step, and lists none.
 pub(crate) fn block_scaled_settings<R>(
     hw: &Hardware,
-    routine: R,
     shapes: &[StagedShape],
     settings: impl Fn(CubeStagedMicrokernelSettings) -> R::Settings,
 ) -> Vec<R::Settings>
@@ -96,20 +97,19 @@ where
     for inputs in block_scaled_mma(hw)
         .filter_map(|instruction| CubeStagedMatmulRoutine::block_scaled_inputs(&instruction.form))
     {
-        let Some(step) = CubeStagedMatmulRoutine::block_scaled_step(hw, &inputs) else {
+        let Some(region) = CubeStagedMatmulRoutine::block_scaled_step(hw, &inputs) else {
             continue;
         };
         for shape in shapes {
-            let microkernel = in_steps(&step, *shape);
+            let microkernel = in_steps(&region, *shape);
             let setting = settings(microkernel);
             // The product a setting is fitted on states none of the buffers the engines read, so
             // where its own engine refuses it, its box is fitted as the units fill it.
             let by_units = CubeStagedMatmulRoutineSettings::on_grid(microkernel);
             if !listed.contains(&setting)
-                && fits(&step, &inputs, &microkernel, |problem| {
-                    routine
-                        .prepare(hw, problem, &setting)
-                        .or_else(|_| CubeStagedMatmulRoutine.prepare(hw, problem, &by_units))
+                && fits(&region, &inputs, &microkernel, |problem| {
+                    R::prepare(hw, problem, &setting)
+                        .or_else(|_| CubeStagedMatmulRoutine::prepare(hw, problem, &by_units))
                         .ok()
                 })
             {
@@ -121,7 +121,7 @@ where
 }
 
 impl CubeStagedMatmulRoutine {
-    /// The step of a product of `inputs` on `hw` read as stored ([`MatmulStep`]): the least box
+    /// The region of a product of `inputs` on `hw` read as stored ([`BaseRegion`]): the least box
     /// every load of both inputs fills whole — a row of the TMA engine's box, a word of scales —
     /// under the device's largest block-scaled instruction over them. `None` on a device that
     /// offers none. An input in rows and one in [tile order](cubek_std::layout::tile_order) step
@@ -129,7 +129,7 @@ impl CubeStagedMatmulRoutine {
     pub fn block_scaled_step(
         hw: &Hardware,
         inputs: &MatmulOperands<Option<Packing>>,
-    ) -> Option<MatmulStep> {
+    ) -> Option<BaseRegion> {
         let (lhs, rhs) = (inputs.lhs?, inputs.rhs?);
         let instruction = block_scaled_for(
             hw,
@@ -149,9 +149,8 @@ impl CubeStagedMatmulRoutine {
             (K, instruction.shape.k as usize),
         ]);
         Some(
-            MatmulStep::new(hw, operands, elements)
-                .filled_by_tma(&operands.rhs, elements.rhs)
-                .under(shape),
+            BaseRegion::new(&operands.vector_region(hw, &elements), shape)
+                .divided_by(operands.rhs.tma_row(elements.rhs)),
         )
     }
 
@@ -187,7 +186,7 @@ impl CubeStagedMatmulRoutine {
         };
         let packing = |input: MatmulOperand, scheme: QuantScheme| {
             Some(Packing {
-                operand: Operand::of_scheme(&scheme, K, input.axes())?,
+                operand: Operand::of_scheme(&scheme, K, input.dimensions())?,
                 scheme,
             })
         };
@@ -218,9 +217,10 @@ fn block_scaled_problem(
 
 /// A setting of `shape`, its planes reaching their stages through the tile DSL's transport, which
 /// reads the rows a box lands swizzled.
-fn in_steps(step: &MatmulStep, shape: StagedShape) -> CubeStagedMicrokernelSettings {
-    let calls = |count: usize, axis| {
-        NonZeroUsize::new(count * step.calls(axis)).expect("a step is at least one call")
+fn in_steps(region: &BaseRegion, shape: StagedShape) -> CubeStagedMicrokernelSettings {
+    let calls = |count: usize, dimension| {
+        NonZeroUsize::new(count * region.instructions(dimension))
+            .expect("a step is at least one call")
     };
     let (rows, columns, depth) = shape.steps;
     CubeStagedMicrokernelSettings {
@@ -228,7 +228,6 @@ fn in_steps(step: &MatmulStep, shape: StagedShape) -> CubeStagedMicrokernelSetti
             along_m: calls(rows, M),
             along_n: calls(columns, N),
             depth: calls(depth, K),
-            transport: PlaneFragmentTransport::Mma,
             ..PlaneFragmentMicrokernelSettings::DEFAULT
         },
         planes: MatmulPlaneLayout::new(shape.planes.0, shape.planes.1),
@@ -241,20 +240,20 @@ fn in_steps(step: &MatmulStep, shape: StagedShape) -> CubeStagedMicrokernelSetti
 /// Whether `microkernel`'s settings, prepared by `prepare`, prepare a product of their own box,
 /// two stages deep, and a unit's share of their planes fits its registers.
 fn fits(
-    step: &MatmulStep,
+    region: &BaseRegion,
     inputs: &MatmulOperands<Option<Packing>>,
     microkernel: &CubeStagedMicrokernelSettings,
     prepare: impl FnOnce(&MatmulRoutineProblem) -> Option<(CubeStagedMatmulRoutineBlueprint, Grid)>,
 ) -> bool {
     let (plane, planes) = (&microkernel.plane, &microkernel.planes);
-    let extent = |axis, fragments: NonZeroUsize, count: NonZeroUsize| {
-        fragments.get() / step.calls(axis) * step.along(axis) * count.get()
+    let extent = |dimension, fragments: NonZeroUsize, count: NonZeroUsize| {
+        fragments.get() * region.instruction().along(dimension) * count.get()
     };
     let problem = block_scaled_problem(
         inputs,
         extent(M, plane.along_m, planes.along_m),
         extent(N, plane.along_n, planes.along_n),
-        2 * plane.depth.get() / step.calls(K) * step.along(K),
+        2 * plane.depth.get() * region.instruction().along(K),
     );
     let Some((blueprint, grid)) = prepare(&problem) else {
         return false;

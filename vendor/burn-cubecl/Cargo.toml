@@ -12,7 +12,7 @@
 [package]
 edition = "2024"
 name = "burn-cubecl"
-version = "0.23.0-pre.2"
+version = "0.23.0-pre.3"
 authors = ["nathanielsimard <nathaniel.simard.42@gmail.com>"]
 build = false
 autolib = false
@@ -43,8 +43,9 @@ rustdoc-args = [
 autotune = ["burn-cubecl-fusion?/autotune"]
 autotune-checks = [
     "autotune",
+    "dep:bytemuck",
+    "dep:half",
     "cubecl/autotune-checks",
-    "cubek/autotune-checks",
     "burn-cubecl-fusion?/autotune-checks",
 ]
 cpu = [
@@ -84,7 +85,10 @@ metal = [
     "cubecl/metal",
     "burn-backend/cubecl-metal",
 ]
-persistence = ["cubecl/persistence"]
+persistence = [
+    "cubecl/persistence",
+    "burn-std/persistence",
+]
 std = [
     "cubecl/std",
     "burn-backend/std",
@@ -92,14 +96,6 @@ std = [
     "burn-cubecl-fusion?/std",
 ]
 template = []
-tracing = [
-    "dep:tracing",
-    "cubecl/tracing",
-    "burn-std/tracing",
-    "burn-backend/tracing",
-    "burn-fusion?/tracing",
-    "burn-cubecl-fusion?/tracing",
-]
 vulkan = [
     "wgpu",
     "cubecl/vulkan",
@@ -124,6 +120,14 @@ wgpu-msl = [
 name = "burn_cubecl"
 path = "src/lib.rs"
 
+[[example]]
+name = "matmul_tune_probe"
+path = "examples/matmul_tune_probe.rs"
+
+[[example]]
+name = "swiglu_tune_probe"
+path = "examples/swiglu_tune_probe.rs"
+
 [dependencies.branches]
 version = "0.4.6"
 features = ["std"]
@@ -131,7 +135,7 @@ optional = true
 default-features = false
 
 [dependencies.burn-backend]
-version = "0.23.0-pre.2"
+version = "0.23.0-pre.3"
 features = [
     "cubecl",
     "cubecl-device",
@@ -139,30 +143,38 @@ features = [
 default-features = false
 
 [dependencies.burn-cubecl-fusion]
-version = "0.23.0-pre.2"
+version = "0.23.0-pre.3"
 optional = true
 default-features = false
 
 [dependencies.burn-fusion]
-version = "0.23.0-pre.2"
+version = "0.23.0-pre.3"
 optional = true
 default-features = false
 
 [dependencies.burn-ir]
-version = "0.23.0-pre.2"
+version = "0.23.0-pre.3"
 default-features = false
 
 [dependencies.burn-std]
-version = "0.23.0-pre.2"
+version = "0.23.0-pre.3"
 default-features = false
 
+[dependencies.bytemuck]
+version = "1.25.2"
+optional = true
+
 [dependencies.cubecl]
-version = "=0.12.0-pre.2"
+version = "=0.12.0-pre.3"
 features = ["stdlib"]
 default-features = false
 
+[dependencies.cubecl-common]
+version = "=0.12.0-pre.3"
+default-features = false
+
 [dependencies.cubek]
-version = "=0.4.0-pre.2"
+version = "=0.4.0-pre.3"
 features = [
     "attention",
     "attention-tiled",
@@ -176,7 +188,9 @@ features = [
     "reduce",
     "random",
     "quantization",
+    "rms-norm",
     "stdlib",
+    "swiglu",
 ]
 default-features = false
 
@@ -187,6 +201,17 @@ default-features = false
 [dependencies.futures-lite]
 version = "2.6.1"
 features = ["std"]
+default-features = false
+
+[dependencies.half]
+version = "2.7.1"
+features = [
+    "alloc",
+    "num-traits",
+    "serde",
+    "bytemuck",
+]
+optional = true
 default-features = false
 
 [dependencies.log]
@@ -205,14 +230,13 @@ default-features = false
 version = "0.5.1"
 features = ["struct_context"]
 
-[dependencies.tracing]
-version = "0.1.44"
-features = ["attributes"]
-optional = true
+[dev-dependencies.burn-fusion]
+version = "0.23.0-pre.3"
+features = ["test-util"]
 default-features = false
 
 [dev-dependencies.cubecl]
-version = "=0.12.0-pre.2"
+version = "=0.12.0-pre.3"
 features = ["test-runtime"]
 default-features = false
 

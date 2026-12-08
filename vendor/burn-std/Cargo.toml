@@ -12,7 +12,7 @@
 [package]
 edition = "2024"
 name = "burn-std"
-version = "0.23.0-pre.2"
+version = "0.23.0-pre.3"
 authors = ["Dilshod Tadjibaev (@antimora)"]
 build = false
 autolib = false
@@ -47,15 +47,15 @@ network = [
     "dep:reqwest",
     "dep:tokio",
 ]
+persistence = [
+    "std",
+    "cubecl-environment/persistence",
+]
 std = [
     "cubecl-common/std",
     "cubecl-environment/std",
     "num-traits/std",
     "rand/std",
-]
-tracing = [
-    "cubecl-common/tracing",
-    "cubecl-environment/tracing",
 ]
 
 [lib]
@@ -79,7 +79,7 @@ version = "1.12.1"
 default-features = false
 
 [dependencies.cubecl-common]
-version = "=0.12.0-pre.2"
+version = "=0.12.0-pre.3"
 features = [
     "serde",
     "shared-bytes",
@@ -88,12 +88,12 @@ features = [
 default-features = false
 
 [dependencies.cubecl-environment]
-version = "=0.12.0-pre.2"
+version = "=0.12.0-pre.3"
 features = ["shared-bytes"]
 default-features = false
 
 [dependencies.cubecl-zspace]
-version = "=0.12.0-pre.2"
+version = "=0.12.0-pre.3"
 default-features = false
 
 [dependencies.data-encoding]
@@ -116,7 +116,7 @@ features = [
 default-features = false
 
 [dependencies.hashbrown]
-version = "0.16"
+version = "0.17"
 
 [dependencies.indicatif]
 version = "0.18.6"

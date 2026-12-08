@@ -12,7 +12,7 @@
 [package]
 edition = "2024"
 name = "burn-flex"
-version = "0.23.0-pre.2"
+version = "0.23.0-pre.3"
 authors = ["Dilshod Tadjibaev (@antimora)"]
 build = false
 autolib = false
@@ -82,11 +82,6 @@ std = [
     "half/std",
     "num-traits/std",
 ]
-tracing = [
-    "burn-std/tracing",
-    "burn-backend/tracing",
-    "burn-ir/tracing",
-]
 x86-v4 = ["gemm/x86-v4"]
 
 [lib]
@@ -99,15 +94,15 @@ optional = true
 default-features = false
 
 [dependencies.burn-backend]
-version = "0.23.0-pre.2"
+version = "0.23.0-pre.3"
 default-features = false
 
 [dependencies.burn-ir]
-version = "0.23.0-pre.2"
+version = "0.23.0-pre.3"
 default-features = false
 
 [dependencies.burn-std]
-version = "0.23.0-pre.2"
+version = "0.23.0-pre.3"
 default-features = false
 
 [dependencies.bytemuck]
@@ -131,7 +126,7 @@ default-features = false
 version = "0.2.16"
 
 [dependencies.macerator]
-version = "0.5.2"
+version = "0.6.0"
 optional = true
 
 [dependencies.num-traits]

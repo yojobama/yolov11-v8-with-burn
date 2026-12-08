@@ -12,7 +12,7 @@
 [package]
 edition = "2024"
 name = "burn-tensor"
-version = "0.23.0-pre.2"
+version = "0.23.0-pre.3"
 authors = ["nathanielsimard <nathaniel.simard.42@gmail.com>"]
 build = false
 autolib = false
@@ -102,7 +102,11 @@ metal = [
     "cubecl-metal",
     "cubecl",
 ]
-persistence = ["burn-dispatch/persistence"]
+persistence = [
+    "std",
+    "burn-dispatch/persistence",
+    "burn-std/persistence",
+]
 rayon = ["burn-dispatch/rayon"]
 remote = [
     "std",
@@ -131,11 +135,6 @@ std = [
     "colored",
 ]
 template = ["burn-dispatch/template"]
-tracing = [
-    "burn-std/tracing",
-    "burn-backend/tracing",
-    "burn-dispatch/tracing",
-]
 vulkan = [
     "wgpu",
     "burn-dispatch/vulkan",
@@ -197,28 +196,28 @@ optional = true
 default-features = false
 
 [dependencies.burn-backend]
-version = "0.23.0-pre.2"
+version = "0.23.0-pre.3"
 default-features = false
 
 [dependencies.burn-capture]
-version = "0.23.0-pre.2"
+version = "0.23.0-pre.3"
 optional = true
 default-features = false
 
 [dependencies.burn-derive]
-version = "0.23.0-pre.2"
+version = "0.23.0-pre.3"
 default-features = false
 
 [dependencies.burn-dispatch]
-version = "0.23.0-pre.2"
+version = "0.23.0-pre.3"
 default-features = false
 
 [dependencies.burn-einsum]
-version = "0.23.0-pre.2"
+version = "0.23.0-pre.3"
 default-features = false
 
 [dependencies.burn-std]
-version = "0.23.0-pre.2"
+version = "0.23.0-pre.3"
 default-features = false
 
 [dependencies.colored]
@@ -243,7 +242,7 @@ features = [
 default-features = false
 
 [dev-dependencies.burn-dispatch]
-version = "0.23.0-pre.2"
+version = "0.23.0-pre.3"
 features = ["flex"]
 default-features = false
 

@@ -11,8 +11,9 @@
 
 [package]
 edition = "2024"
+rust-version = "1.95"
 name = "cubecl-ir"
-version = "0.12.0-pre.2"
+version = "0.12.0-pre.3"
 authors = [
     "nathanielsimard <nathaniel.simard.42@gmail.com>",
     "louisfd <louisfd94@gmail.com",
@@ -41,7 +42,6 @@ serde = [
     "cubecl-common/serde",
 ]
 spirv = ["dep:pliron-spirv"]
-tracing = ["cubecl-common/tracing"]
 
 [lib]
 name = "cubecl_ir"
@@ -51,7 +51,7 @@ path = "src/lib.rs"
 version = "3"
 
 [dependencies.cubecl-common]
-version = "0.12.0-pre.2"
+version = "0.12.0-pre.3"
 features = [
     "fp8",
     "hash",
@@ -59,11 +59,11 @@ features = [
 default-features = false
 
 [dependencies.cubecl-environment]
-version = "0.12.0-pre.2"
+version = "0.12.0-pre.3"
 default-features = false
 
 [dependencies.cubecl-macros-internal]
-version = "0.12.0-pre.2"
+version = "0.12.0-pre.3"
 default-features = true
 
 [dependencies.derive-new]

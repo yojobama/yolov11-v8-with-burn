@@ -7,4 +7,4 @@ rust-version.workspace = true
 
 [dependencies]
 burn = { workspace = true, features = ["extension"] }
-burn-cubecl = { version = "=0.23.0-pre.2", default-features = false }
+burn-cubecl = { version = "=0.23.0-pre.3", default-features = false }

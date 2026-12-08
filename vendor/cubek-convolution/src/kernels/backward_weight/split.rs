@@ -183,8 +183,8 @@ fn coordinates_fit<const N: usize>(
     }
     let mut rows = input.shape()[0] as u128;
     (0..N).all(|axis| {
-        let extent = cubecl::tune::anchor(input.shape()[axis + 1], None, None, None) as u128;
-        let output = cubecl::tune::anchor(out_grad.shape()[axis + 1], None, None, None) as u128;
+        let extent = cubecl::tune::Anchor::default().round(input.shape()[axis + 1]) as u128;
+        let output = cubecl::tune::Anchor::default().round(out_grad.shape()[axis + 1]) as u128;
         let kernel = weight_grad.shape[axis + 1] as u128;
         let stride = args.stride[axis] as u128;
         let dilation = args.dilation[axis] as u128;
@@ -566,7 +566,7 @@ fn finish<Out: Float>(
     }
     let (row, channel) = channels.div_mod(index);
     let (out_channel, tap) = taps.div_mod(row);
-    let column = if comptime!(spatial_last) {
+    let column = if spatial_last {
         channel * (partials.shape(2) / padded_channels) + tap
     } else {
         tap * padded_channels + channel

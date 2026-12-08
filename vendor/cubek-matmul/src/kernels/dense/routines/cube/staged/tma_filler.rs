@@ -1,20 +1,21 @@
 use super::base::{self, CubeStagedMatmulRoutineBlueprint, CubeStagedPlacement};
+use super::tma::CubeStagedTmaBinding;
 use crate::kernels::{
     MatmulBinding, MatmulOutput, MatmulPartitioning, MatmulRoutine, MatmulRoutineProblem,
     MatmulTensors, cube_order_name,
 };
 use core::num::NonZeroUsize;
-use cubecl::tile::launch::{DestinationLaunch, Refusal, Vectorization};
+use cubecl::tile::launch::{Decline, DestinationLaunch, Vectorization};
 use cubecl::tile::space::CubeOrder;
-use cubecl::tile::{StageStorage, TileTensorLaunch};
+use cubecl::tile::{Launcher, StageStorage, TileTensorLaunch};
 use cubek_microkernel::matmul::MatmulOperand;
 use cubek_microkernel::matmul::MatmulRowsKind;
 use cubek_microkernel::matmul::cube::{
     CubeStagedDelivery, CubeStagedFill, CubeStagedMicrokernel, CubeStagedMicrokernelSettings,
     CubeStagedStore, MatmulPlaneLayout,
 };
+use cubek_microkernel::matmul::plane::PlaneFragmentMicrokernelSettings;
 use cubek_microkernel::matmul::plane::PlaneFragmentRowsAlong;
-use cubek_microkernel::matmul::plane::{PlaneFragmentMicrokernelSettings, PlaneFragmentTransport};
 use cubek_std::Hardware;
 use cubek_std::microkernel::KernelEstimate;
 use cubek_std::microkernel::StageRing;
@@ -26,10 +27,10 @@ use cubek_std::routine::{Grid, Routine};
 /// rest walk them contracting, then each stores its own fragments. The two meet only on each
 /// slot's barriers.
 ///
-/// Refused where the TMA engine cannot land the stages, as the TMA routine is, and where planes
+/// Declined where the TMA engine cannot land the stages, as the TMA routine is, and where planes
 /// cannot be set aside: one stage in flight, a fragment that can bounce through a scratch, or
 /// planes splitting `K`
-/// ([`CubeStagedFillingRefusal`](cubek_microkernel::matmul::cube::CubeStagedFillingRefusal)).
+/// ([`CubeStagedFillingDecline`](cubek_microkernel::matmul::cube::CubeStagedFillingDecline)).
 #[derive(Debug, Clone, Copy, Default, PartialEq, Eq)]
 pub struct CubeStagedTmaFillerMatmulRoutine;
 
@@ -109,7 +110,7 @@ impl Routine for CubeStagedTmaFillerMatmulRoutine {
     /// projections of Qwen3-8B want: its output projection takes 73.7 µs against the deep box's
     /// 86.0, its down projection 184.3 against 227.3. One plane filling. None without a bulk
     /// tensor copy.
-    fn settings(&self, hw: &Hardware) -> Vec<Self::Settings> {
+    fn settings(hw: &Hardware) -> Vec<Self::Settings> {
         if !hw.bulk_tensor_copy() {
             return Vec::new();
         }
@@ -124,9 +125,7 @@ impl Routine for CubeStagedTmaFillerMatmulRoutine {
             ((4, 4, 4), (2, 4), StageRing::TRIPLE),
         ]
         .map(|(grid, planes, ring)| Self::Settings {
-            microkernel: boxed(grid, planes)
-                .ringed(ring)
-                .through(PlaneFragmentTransport::Mma),
+            microkernel: boxed(grid, planes).ringed(ring),
             filling_planes: NonZeroUsize::MIN,
             cube_order: CubeOrder::RowMajor,
         })
@@ -134,7 +133,6 @@ impl Routine for CubeStagedTmaFillerMatmulRoutine {
     }
 
     fn vectorize(
-        &self,
         microkernel: &CubeStagedMicrokernel,
         partitioning: &MatmulPartitioning,
         vectorization: &mut Vectorization<MatmulOperand>,
@@ -143,7 +141,6 @@ impl Routine for CubeStagedTmaFillerMatmulRoutine {
     }
 
     fn estimate(
-        &self,
         problem: &MatmulRoutineProblem,
         blueprint: &CubeStagedMatmulRoutineBlueprint,
         grid: &Grid,
@@ -155,22 +152,30 @@ impl Routine for CubeStagedTmaFillerMatmulRoutine {
     /// As [`CubeStagedTmaMatmulRoutine`](crate::kernels::CubeStagedTmaMatmulRoutine)'s, its planes
     /// set aside where resolving admits them, launched beside the rest.
     fn prepare(
-        &self,
         hw: &Hardware,
         problem: &MatmulRoutineProblem,
         settings: &Self::Settings,
-    ) -> Result<(Self::Blueprint, Grid), Refusal> {
+    ) -> Result<(Self::Blueprint, Grid), Decline> {
         let fill = CubeStagedFill {
             delivery: CubeStagedDelivery::Tma,
             filling_planes: settings.filling_planes.get(),
         };
-        let placement = CubeStagedPlacement::new(
+        // The problem its microkernel plans on, every packed input read as it reads it.
+        let (read, picked) = CubeStagedPlacement::planned(
             hw,
             problem,
+            &settings.microkernel,
+            fill,
+            CubeStagedStore::Fragments,
+        )?;
+        let placement = CubeStagedPlacement::new(
+            hw,
+            &read,
             &settings.microkernel,
             settings.cube_order,
             fill,
             CubeStagedStore::Fragments,
+            picked,
         )?;
         placement.check_tma_fill(hw)?;
         placement.prepare(hw)
@@ -181,13 +186,25 @@ impl MatmulRoutine<CubeStagedMicrokernel, StageStorage> for CubeStagedTmaFillerM
     /// A cube owns a box of the rows.
     const ROWS_KIND: MatmulRowsKind = MatmulRowsKind::Tiled;
 
+    type Extras = CubeStagedTmaBinding;
+
+    fn bind_extras<Out: MatmulOutput>(
+        &self,
+        tensors: &MatmulTensors<Out>,
+        launcher: &Launcher,
+        blueprint: &CubeStagedMatmulRoutineBlueprint,
+    ) -> Result<CubeStagedTmaBinding, Decline> {
+        base::bind_extras(tensors, launcher, blueprint)
+    }
+
     fn dispatch<O: DestinationLaunch, Out: MatmulOutput>(
         &self,
         tensors: &MatmulTensors<Out>,
         binding: MatmulBinding<O::Operand, TileTensorLaunch, TileTensorLaunch>,
+        tma: CubeStagedTmaBinding,
         blueprint: CubeStagedMatmulRoutineBlueprint,
         grid: Grid,
     ) {
-        base::dispatch::<O, Out>(tensors, binding, blueprint, grid);
+        base::dispatch::<O, Out>(tensors, binding, tma, blueprint, grid)
     }
 }

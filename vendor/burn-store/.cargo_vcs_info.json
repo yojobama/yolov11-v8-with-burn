@@ -1,6 +1,6 @@
 {
   "git": {
-    "sha1": "cc3a1d4052fc72ee96dfb9664530c837cca7a88b"
+    "sha1": "9c0d3e5dad6a5fe82a4848db0f3353bdf0cb874b"
   },
   "path_in_vcs": "crates/burn-store"
 }
