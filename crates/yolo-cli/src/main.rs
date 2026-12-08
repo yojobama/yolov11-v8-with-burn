@@ -240,8 +240,9 @@ fn main() -> Result<()> {
             println!("wrote {} ({} bytes, opset {opset}, {}x{}, {} batch)", out.display(), bytes.len(), opts.imgsz, opts.imgsz, if dynamic { "dynamic".to_string() } else { batch.to_string() });
             Ok(())
         }
-        Cmd::Predict { weights, source, out, imgsz, conf, iou, max_det, half } => predict(weights, source, out, imgsz, conf, iou, max_det, half),
+        Cmd::Predict { weights, source, out, imgsz, conf, iou, max_det, half } => predict(weights, source, out, imgsz, conf, iou, max_det, fp8_implies_half(half)),
         Cmd::Val { weights, data, imgsz, batch, workers, half } => {
+            let half = fp8_implies_half(half);
             let meta = read_meta(&weights)?;
             let dc = DataConfig::load(&data)?;
             anyhow::ensure!(dc.names.len() == meta.num_classes, "dataset has {} classes, weights have {}", dc.names.len(), meta.num_classes);
@@ -284,6 +285,16 @@ fn to_half(yolo: &mut Yolo) {
         }
     }
     yolo.net = yolo.net.clone().map(&mut Half);
+}
+
+/// fp8 inference (`YOLO_FP8=1`) runs on an f16 device: its attention block and first layer re-enter the plain f16 path,
+/// which needs f16 weights (on an f32 device YOLO11's C2PSA panicked with a conv2d dtype mismatch).
+fn fp8_implies_half(half: bool) -> bool {
+    if !half && yolo_core::blocks::fp8_inference() {
+        eprintln!("fp8 inference: f16 device enabled automatically");
+        return true;
+    }
+    half
 }
 
 /// The Vulkan device, with f16 as the default float type when `half` (must happen before any tensor exists).
@@ -347,6 +358,7 @@ fn bench(model: &str, imgsz: usize, batch: usize, iters: usize, classes: usize, 
     let rate = |label: &str, secs: f64| println!("{label}: {:.1} ms/iter, {:.1} img/s", secs * 1e3 / iters as f64, (iters * batch) as f64 / secs);
 
     // inference
+    let f16 = if train { f16 } else { fp8_implies_half(f16) };
     let mut device = gpu_device();
     if f16 {
         device.configure(burn::tensor::FloatDType::F16).map_err(|e| anyhow::anyhow!("f16 not available: {e:?}"))?;
