@@ -120,3 +120,13 @@ cubek/burn-cubecl); 6 is a pipeline change; 7 is a small bug fix in the (paused)
 - `scripts/bench_forward.sh`: the baseline sweep harness used for the tables above.
 
 No model or kernel behaviour was changed.
+## Item 4 (GEMM load/MMA overlap): phase 1 result
+
+`CUBEK_CONV_DOUBLE_BUFFER=1` adds the `DoubleBufferCyclic` conv candidates to autotune. Measured on a fresh autotune DB, f16, nosync, 1000 iters, 2 interleaved rounds:
+
+| model | single-stage | + double-buffer candidates |
+|---|---|---|
+| v8n | 8.4 ms | 8.4 ms |
+| v11n | 8.8 ms | 8.8 ms |
+
+No change: autotune does not select them (more kernels are compiled, 366 vs 338), so no uplift from this route. Phases 2 (hoisting the im2col m-decode) and 3 (producer/consumer planes) were not attempted.
