@@ -130,3 +130,16 @@ No model or kernel behaviour was changed.
 | v11n | 8.8 ms | 8.8 ms |
 
 No change: autotune does not select them (more kernels are compiled, 366 vs 338), so no uplift from this route. Phases 2 (hoisting the im2col m-decode) and 3 (producer/consumer planes) were not attempted.
+
+### Item 4, phase 2 (m-decode hoist): ceiling measured, not implemented
+
+`CUBEK_NO_DECODE=m` removes the im2col m decode entirely (wrong data, timing only; the switch is part of the kernel cache name). That is an upper bound for any hoist. Whole-network forward, b8 640 px, nosync, 1000 iters, 2 interleaved rounds, fresh autotune DB per variant:
+
+| path | model | decode on | m decode removed |
+|---|---|---|---|
+| f16 | v8n | 8.5 / 8.5 ms | 8.5 / 8.5 ms |
+| f16 | v11n | 9.3 / 8.9 ms | 8.8 / 8.9 ms |
+| fp8 | v8n | 6.9 / 7.0 ms | 7.0 / 7.0 ms |
+| fp8 | v11n | 7.8 / 7.8 ms | 7.8 / 7.8 ms |
+
+No end-to-end change even with the decode free, so a hoist cannot help the forward pass. The earlier 10 % was one layer (64->64 3x3 at 128 px). Phase 3 (producer/consumer planes) was also dropped: it was meant to build on the hoisted loader, and the same measurement shows the loader's index math is not what limits whole-network time.
