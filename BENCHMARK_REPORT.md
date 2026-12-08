@@ -156,3 +156,36 @@ Joint test: merged build clean; yolo-core and yolo-kernels tests pass except two
 | fp8 | v11n | 7.8 / 7.8 ms | 7.8 / 7.8 ms |
 
 No end-to-end change even with the decode free, so a hoist cannot help the forward pass. The earlier 10 % was one layer (64->64 3x3 at 128 px). Phase 3 (producer/consumer planes) was also dropped: it was meant to build on the hoisted loader, and the same measurement shows the loader's index math is not what limits whole-network time.
+
+## Comparison with Ultralytics, gaps and mitigations (2026-12-08)
+
+Ultralytics could not be re-run here: WSL's PyTorch is an NVIDIA CUDA build and cannot use the RX 9060 XT. The Ultralytics side is the README's same-GPU Linux ROCm measurement (`scripts/bench_torch.py`: f32, eval mode, no BatchNorm fusion, no fp16, synchronised once at the end of the loop). yolo-burn is today's merged build on Windows/Adrenalin, with other GPU processes (ollama, python) running: absolute times were about 20% slower than quieter runs earlier the same day, so read the ratios, not the milliseconds. Batch 8, 640 px; `nosync` is the like-for-like column.
+
+| forward | Ultralytics f32 | yolo-burn f32 | f32 + `CUBEK_F32_STAGE=f16` | f16 | fp8 |
+|---|---|---|---|---|---|
+| v8n nosync | 14.1-14.4 ms | 22.9 (**1.6x slower**) | 10.7 (1.3x faster) | 8.8 (1.6x) | 7.2 (2.0x) |
+| v11n nosync | 18.6-20.4 ms | 19.3 (parity) | 11.3 (1.7x) | 7.7 (2.4x) | 7.8 (2.4x) |
+| v8n synced (`bench` default) | | 25.0 | 12.1 | ~11.2 | 10.0 |
+| v11n synced | | 22.0 | 13.5 | 13.8 | 9.6 |
+
+Training step, AMP, b8 (`CUBEK_F32_STAGE=f16 YOLO_AMP=1`): v8n 30.6 ms vs Ultralytics AMP 47.0 (1.5x faster); v11n 38.4 vs 59.6 (1.55x). The README measured 28.1 and 31.7 ms on a quieter Linux run.
+
+Batch 1 (no Ultralytics reference exists): v8n f32 10.0 / f16 5.2 / fp8 4.1 ms synced, 4.8 / 3.8 / 2.6 nosync; v11n 8.9 / 7.5 / 5.7 synced.
+
+### Gaps
+1. **v8n strict-f32 forward is 1.6x slower than PyTorch.** v11n is at parity. In a profile, 64% of GPU time is the implicit-GEMM convolutions, which on f32 run on plain FMA kernels (RDNA4 has no f32 matrix units). v8n is the more 3x3-heavy network. PyTorch's algorithm choice (MIOpen) was not profiled, so the cause on its side is a hypothesis.
+2. **Cold start.** A fresh autotune plus kernel compile takes 95-136 s for training (README), against 11-34 s for Ultralytics' first epoch; today's first v8n training run took 3 min wall. Cached starts are 7-8 s.
+3. **val/predict readback and NMS.** The decoded output is 22.5 MB per batch of 8; reading it through the mapped staging buffer takes ~24 ms (14x a host memcpy) and NMS runs on one CPU thread. Item 6 hides this by overlapping; it does not remove it. Ultralytics' NMS runs on the GPU. No val/predict wall-time comparison exists.
+4. **Batch-1 latency is launch-bound** (~376 launches per v8n forward, of which 144 elementwise fusions and 68 layout copies). Not comparable to Ultralytics without a measurement.
+5. **Precision.** The fast columns are f16/fp8, Ultralytics is f32; the speed-ups are not iso-accuracy. fp8 accuracy on a trained model was not measured here (only synthetic weights).
+
+### Mitigations
+1. f32: make the f32-stage-f16 path the inference default when the user accepts ~1e-3 relative error (already 1.3x faster than Ultralytics); a Winograd F(2x2,3x3) candidate for strided-1 3x3 f32 convs (2.25x fewer multiplies); the pre.3 CubeK matmul with register-held next stage (see below).
+2. Cold start: ship a per-GPU autotune database and persistent kernel cache; run the first autotune at a lower level; pre.3 plans an untuned key's run order once and stops races on patience (#2223, #6644).
+3. val/predict: threshold or top-k compaction on the GPU before readback (22.5 MB to a few KB), then NMS on a small tensor; this removes the staging copy instead of hiding it.
+4. Latency: fewer launches (fold the 68 layout copies and the elementwise chains), command-buffer replay for fixed shapes.
+5. Measure mAP of fp8/f16 on a trained model before presenting those columns as equivalent.
+
+### Library update (cubecl 0.12.0-pre.3, burn 0.23.0-pre.3, cubek 0.4.0-pre.3)
+Upstream release notes with performance relevance: CubeK "hypercube races its default box with the next stage held in registers" (#1315, #1251), the convolution moved to the tile DSL (#1174, #1280, with grouped and strided-data-backward support), split-K slot merge (#1306), memory-pool rewrite (#2317, #2241), fused concat acceleration (#6618), conv bias-gradient speedup (#6394), AMD matmul codegen (#6679), autotune ranking by predicted time (#6644). Breaking: autotune moves from cubek to burn-cubecl (#6633), CubeK matmul restructured (#1271), profiling logger and tracing feature removed (#6631, #2311).
+Size of the change, pristine pre.2 vs pre.3 (line-ending differences ignored): cubek-matmul 95 files, cubecl-core 88, cubecl-runtime 130, cubecl-ir 34, burn-cubecl 54, burn-cubecl-fusion 41, cubecl-wgpu 24, cubek-convolution 22. My local patches touch few files, and 32 of them overlap upstream changes: cubecl-wgpu `stream.rs`, `schedule.rs`, `server.rs`, `mod.rs` (the barrier and pin patches), cubecl-spirv `compiler.rs`, cubecl-core `frontend/mod.rs`, cubek-convolution `launch/{base,strategy}.rs` and `backward_weight/split.rs`, nine burn-cubecl files (the conv `tune.rs` x3, `conv/mod.rs`, `im2col.rs`, `ops/tensor.rs`, ...), four burn-cubecl-fusion files (fp8 fuse types), burn-std/-backend/-tensor fp8 arms.
