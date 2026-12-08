@@ -53,6 +53,29 @@ pub trait YoloKernels: Backend {
         out_fp8: bool,
     ) -> FloatTensor<Self>;
 
+    /// Inference: an uninitialised `[N, channels, H, W]` tensor (an NCHW view of a contiguous NHWC buffer) shaped like
+    /// `like`, the target of [`bn_act_into`](Self::bn_act_into).
+    #[fusion(meta = |like, channels| TensorSpec::new(Shape::new([like.shape[0], *channels, like.shape[2], like.shape[3]]), like.dtype))]
+    fn cat_buffer(like: FloatTensor<Self>, channels: usize) -> FloatTensor<Self>;
+
+    /// Inference: writes the BatchNorm (running statistics) + optional SiLU of `y`, plus `resid` when `has_resid`, into
+    /// channels `offset..offset + C` of `buf` and returns `buf` (modified in place). Not differentiable.
+    #[fusion(dtype = buf, shape = buf)]
+    #[allow(clippy::too_many_arguments)]
+    fn bn_act_into(
+        y: FloatTensor<Self>,
+        gamma: FloatTensor<Self>,
+        beta: FloatTensor<Self>,
+        mean: FloatTensor<Self>,
+        var: FloatTensor<Self>,
+        resid: FloatTensor<Self>,
+        buf: FloatTensor<Self>,
+        offset: usize,
+        eps: f32,
+        act: bool,
+        has_resid: bool,
+    ) -> FloatTensor<Self>;
+
     /// fp8 training: `conv(x, w)` (square kernel, `stride`, `pad`, groups 1) of an e4m3 activation `x` and an f16 weight
     /// `w`, output in `w`'s dtype (the e4m3 operand is converted to f16 while the GEMM stages it). Its backward keeps the
     /// gradients in `w`'s dtype: [`conv_mixed_backward`](Self::conv_mixed_backward).
@@ -327,6 +350,18 @@ impl YoloKernels for burn_cubecl::CubeBackend {
         kernel::conv_affine_act(x, w, scale, shift, stride, pad, act, out_fp8)
     }
 
+    fn cat_buffer(like: FloatTensor<Self>, channels: usize) -> FloatTensor<Self> {
+        kernel::cat_buffer(like, channels)
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    fn bn_act_into(
+        y: FloatTensor<Self>, gamma: FloatTensor<Self>, beta: FloatTensor<Self>, mean: FloatTensor<Self>, var: FloatTensor<Self>,
+        resid: FloatTensor<Self>, buf: FloatTensor<Self>, offset: usize, eps: f32, act: bool, has_resid: bool,
+    ) -> FloatTensor<Self> {
+        kernel::bn_act_into(y, gamma, beta, mean, var, resid, buf, offset, eps, act, has_resid)
+    }
+
     #[allow(clippy::too_many_arguments)]
     fn adamw_step(
         p: FloatTensor<Self>, g: FloatTensor<Self>, m: FloatTensor<Self>, v: FloatTensor<Self>, flag: FloatTensor<Self>,
@@ -559,6 +594,21 @@ impl<B: Backend + YoloKernels, C: CheckpointStrategy> YoloKernels for Autodiff<B
     ) -> FloatTensor<Self> {
         FloatTensor::<Self>::new(B::conv_affine_act(
             x.into_primitive(), w.into_primitive(), scale.into_primitive(), shift.into_primitive(), stride, pad, act, out_fp8,
+        ))
+    }
+
+    fn cat_buffer(like: FloatTensor<Self>, channels: usize) -> FloatTensor<Self> {
+        FloatTensor::<Self>::new(B::cat_buffer(like.into_primitive(), channels))
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    fn bn_act_into(
+        y: FloatTensor<Self>, gamma: FloatTensor<Self>, beta: FloatTensor<Self>, mean: FloatTensor<Self>, var: FloatTensor<Self>,
+        resid: FloatTensor<Self>, buf: FloatTensor<Self>, offset: usize, eps: f32, act: bool, has_resid: bool,
+    ) -> FloatTensor<Self> {
+        FloatTensor::<Self>::new(B::bn_act_into(
+            y.into_primitive(), gamma.into_primitive(), beta.into_primitive(), mean.into_primitive(), var.into_primitive(),
+            resid.into_primitive(), buf.into_primitive(), offset, eps, act, has_resid,
         ))
     }
 
@@ -810,6 +860,27 @@ pub fn storage_cast(x: Tensor<4>, to_fp8: bool) -> Tensor<4> {
         return x.cast(to);
     }
     Tensor::from_dispatch(<Dispatch as YoloKernels>::storage_cast(x.into_dispatch(), to_fp8))
+}
+
+/// Inference: an uninitialised tensor shaped `[N, channels, H, W]` like `like` (see [`bn_act_into`]).
+pub fn cat_buffer(like: &Tensor<4>, channels: usize) -> Tensor<4> {
+    Tensor::from_dispatch(<Dispatch as YoloKernels>::cat_buffer(like.clone().into_dispatch(), channels))
+}
+
+/// Inference: the BatchNorm (running statistics) + optional SiLU of the convolution output `y`, plus `resid` if given,
+/// written into channels `offset..` of `buf` (from [`cat_buffer`]); returns `buf`. `buf` is modified in place, so
+/// continue with the returned handle only. Not differentiable.
+#[allow(clippy::too_many_arguments)]
+pub fn bn_act_into(
+    y: Tensor<4>, gamma: Tensor<1>, beta: Tensor<1>, mean: Tensor<1>, var: Tensor<1>, resid: Option<Tensor<4>>,
+    buf: Tensor<4>, offset: usize, eps: f32, act: bool,
+) -> Tensor<4> {
+    let has_resid = resid.is_some();
+    let resid = resid.unwrap_or_else(|| y.clone());
+    Tensor::from_dispatch(<Dispatch as YoloKernels>::bn_act_into(
+        y.into_dispatch(), gamma.into_dispatch(), beta.into_dispatch(), mean.into_dispatch(), var.into_dispatch(),
+        resid.into_dispatch(), buf.into_dispatch(), offset, eps, act, has_resid,
+    ))
 }
 
 pub fn scale_shift_silu(x: Tensor<4>, scale: Tensor<1>, shift: Tensor<1>) -> Tensor<4> {

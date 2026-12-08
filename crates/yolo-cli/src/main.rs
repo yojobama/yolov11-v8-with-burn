@@ -193,6 +193,10 @@ fn main() -> Result<()> {
     if std::env::var_os("YOLO_NO_FUSED").is_some() {
         yolo_core::blocks::set_fused_bn(false);
     }
+    // YOLO_CAT_INFER=0: inference C2f blocks copy their concatenation parts as before
+    if std::env::var("YOLO_CAT_INFER").is_ok_and(|v| v == "0") {
+        yolo_core::blocks::set_cat_infer(false);
+    }
     // YOLO_AMP=1: mixed-precision training (f16 activations and convolutions, f32 statistics/loss/optimiser).
     if std::env::var_os("YOLO_AMP").is_some_and(|v| v != "0") {
         anyhow::ensure!(yolo_kernels::optim::fused_optimizer_enabled(), "YOLO_AMP needs the fused kernels (unset YOLO_NO_FUSED)");
