@@ -117,6 +117,14 @@ pub fn match_dtype<const D: usize>(w: Tensor<D>, x: &Tensor<4>) -> Tensor<D> {
     if x.dtype() != w.dtype() { w.cast(x.dtype()) } else { w }
 }
 
+static CAT_INFER: AtomicBool = AtomicBool::new(true);
+
+/// Whether inference C2f / C3k2 blocks write their concatenation parts in place (on by default; the CLI's
+/// `YOLO_CAT_INFER=0` turns it off).
+pub fn set_cat_infer(enabled: bool) {
+    CAT_INFER.store(enabled, Ordering::Relaxed);
+}
+
 /// Conv2d (no bias) + BatchNorm + optional SiLU.
 #[derive(Module, Debug)]
 pub struct ConvBlock {
@@ -201,6 +209,26 @@ impl ConvBlock {
         }
         let y = yolo_kernels::conv_mixed(x, self.conv.weight.val(), self.conv.stride[0], *pt);
         self.fused_train(y, true, None)
+    }
+
+    /// Inference without autodiff, fp8 or mixed precision: this block's BatchNorm (running statistics), SiLU and an optional
+    /// residual applied to the convolution output `y`, written into channels `offset..` of the concatenation buffer
+    /// `buf` (`yolo_kernels::cat_buffer`) instead of a tensor of their own. Returns `buf` (use only that handle).
+    fn bn_into(&self, y: Tensor<4>, resid: Option<Tensor<4>>, buf: Tensor<4>, offset: usize) -> Tensor<4> {
+        let device = y.device();
+        let bn = &self.bn;
+        yolo_kernels::bn_act_into(
+            y,
+            bn.gamma.val(),
+            bn.beta.val(),
+            bn.running_mean.value().to_device(&device),
+            bn.running_var.value().to_device(&device),
+            resid,
+            buf,
+            offset,
+            bn.epsilon as f32,
+            self.act,
+        )
     }
 
     fn fp8_conv(&self, fp8_in: bool) -> Fp8Conv {
@@ -325,12 +353,17 @@ impl C3k {
         }
     }
 
-    pub fn forward(&self, x: Tensor<4>) -> Tensor<4> {
+    /// The input of `cv3`: the concatenation of the bottleneck chain and the shortcut branch.
+    fn pre_cv3(&self, x: Tensor<4>) -> Tensor<4> {
         let mut a = self.cv1.forward(x.clone());
         for b in &self.m {
             a = b.forward(a);
         }
-        self.cv3.forward(Tensor::cat(vec![a, self.cv2.forward(x)], 1))
+        Tensor::cat(vec![a, self.cv2.forward(x)], 1)
+    }
+
+    pub fn forward(&self, x: Tensor<4>) -> Tensor<4> {
+        self.cv3.forward(self.pre_cv3(x))
     }
 }
 
@@ -391,7 +424,30 @@ impl C2f {
         }
     }
 
+    /// Inference path: every part of the concatenation is a ConvBlock output (cv1's, each bottleneck's last block, a
+    /// C3k's cv3), so each is written, with its BatchNorm, SiLU and residual add, straight into its channel slice of the
+    /// concatenation buffer and the copies of `cat` disappear (`YOLO_CAT_INFER=0` turns this off).
+    fn forward_cat(&self, x: Tensor<4>) -> Tensor<4> {
+        let pre = self.cv1.conv.forward(x);
+        let mut buf = yolo_kernels::cat_buffer(&pre, (2 + self.m.len()) * self.c);
+        buf = self.cv1.bn_into(pre, None, buf, 0);
+        let mut last = buf.clone().narrow(1, self.c, self.c);
+        for (i, b) in self.m.iter().enumerate() {
+            let off = (2 + i) * self.c;
+            let (conv, block, resid) = match b {
+                Inner::Bottleneck(b) => (b.cv2.conv.forward(b.cv1.forward(last.clone())), &b.cv2, b.add.then(|| last.clone())),
+                Inner::C3k(k) => (k.cv3.conv.forward(k.pre_cv3(last.clone())), &k.cv3, None),
+            };
+            buf = block.bn_into(conv, resid, buf, off);
+            last = buf.clone().narrow(1, off, self.c);
+        }
+        self.cv2.forward(buf)
+    }
+
     pub fn forward(&self, x: Tensor<4>) -> Tensor<4> {
+        if !x.device().is_autodiff() && !fp8_active(&x) && CAT_INFER.load(Ordering::Relaxed) {
+            return self.forward_cat(x);
+        }
         // cat(chunk(y, 2) ++ [m1, m2, ...]) == cat([y, m1, m2, ...]): only the second half is sliced out, which saves
         // a zero-filled gradient buffer, a copy and an add per block in the backward pass (and a copy forward)
         let y = self.cv1.forward(x);

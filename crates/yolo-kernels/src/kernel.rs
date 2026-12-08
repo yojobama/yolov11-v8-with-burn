@@ -1444,6 +1444,105 @@ pub(crate) fn conv_affine_act(
 }
 
 // ---------------------------------------------------------------------------------------------
+// Inference: BatchNorm (running statistics) + SiLU (+ residual) written straight into a channel slice of a
+// concatenation buffer, so a producer's output never needs the copy `cat` would make.
+// ---------------------------------------------------------------------------------------------
+
+/// An uninitialised `[N, channels, H, W]` tensor (an NCHW view of a contiguous NHWC buffer) shaped like `like`.
+pub(crate) fn cat_buffer(like: CubeTensor, channels: usize) -> CubeTensor {
+    let s = like.shape();
+    alloc_like_dtype(&like, &burn::tensor::Shape::new([s[0], channels, s[2], s[3]]), true, like.dtype).1
+}
+
+/// `out[row, offset + c] = act((y[row, c] - mean[c]) * gamma[c] / sqrt(var[c] + eps) + beta[c]) (+ resid[row, c])`,
+/// over `y` in NHWC order (any pitch), computed in f32. `out` is a contiguous NHWC buffer of `ctotal` channels.
+#[cube(launch_unchecked, address_type = "dynamic")]
+fn bn_act_into_kernel<A: Float, P: Float, O: Float, R: Float>(
+    y: LinearView<'_, A>,
+    resid: LinearView<'_, R>,
+    gamma: LinearView<'_, P>,
+    beta: LinearView<'_, P>,
+    mean: LinearView<'_, P>,
+    var: LinearView<'_, P>,
+    out: &mut Tensor<O>,
+    channels: u32,
+    ctotal: u32,
+    offset: u32,
+    eps: f32,
+    #[comptime] act: bool,
+    #[comptime] has_resid: bool,
+    #[define(A, P, O, R)] _dtypes: [ElemType; 4],
+) {
+    if !y.is_in_bounds(ABSOLUTE_POS) {
+        terminate!();
+    }
+    let c = (ABSOLUTE_POS as u32 % channels) as usize;
+    let row = (ABSOLUTE_POS as u32 / channels) as usize;
+    let inv = f32::cast_from(gamma.read(c)) / f32::sqrt(f32::cast_from(var.read(c)) + eps);
+    let z = (f32::cast_from(y.read(ABSOLUTE_POS)) - f32::cast_from(mean.read(c))) * inv + f32::cast_from(beta.read(c));
+    let mut a = if comptime!(act) { z / (1.0f32 + f32::exp(-z)) } else { z };
+    if comptime!(has_resid) {
+        a += f32::cast_from(resid.read(ABSOLUTE_POS));
+    }
+    out[row * ctotal as usize + offset as usize + c] = O::cast_from(a);
+}
+
+/// Writes the BatchNorm + SiLU (+ `resid`) of the convolution output `y` into channels `offset..offset + C` of `buf`
+/// (from [`cat_buffer`]) and returns `buf`. `buf` is modified in place: use it only as the chain's latest handle.
+#[allow(clippy::too_many_arguments)]
+pub(crate) fn bn_act_into(
+    y: CubeTensor,
+    gamma: CubeTensor,
+    beta: CubeTensor,
+    mean: CubeTensor,
+    var: CubeTensor,
+    resid: CubeTensor,
+    buf: CubeTensor,
+    offset: usize,
+    eps: f32,
+    act: bool,
+    has_resid: bool,
+) -> CubeTensor {
+    let channels = y.shape()[1];
+    let y = in_layout(y, true);
+    let resid = in_layout(resid, true);
+    let out = permute_nchw_to_nhwc(buf.clone());
+    assert!(out.is_contiguous(), "bn_act_into: the concatenation buffer must come from cat_buffer");
+    let ctotal = out.shape()[3];
+    assert!(offset + channels <= ctotal, "bn_act_into: slice outside the buffer");
+    let (gamma, beta, mean, var) = (into_contiguous(gamma), into_contiguous(beta), into_contiguous(mean), into_contiguous(var));
+    let n = y.meta.num_elements();
+    let cube_dim = CubeDim::new(&y.client, n);
+    let cube_count = calculate_cube_count_elemwise(&y.client, n, cube_dim);
+    let address = [y.required_address_type(), resid.required_address_type(), out.required_address_type()].into_iter().max().unwrap_or_default();
+    let dts = [dtype_to_storage_type(y.dtype), dtype_to_storage_type(gamma.dtype), dtype_to_storage_type(out.dtype), dtype_to_storage_type(resid.dtype)];
+    let client = y.client.clone();
+    unsafe {
+        bn_act_into_kernel::launch_unchecked(
+            &client,
+            cube_count,
+            cube_dim,
+            address,
+            y.into_linear_view(),
+            resid.into_linear_view(),
+            gamma.into_linear_view(),
+            beta.into_linear_view(),
+            mean.into_linear_view(),
+            var.into_linear_view(),
+            out.into_tensor_arg(),
+            channels as u32,
+            ctotal as u32,
+            offset as u32,
+            eps,
+            act,
+            has_resid,
+            dts,
+        );
+    }
+    buf
+}
+
+// ---------------------------------------------------------------------------------------------
 // fp8 training convolution (README round 31): e4m3 activation x e4m3 weight -> f16.
 // ---------------------------------------------------------------------------------------------
 
