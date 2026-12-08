@@ -36,12 +36,48 @@ fn forward_decode(yolo: &Yolo, x: Tensor<4>) -> Tensor<3> {
     decode(&raw, &yolo.strides, yolo.cfg.reg_max)
 }
 
+/// Anchors kept per image by the on-device pre-selection (`YOLO_NMS_TOPK`, default 1024; 0 turns it off).
+fn topk_anchors() -> usize {
+    static K: std::sync::OnceLock<usize> = std::sync::OnceLock::new();
+    *K.get_or_init(|| std::env::var("YOLO_NMS_TOPK").ok().and_then(|v| v.parse().ok()).unwrap_or(1024))
+}
+
 /// Wait for the decoded output, copy it to the host and run NMS per image.
+///
+/// The anchors above the confidence threshold are compacted on the device first, so only those are read back (the
+/// readback is the slow part of `val` / `predict`): exact, since NMS only ever sees anchors above the threshold. If an
+/// image has more than `YOLO_NMS_TOPK` (default 1024; 0 turns this off) of them the whole output is read instead.
 fn read_and_nms(dec: Tensor<3>, b: usize, p: &NmsParams) -> Vec<Vec<Detection>> {
     let [_, c, a] = dec.dims();
     let nc = c - 4;
-    // `convert` handles an f16 model (`--half`); it is a no-op for f32
-    let data: Vec<f32> = dec.into_data().convert::<f32>().try_to_vec::<f32>().expect("f32 output");
+    let read = |t: Tensor<3>| -> Vec<f32> {
+        // `convert` handles an f16 model (`--half`); it is a no-op for f32
+        t.into_data().convert::<f32>().try_to_vec::<f32>().expect("f32 output")
+    };
+    static CAP: std::sync::OnceLock<usize> = std::sync::OnceLock::new();
+    let cap = *CAP.get_or_init(|| std::env::var("YOLO_NMS_TOPK").ok().and_then(|v| v.parse().ok()).unwrap_or(1024));
+    if cap > 0 && cap * 2 <= a {
+        let data = read(yolo_kernels::anchor_compact(dec.clone(), cap, p.conf_thres));
+        let stride = (cap + 1) * c;
+        let counts: Vec<usize> = (0..b).map(|i| data[i * stride] as usize).collect();
+        if counts.iter().all(|&n| n <= cap) {
+            return (0..b)
+                .map(|i| {
+                    // `[n, c]` row-major -> the `[c, n]` layout NMS reads
+                    let n = counts[i];
+                    let rows = &data[i * stride + c..i * stride + c + n * c];
+                    let mut t = vec![0f32; c * n];
+                    for (j, row) in rows.chunks_exact(c).enumerate() {
+                        for (r, v) in row.iter().enumerate() {
+                            t[r * n + j] = *v;
+                        }
+                    }
+                    non_max_suppression(&t, nc, n, p)
+                })
+                .collect();
+        }
+    }
+    let data = read(dec);
     (0..b).map(|i| non_max_suppression(&data[i * c * a..(i + 1) * c * a], nc, a, p)).collect()
 }
 

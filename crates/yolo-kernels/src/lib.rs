@@ -76,6 +76,12 @@ pub trait YoloKernels: Backend {
         has_resid: bool,
     ) -> FloatTensor<Self>;
 
+    /// Inference: the anchors of the decoded `[B, 4 + nc, A]` output `dec` whose best class score exceeds `thr`, as an f32
+    /// `[B, cap + 1, 4 + nc]` tensor: the first `cap` of them per image (anchor order) from row 1, and their number in
+    /// `[b, 0, 0]`. Not differentiable.
+    #[fusion(meta = |dec, cap, _thr| TensorSpec::new(Shape::new([dec.shape[0], *cap + 1, dec.shape[1]]), burn::tensor::DType::F32))]
+    fn anchor_compact(dec: FloatTensor<Self>, cap: usize, thr: f32) -> FloatTensor<Self>;
+
     /// fp8 training: `conv(x, w)` (square kernel, `stride`, `pad`, groups 1) of an e4m3 activation `x` and an f16 weight
     /// `w`, output in `w`'s dtype (the e4m3 operand is converted to f16 while the GEMM stages it). Its backward keeps the
     /// gradients in `w`'s dtype: [`conv_mixed_backward`](Self::conv_mixed_backward).
@@ -354,6 +360,10 @@ impl YoloKernels for burn_cubecl::CubeBackend {
         kernel::cat_buffer(like, channels)
     }
 
+    fn anchor_compact(dec: FloatTensor<Self>, cap: usize, thr: f32) -> FloatTensor<Self> {
+        kernel::anchor_compact(dec, cap, thr)
+    }
+
     #[allow(clippy::too_many_arguments)]
     fn bn_act_into(
         y: FloatTensor<Self>, gamma: FloatTensor<Self>, beta: FloatTensor<Self>, mean: FloatTensor<Self>, var: FloatTensor<Self>,
@@ -599,6 +609,10 @@ impl<B: Backend + YoloKernels, C: CheckpointStrategy> YoloKernels for Autodiff<B
 
     fn cat_buffer(like: FloatTensor<Self>, channels: usize) -> FloatTensor<Self> {
         FloatTensor::<Self>::new(B::cat_buffer(like.into_primitive(), channels))
+    }
+
+    fn anchor_compact(dec: FloatTensor<Self>, cap: usize, thr: f32) -> FloatTensor<Self> {
+        FloatTensor::<Self>::new(B::anchor_compact(dec.into_primitive(), cap, thr))
     }
 
     #[allow(clippy::too_many_arguments)]
@@ -865,6 +879,13 @@ pub fn storage_cast(x: Tensor<4>, to_fp8: bool) -> Tensor<4> {
 /// Inference: an uninitialised tensor shaped `[N, channels, H, W]` like `like` (see [`bn_act_into`]).
 pub fn cat_buffer(like: &Tensor<4>, channels: usize) -> Tensor<4> {
     Tensor::from_dispatch(<Dispatch as YoloKernels>::cat_buffer(like.clone().into_dispatch(), channels))
+}
+
+/// Inference: the anchors of the decoded output `dec` (`[B, 4 + nc, A]`) whose best class score exceeds `thr`, as an f32
+/// `[B, cap + 1, 4 + nc]` tensor: the first `cap` of them per image (in anchor order) from row 1, and the number of such
+/// anchors (possibly above `cap`) in element `[b, 0, 0]`.
+pub fn anchor_compact(dec: Tensor<3>, cap: usize, thr: f32) -> Tensor<3> {
+    Tensor::from_dispatch(<Dispatch as YoloKernels>::anchor_compact(dec.into_dispatch(), cap, thr))
 }
 
 /// Inference: the BatchNorm (running statistics) + optional SiLU of the convolution output `y`, plus `resid` if given,

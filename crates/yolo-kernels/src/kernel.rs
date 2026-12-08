@@ -1543,6 +1543,112 @@ pub(crate) fn bn_act_into(
 }
 
 // ---------------------------------------------------------------------------------------------
+// On-device confidence threshold + compaction for NMS: only the anchors that can become detections are read back.
+// ---------------------------------------------------------------------------------------------
+
+/// Threads per cube of [`anchor_compact_kernel`] (one cube per image).
+const COMPACT_CUBE: u32 = 256;
+
+/// `dec` is `[B, c, A]` (rows 0..4 the box, 4..c the class scores). One cube per image scans the anchors in order and
+/// copies every anchor whose best class score exceeds `thr` to `out[b, 1 + slot, ..]` (`out` is `[B, cap + 1, c]`, f32),
+/// `slot` counting the kept anchors in anchor order (a prefix sum in shared memory, so the output is deterministic).
+/// `out[b, 0, 0]` receives the number of anchors above the threshold, which may exceed `cap` (then only the first
+/// `cap` are stored and the caller falls back to the full output).
+#[cube(launch_unchecked, address_type = "dynamic")]
+fn anchor_compact_kernel<A: Float>(
+    dec: LinearView<'_, A>,
+    mut out: LinearViewMut<'_, f32>,
+    anchors: u32,
+    c: u32,
+    cap: u32,
+    thr: f32,
+    #[define(A)] _dtype: ElemType,
+) {
+    let b = CUBE_POS_X;
+    let t = UNIT_POS_X;
+    let mut sm = Shared::<[u32]>::new_slice(COMPACT_CUBE as usize);
+    let mut base = 0u32;
+    let mut chunk = 0u32;
+    while chunk < anchors {
+        let a = chunk + t;
+        let mut flag = 0u32;
+        if a < anchors {
+            let mut best = f32::cast_from(dec.read(((b * c + 4u32) * anchors + a) as usize));
+            let mut r = 5u32;
+            while r < c {
+                let s = f32::cast_from(dec.read(((b * c + r) * anchors + a) as usize));
+                if s > best {
+                    best = s;
+                }
+                r += 1u32;
+            }
+            if best > thr {
+                flag = 1u32;
+            }
+        }
+        sm[t as usize] = flag;
+        sync_cube();
+        let mut off = 1u32;
+        while off < COMPACT_CUBE {
+            let mut v = 0u32;
+            if t >= off {
+                v = sm[(t - off) as usize];
+            }
+            sync_cube();
+            sm[t as usize] += v;
+            sync_cube();
+            off *= 2u32;
+        }
+        let incl = sm[t as usize];
+        let total = sm[(COMPACT_CUBE - 1u32) as usize];
+        sync_cube();
+        if flag == 1u32 {
+            let slot = base + incl - 1u32;
+            if slot < cap {
+                let mut r = 0u32;
+                while r < c {
+                    let v = f32::cast_from(dec.read(((b * c + r) * anchors + a) as usize));
+                    out.write((((b * (cap + 1u32) + 1u32 + slot) * c) + r) as usize, v);
+                    r += 1u32;
+                }
+            }
+        }
+        base += total;
+        chunk += COMPACT_CUBE;
+    }
+    if t == 0u32 {
+        out.write((b * (cap + 1u32) * c) as usize, f32::cast_from(base));
+    }
+}
+
+/// `[B, cap + 1, c]` f32: the anchors of `dec` (`[B, c, A]`) whose best class score exceeds `thr`, first `cap` per image
+/// in anchor order from row 1, and the number of such anchors in element `[b, 0, 0]`.
+pub(crate) fn anchor_compact(dec: CubeTensor, cap: usize, thr: f32) -> CubeTensor {
+    let dec = into_contiguous(dec);
+    let [b, c, a] = [dec.shape()[0], dec.shape()[1], dec.shape()[2]];
+    let out = empty_device_dtype(dec.client.clone(), dec.device.clone(), burn::tensor::Shape::new([b, cap + 1, c]), burn::tensor::DType::F32);
+    let address = [dec.required_address_type(), out.required_address_type()].into_iter().max().unwrap_or_default();
+    let dts = dtype_to_storage_type(dec.dtype);
+    let client = dec.client.clone();
+    unsafe {
+        anchor_compact_kernel::launch_unchecked(
+            &client,
+            CubeCount::Static(b as u32, 1, 1),
+            CubeDim::new_1d(COMPACT_CUBE),
+            address,
+            dec.into_linear_view(),
+            out.clone().into_linear_view(),
+            a as u32,
+            c as u32,
+            cap as u32,
+            thr,
+            dts,
+        );
+    }
+    out
+}
+
+// ---------------------------------------------------------------------------------------------
 // fp8 training convolution (README round 31): e4m3 activation x e4m3 weight -> f16.
 // ---------------------------------------------------------------------------------------------
 
