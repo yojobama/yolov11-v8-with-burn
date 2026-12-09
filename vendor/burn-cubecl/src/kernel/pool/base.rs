@@ -76,6 +76,15 @@ pub(crate) fn max_pool2d_with_indices(
     ceil_mode: bool,
     dtype_indices: DType,
 ) -> (CubeTensor, CubeTensor) {
+    // Local patch (burn-test): on pre.3 this kernel starts its running maximum from `T::min_value()`, which for an
+    // e4m3 / e5m2 tensor is not representable (no infinity), so a window of only negative values returned 0. A
+    // minifloat's values are exact in f16: pool there and narrow the result back (exact, the maximum is one of the inputs).
+    if matches!(x.dtype, DType::F8E4M3 | DType::F8E5M2) {
+        let dtype = x.dtype;
+        let wide = crate::kernel::cast(x, DType::F16);
+        let (out, indices) = max_pool2d_with_indices(wide, kernel_size, stride, padding, dilation, ceil_mode, dtype_indices);
+        return (crate::kernel::cast(out, dtype), indices);
+    }
     let [batch_size, channels, size_0, size_1] = x.meta.shape().dims();
 
     let size_0 = calculate_pool_output_size(

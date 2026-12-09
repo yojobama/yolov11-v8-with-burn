@@ -61,3 +61,4 @@ All patches above were carried over by a three-way merge (pristine pre.2 as base
 | Crate | Version | Change |
 |---|---|---|
 | `burn-cubecl` | 0.23.0-pre.3 | **Performance fix**, `src/kernel/reduce/base.rs`, `sum`: pre.3 reduces a whole contiguous tensor as one flat row that cubek splits across cubes; on Vulkan f16 (no atomic add) that took 78 ms for 8M elements (a v8n forward ending in `.sum()` went from 9 to 53 ms). The tensor is now folded into rows of up to 4096 elements first (two ordinary reductions, 0.6 ms). `CUBECL_SUM_FOLD=0` restores the flat row (A/B). |
+| `burn-cubecl` | 0.23.0-pre.3 | **Correctness fix**, `src/kernel/pool/base.rs`, `max_pool2d_with_indices` (the pool autodiff uses): pre.3's kernel starts its running maximum from `T::min_value()`, not representable in e4m3 / e5m2, so a window of only negative values returned 0 (fp8 gradients off by 1e-2 to 3e-2). Minifloat inputs are pooled in f16 and narrowed back (exact). |
