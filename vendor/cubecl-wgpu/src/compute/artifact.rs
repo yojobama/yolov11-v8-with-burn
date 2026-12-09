@@ -44,6 +44,19 @@ pub(crate) struct WgpuArtifactCompiler<C> {
     _compiler: PhantomData<fn() -> C>,
 }
 
+/// Local patch (burn-test): time the driver spends building shader modules and pipelines (see [`WgpuArtifactCompiler::build`]).
+#[derive(Default)]
+pub struct BuildStats {
+    pub module_ns: std::sync::atomic::AtomicU64,
+    pub pipeline_ns: std::sync::atomic::AtomicU64,
+    pub count: std::sync::atomic::AtomicU64,
+}
+pub static BUILD_STATS: BuildStats = BuildStats {
+    module_ns: std::sync::atomic::AtomicU64::new(0),
+    pipeline_ns: std::sync::atomic::AtomicU64::new(0),
+    count: std::sync::atomic::AtomicU64::new(0),
+};
+
 impl<C> WgpuArtifactCompiler<C> {
     pub(crate) fn new(
         device: wgpu::Device,
@@ -145,6 +158,7 @@ impl<C> WgpuArtifactCompiler<C> {
         id: &ArtifactId<MetadataLayout>,
         artifact: &WgpuArtifact,
     ) -> Result<WgpuCompiledKernel, CompilationError> {
+        let started = std::time::Instant::now();
         let repr = artifact.repr.as_ref().map(|repr| repr.as_ref());
         let module = self.create_module(
             &artifact.entrypoint_name,
@@ -152,7 +166,12 @@ impl<C> WgpuArtifactCompiler<C> {
             ModuleSource::resolve(repr, artifact.lang, &artifact.source)?,
             id.kernel.mode(),
         )?;
+        let module_done = started.elapsed();
         let pipeline = self.create_pipeline(&artifact.entrypoint_name, repr, module, id.variant)?;
+        // Local patch (burn-test): driver-side build time, summed over the run (`CUBECL_COMPILE_STATS=1` prints it).
+        BUILD_STATS.module_ns.fetch_add(module_done.as_nanos() as u64, std::sync::atomic::Ordering::Relaxed);
+        BUILD_STATS.pipeline_ns.fetch_add((started.elapsed() - module_done).as_nanos() as u64, std::sync::atomic::Ordering::Relaxed);
+        BUILD_STATS.count.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
         Ok(WgpuCompiledKernel {
             pipeline,
             compiler_info: artifact.compiler_info,

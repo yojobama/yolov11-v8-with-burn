@@ -50,6 +50,15 @@ pub(crate) const DEPTHWISE_4X2_SCALAR: DepthwiseStrategy = DepthwiseStrategy::Fi
 });
 
 /// Executes autotune on convolution operations
+/// Local patch (burn-test): `CUBECL_TUNE_SKIP=name,name` makes the named candidates of this set refuse at once, so they
+/// cost no compile and no race. On v8n the im2col candidates never won a decision and cost 26 s of the 70 s cold start.
+fn skipped(name: &str) -> bool {
+    static LIST: std::sync::OnceLock<Vec<String>> = std::sync::OnceLock::new();
+    LIST.get_or_init(|| std::env::var("CUBECL_TUNE_SKIP").map(|v| v.split(',').map(str::to_string).collect()).unwrap_or_default())
+        .iter()
+        .any(|s| s == name)
+}
+
 pub fn conv_autotune<const N: usize>(
     input: CubeTensor,
     weight: CubeTensor,
@@ -122,12 +131,18 @@ pub fn conv_autotune<const N: usize>(
             )
             .with(
                 Tunable::new("conv_im2col_1x1", |(input, weight, bias, options)| {
+                    if skipped("conv_im2col_1x1") {
+                        return Err(cubek::convolution::components::ConvSetupError::Unknown);
+                    }
                     conv_im2col_1x1::<N>(input, weight, bias, options)
                 })
                 .group(&raced, |_| RACED_PRIORITY),
             )
             .with(
                 Tunable::new("conv_im2col_gather", |(input, weight, bias, options)| {
+                    if skipped("conv_im2col_gather") {
+                        return Err(cubek::convolution::components::ConvSetupError::Unknown);
+                    }
                     conv_im2col::<N>(input, weight, bias, options)
                 })
                 .group(&raced, |_| RACED_PRIORITY),

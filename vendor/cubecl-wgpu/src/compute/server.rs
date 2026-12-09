@@ -581,7 +581,30 @@ impl<C: WgpuCompiler> Server for WgpuServer<C> {
     }
 
     fn compile_queued(&mut self) {
+        use std::sync::atomic::Ordering::Relaxed;
+        let stats = std::env::var_os("CUBECL_COMPILE_STATS").is_some_and(|v| v != "0");
+        let started = std::time::Instant::now();
+        let before = (
+            super::artifact::BUILD_STATS.count.load(Relaxed),
+            super::artifact::BUILD_STATS.module_ns.load(Relaxed),
+            super::artifact::BUILD_STATS.pipeline_ns.load(Relaxed),
+        );
         self.pipelines.compile_queued(&self.scheduler.logger);
+        if stats {
+            let a = &super::artifact::BUILD_STATS;
+            let n = a.count.load(Relaxed) - before.0;
+            if n > 0 {
+                static T0: std::sync::OnceLock<std::time::Instant> = std::sync::OnceLock::new();
+                let t0 = *T0.get_or_init(|| started);
+                eprintln!(
+                    "[compile_queued t={:.1}s] {n} kernels built, wall {:.0} ms; driver module {:.0} ms + pipeline {:.0} ms (summed over threads)",
+                    started.duration_since(t0).as_secs_f64(),
+                    started.elapsed().as_secs_f64() * 1e3,
+                    (a.module_ns.load(Relaxed) - before.1) as f64 / 1e6,
+                    (a.pipeline_ns.load(Relaxed) - before.2) as f64 / 1e6
+                );
+            }
+        }
     }
 
     fn flush(&mut self, stream_id: StreamId) -> Result<(), ServerError> {

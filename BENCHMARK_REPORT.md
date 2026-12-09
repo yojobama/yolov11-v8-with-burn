@@ -189,3 +189,31 @@ Batch 1 (no Ultralytics reference exists): v8n f32 10.0 / f16 5.2 / fp8 4.1 ms s
 ### Library update (cubecl 0.12.0-pre.3, burn 0.23.0-pre.3, cubek 0.4.0-pre.3)
 Upstream release notes with performance relevance: CubeK "hypercube races its default box with the next stage held in registers" (#1315, #1251), the convolution moved to the tile DSL (#1174, #1280, with grouped and strided-data-backward support), split-K slot merge (#1306), memory-pool rewrite (#2317, #2241), fused concat acceleration (#6618), conv bias-gradient speedup (#6394), AMD matmul codegen (#6679), autotune ranking by predicted time (#6644). Breaking: autotune moves from cubek to burn-cubecl (#6633), CubeK matmul restructured (#1271), profiling logger and tracing feature removed (#6631, #2311).
 Size of the change, pristine pre.2 vs pre.3 (line-ending differences ignored): cubek-matmul 95 files, cubecl-core 88, cubecl-runtime 130, cubecl-ir 34, burn-cubecl 54, burn-cubecl-fusion 41, cubecl-wgpu 24, cubek-convolution 22. My local patches touch few files, and 32 of them overlap upstream changes: cubecl-wgpu `stream.rs`, `schedule.rs`, `server.rs`, `mod.rs` (the barrier and pin patches), cubecl-spirv `compiler.rs`, cubecl-core `frontend/mod.rs`, cubek-convolution `launch/{base,strategy}.rs` and `backward_weight/split.rs`, nine burn-cubecl files (the conv `tune.rs` x3, `conv/mod.rs`, `im2col.rs`, `ops/tensor.rs`, ...), four burn-cubecl-fusion files (fp8 fuse types), burn-std/-backend/-tensor fp8 arms.
+
+## Compile-time profile (pre.3, v8n f16 batch 8, cold start)
+
+Measured from the compilation records CubeCL keeps in its environment database (`records/v1/compilation`, `compilation_batch`, decoded with a small CBOR reader), plus `CUBECL_COMPILE_STATS=1` (local cubecl-wgpu patch: driver module/pipeline time and wall time per `compile_queued`).
+
+| Quantity | Value |
+|---|---|
+| Cold `compile_pass(forward)` | 68-71 s at every autotune level (minimal / balanced / extensive), 215 kernels; warm: 0.06 s |
+| Kernel compile CPU time, summed | 44.3 s for 234 kernels (mean 189 ms, max 1.8 s) |
+| Kernel compile wall time | 5.9 s (40 batches, up to 12 threads): the parallel loader works |
+| Driver module + pipeline creation | 10-60 ms in total: not a factor |
+| Compile CPU by family | `RowMajorGlobalPartitionMatmul` 148 kernels 32.5 s; double-buffered conv (`Buffered`) 24 kernels 10.8 s; everything else < 1 s |
+| Time between compile batches | about 60 s of the 71 s: a dozen single-kernel batches 2.5-5.6 s apart, then four batches of 28-63 kernels each after a ~7 s gap |
+
+Reading: compilation itself is not the cold-start cost (6 s of wall); the time is spent *before* kernels are queued, in the autotune candidates. Candidate durations in the autotune log: `conv_im2col_1x1` 43 runs, 26 s; `unit-registers-matmul` 204 runs, 7 s; the `cube-staged` and `hypercube-last-arrival` matmul families enumerate over 6,000 candidates that are all declined or slower. Winners over v8n's decisions: 42 of 43 convolution decisions went to `simple_sync_cmma_*` (implicit GEMM), 1 to `conv_direct`; the `conv_im2col_*` candidates won none; all 17 matmul decisions went to `unit-registers-matmul`.
+
+`CUBECL_TUNE_SKIP=conv_im2col_1x1,conv_im2col_gather` (local patch in the conv forward tune set; the named candidates refuse at once) was measured cold:
+
+| Model | Cold compile pass | Steady-state forward (nosync, b8) |
+|---|---|---|
+| v8n f16 | 69 s -> 32.7 s (-53%) | 7.0 ms (baseline 7.1-7.3) |
+| v11n f16 | 80.7 s -> 63.0 s (-22%) | 7.8 ms vs 7.6 ms (single runs) |
+
+It stays opt-in: the effect on v11n is smaller and the 2.6% slower steady state is within the noise of one run but not shown to be free. Not done: a default skip list, pruning the matmul families, a persistent driver pipeline cache (the driver build is already negligible, so it would not help).
+
+## Graph replay (pre.3 software graph) at batch 1
+
+`YOLO_BENCH_GRAPH=1` captures the forward and replays it. Capture works for elementwise and single-convolution closures but fails for the v8n forward: "No room for 1024000 bytes in the memory held, and no page may be added (a graph capture is recording: plan the same work first)", i.e. the recording allocates a 1 MB buffer (the P3 class output) that the planning runs did not, with or without `YOLO_CAT_INFER` / `YOLO_BN_FUSED_STATS`. No replay speed-up is therefore measured. At batch 1 the eager loop is 4.4 ms nosync for about 250 launches (about 17 us each); enqueue time equals total time, so the host is blocked on queue backpressure and the loop looks GPU-side bound.
