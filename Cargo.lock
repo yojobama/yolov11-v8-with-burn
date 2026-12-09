@@ -1982,8 +1982,6 @@ dependencies = [
 [[package]]
 name = "cubecl-std"
 version = "0.12.0-pre.3"
-source = "registry+https://github.com/rust-lang/crates.io-index"
-checksum = "3bc62b1939062be5f12d56eb6abff5b8850603a54fd4a67673077b056c05fbdd"
 dependencies = [
  "cubecl-common",
  "cubecl-core",

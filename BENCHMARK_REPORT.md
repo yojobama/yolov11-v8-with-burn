@@ -217,3 +217,18 @@ It stays opt-in: the effect on v11n is smaller and the 2.6% slower steady state 
 ## Graph replay (pre.3 software graph) at batch 1
 
 `YOLO_BENCH_GRAPH=1` captures the forward and replays it. Capture works for elementwise and single-convolution closures but fails for the v8n forward: "No room for 1024000 bytes in the memory held, and no page may be added (a graph capture is recording: plan the same work first)", i.e. the recording allocates a 1 MB buffer (the P3 class output) that the planning runs did not, with or without `YOLO_CAT_INFER` / `YOLO_BN_FUSED_STATS`. No replay speed-up is therefore measured. At batch 1 the eager loop is 4.4 ms nosync for about 250 launches (about 17 us each); enqueue time equals total time, so the host is blocked on queue backpressure and the loop looks GPU-side bound.
+
+## Cold start, second pass: the time is device probes (items 2 and 4)
+
+Timing every step of the matmul tuner's candidate planning (`CUBECL_COMPILE_STATS=1`) showed the cold `compile_pass` is almost entirely **throughput probes**, not candidate lists, compilation or the matmul families: `Predictor::priority_of` -> `Peaks::measured` runs cubecl-std's device probes (memory at each footprint class, cache, shared memory, vector and matrix rate, cube rate per cube size, launch overhead) on first use, each 2.5-5 s because the sampler warms up to a plateau (up to 2 s) and then samples; summed they are about 68 s of the 68-71 s pass, on one thread, on the GPU (so they cannot be overlapped with each other). Their results only order and bound the autotune candidates, and are stored in the database, so a warm start never pays. Skipping the `cube-staged` and `hypercube-last-arrival` families (item 2 as first planned) changes nothing: those cost 0.00 s, they decline cheaply.
+
+Two opt-in switches, measured as total process wall time of a cold `bench` (v8n / v11n f16, batch 8, nosync, fresh database):
+
+| Setting | v8n | v11n |
+|---|---|---|
+| default | 115 s | 133 s |
+| `CUBECL_NO_PROBE=1` (no probing for candidate order) | 67 s | |
+| `CUBECL_PROBE_SCALE=0.1` (probe time budgets x0.1) | 62 s | |
+| both | 37 s | 47 s |
+
+Steady-state forward with the databases each setting produced, run warm and interleaved (3 rounds): 7.2-7.4 ms for all four on v8n; v11n 7.8 ms in both cold runs. The remaining 37-47 s is autotune racing and kernel compile. Stays opt-in (not made the default): set `CUBECL_NO_PROBE=1 CUBECL_PROBE_SCALE=0.1` for a first run. Item 4 (parallel planning) turned out to be moot: the single-threaded planning is the probes, which are GPU-bound; the candidate planning itself (list, prepare, estimate) is under 0.1 s in total.

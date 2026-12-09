@@ -34,6 +34,12 @@ impl core::fmt::Debug for Predictor {
 impl Predictor {
     /// The device `client` runs on, its peaks probed on it.
     pub fn on_device(client: &Client) -> Self {
+        // Local patch (burn-test): `CUBECL_NO_PROBE=1` orders candidates without probing the device. Each distinct
+        // footprint / cube size / instruction is a benchmark of 2.5-5 s on a cold start (about 68 s of the cold
+        // v8n pass), and they only decide the order candidates are tried in.
+        if std::env::var("CUBECL_NO_PROBE").is_ok_and(|v| v != "0") {
+            return Self::described(Hardware::from_client(client));
+        }
         Self {
             hw: Hardware::from_client(client),
             client: Some(client.clone()),

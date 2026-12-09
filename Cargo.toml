@@ -36,3 +36,4 @@ burn-instrument = { path = "vendor/burn-instrument" }
 burn-store = { path = "vendor/burn-store" }
 burn-ir = { path = "vendor/burn-ir" }
 burn-flex = { path = "vendor/burn-flex" }
+cubecl-std = { path = "vendor/cubecl-std" }

@@ -119,21 +119,40 @@ impl Peaks {
         arithmetic: Arithmetic,
     ) -> Self {
         let demand = estimate.demand.unwrap_or(demand);
+        // Local patch (burn-test): per-probe timing, `CUBECL_COMPILE_STATS=1`.
+        fn timed<T>(what: &'static str, f: impl FnOnce() -> T) -> T {
+            static T: std::sync::Mutex<Vec<(&'static str, u64, u64, u64)>> = std::sync::Mutex::new(Vec::new());
+            let t0 = std::time::Instant::now();
+            let v = f();
+            let ns = t0.elapsed().as_nanos() as u64;
+            if std::env::var_os("CUBECL_COMPILE_STATS").is_some() {
+                let mut t = T.lock().unwrap();
+                match t.iter_mut().find(|e| e.0 == what) {
+                    Some(e) => { e.1 += 1; e.2 += ns; if ns > 1_000_000 { e.3 += 1; } }
+                    None => t.push((what, 1, ns, (ns > 1_000_000) as u64)),
+                }
+                if ns > 100_000_000 {
+                    eprintln!("[probe] {what}: {:.2} s this call; totals: {}", ns as f64 / 1e9,
+                        t.iter().map(|e| format!("{} {:.1}s/{} calls/{} slow", e.0, e.2 as f64 / 1e9, e.1, e.3)).collect::<Vec<_>>().join("; "));
+                }
+            }
+            v
+        }
         // A threshold of one is the peak itself: only the rate is read.
         let rate = |key| compute_bound(client, key, demand, 1.0).resource.peak_per_s;
         Self {
-            memory_bytes_per_s: memory_bound(client, MemoryAccess::Copy, demand, 1.0)
+            memory_bytes_per_s: timed("memory", || memory_bound(client, MemoryAccess::Copy, demand, 1.0)
                 .resource
-                .peak_per_s,
-            cache_bytes_per_s: measure_cache_read(
+                .peak_per_s),
+            cache_bytes_per_s: timed("cache", || measure_cache_read(
                 client,
                 Self::reread_footprint(estimate, demand, hw),
-            ),
-            shared_bytes_per_s: measure_shared_read(client),
-            vector_ops_per_s: rate(arithmetic.vector),
-            matrix_ops_per_s: arithmetic.matrix.map(rate),
-            cubes_per_s: measure_cube_rate(client, estimate.cube.units),
-            launch_overhead: measure_launch_overhead(client),
+            )),
+            shared_bytes_per_s: timed("shared", || measure_shared_read(client)),
+            vector_ops_per_s: timed("vector", || rate(arithmetic.vector)),
+            matrix_ops_per_s: timed("matrix", || arithmetic.matrix.map(rate)),
+            cubes_per_s: timed("cube_rate", || measure_cube_rate(client, estimate.cube.units)),
+            launch_overhead: timed("launch_overhead", || measure_launch_overhead(client)),
         }
     }
 
