@@ -384,12 +384,37 @@ fn bench(model: &str, imgsz: usize, batch: usize, iters: usize, classes: usize, 
     // per-iteration sync stall (the intermediate results are dropped, their memory recycled by the pool).
     let chunk: usize = std::env::var("YOLO_BENCH_CHUNK").ok().and_then(|s| s.parse().ok()).filter(|&c| c > 0).unwrap_or(0);
     let nosync = std::env::var_os("YOLO_BENCH_NOSYNC").is_some_and(|v| v != "0");
+    // YOLO_BENCH_GRAPH=1: the forward pass is captured once and replayed (cubecl's software graph: pipeline lookups,
+    // bind groups and uniforms are resolved at capture, replay only re-encodes), to measure the host launch overhead
+    // it removes; with the per-iteration sync (the default) or without (YOLO_BENCH_NOSYNC=1).
+    if std::env::var_os("YOLO_BENCH_GRAPH").is_some_and(|v| v != "0") {
+        let no_sum = std::env::var_os("YOLO_BENCH_GRAPH_NOSUM").is_some();
+        let mut g = burn::tensor::capture(&device, || { let s = yolo.forward(x.clone()).scores; if no_sum { s.reshape([1, 1, -1]).slice([0..1, 0..1, 0..1]) } else { s.sum().reshape([1, 1, 1]) } });
+        println!("graph: hardware replay = {} ({:?})", g.is_hardware(), g.capture_error());
+        for _ in 0..warmup {
+            let _ = unsafe { g.replay() }.clone().into_data();
+        }
+        let t = Instant::now();
+        if nosync {
+            for _ in 0..iters {
+                let _ = unsafe { g.replay() };
+            }
+            let _ = g.output().clone().into_data();
+        } else {
+            for _ in 0..iters {
+                let _ = unsafe { g.replay() }.clone().into_data();
+            }
+        }
+        rate(&format!("{model} forward-graph  b{batch} {imgsz}px"), t.elapsed().as_secs_f64());
+    }
     let t = Instant::now();
     if nosync {
         let mut last: Option<Tensor<1>> = None;
         for _ in 0..iters {
             last = Some(yolo.forward(x.clone()).scores.sum());
         }
+        // host time to enqueue everything (the GPU may still be running): an upper bound of what graph replay can save
+        println!("  nosync enqueue only: {:.2} ms/iter", t.elapsed().as_secs_f64() * 1e3 / iters as f64);
         let _ = last.unwrap().into_scalar::<f32>();
     } else if chunk > 0 {
         let mut t0 = Instant::now();
