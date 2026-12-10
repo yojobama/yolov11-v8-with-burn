@@ -71,24 +71,24 @@ PyTorch's f32 forward is faster than yolo-burn's f32 forward (cause not investig
 training are faster. An earlier version of this table gave
 425 img/s for PyTorch's forward and 114 ms for the f32 train step; neither reproduces on the current stack.
 
-Re-measured 2026-12-10 on the merged pre.3 build (`feat/gpu-nms-pre3`: cubecl 0.12.0-pre.3, burn 0.23.0-pre.3,
-cubek 0.4.0-pre.3 + vendored patches; `YOLO_BENCH_NOSYNC=1`, 800 timed iterations, batch 8, 640 px):
+Re-measured 2026-12-10 on the merged pre.3 build (main: cubecl 0.12.0-pre.3, burn 0.23.0-pre.3,
+cubek 0.4.0-pre.3 + vendored patches; `YOLO_BENCH_NOSYNC=1`, 800 timed iterations, batch 8, 640 px, local LLM server
+stopped; `scripts/bench_ultralytics.sh`; the two rounds agree within 0.3 %):
 
-| | yolo-burn nosync | yolo-burn synced |
-|---|---|---|
-| v8n f32 | 33.6 ms | |
-| v8n f32 + `CUBEK_F32_STAGE=f16` | 17.3 ms | |
-| v8n f16 | **7.15 ms** | |
-| v8n fp8 (`YOLO_FP8=1`) | **6.3 ms** | |
-| v11n f32 | 20.4 ms | |
-| v11n f32 + `CUBEK_F32_STAGE=f16` | 11.7 ms | |
-| v11n f16 | **7.75 ms** | |
-| v11n fp8 (`YOLO_FP8=1`) | **7.15 ms** | |
-| train step AMP (`CUBEK_F32_STAGE=f16 YOLO_AMP=1`) | v8n 29.9 ms, v11n 34.5 ms | |
+| | yolo-burn nosync |
+|---|---|
+| v8n f32 | 23.3 ms (343 img/s) |
+| v8n f32 + `CUBEK_F32_STAGE=f16` | 10.8 ms (741 img/s) |
+| v8n f16 | **7.1 ms (1131 img/s)** |
+| v8n fp8 (`YOLO_FP8=1`) | **6.2 ms (1281 img/s)** |
+| v11n f32 | 19.8 ms (404 img/s) |
+| v11n f32 + `CUBEK_F32_STAGE=f16` | 11.6 ms (688 img/s) |
+| v11n f16 | **7.6 ms (1052 img/s)** |
+| v11n fp8 (`YOLO_FP8=1`) | **7.1 ms (1125 img/s)** |
+| train step AMP (`CUBEK_F32_STAGE=f16 YOLO_AMP=1`) | v8n 31.0 ms (258 img/s), v11n 37.5 ms (213 img/s) |
 
-The f32 rows read ~1.5x slower than the 2026-12-08 measurement of the same code path because the GPU was shared with
-another workload during this run; f16/fp8 are unaffected. Cold start (fresh autotune database) is 115-133 s by default,
-37-47 s with `CUBECL_NO_PROBE=1 CUBECL_PROBE_SCALE=0.1` (both opt-in; steady state unchanged). See `BENCHMARK_REPORT.md`.
+Cold start (fresh autotune database) is 115-133 s by default, 37-47 s with `CUBECL_NO_PROBE=1 CUBECL_PROBE_SCALE=0.1`
+(both opt-in; steady state unchanged). See `BENCHMARK_REPORT.md`.
 
 History of the train step (img/s, same model and batch; each row is the code at that round, not re-measured): original
 f32 step 43 (186 ms); round 8 (AMP) 132 (60.7 ms); round 9 162 (49.5 ms); round 10, fused loss, 223 (35.9 ms).
@@ -120,12 +120,14 @@ tools run alternately for 2 rounds (mean of the two shown; rounds agreed within 
 | YOLOv8n | **9.6 ms (834 img/s)** | 14.1 ms (568 img/s) | 1.47x |
 | YOLO11n | **10.1 ms (797 img/s)** | 18.6 ms (430 img/s) | 1.84x |
 
-**Update 2026-12-10** (merged pre.3 build, `feat/gpu-nms-pre3`; nosync, GPU throughput): v8n f16 **7.15 ms**
-(1.98x vs Ultralytics f32), v8n fp8 **6.3 ms** (2.26x), v11n f16 **7.75 ms** (2.43x), v11n fp8 **7.15 ms** (2.63x);
-AMP train step v8n 29.9 ms (1.57x), v11n 34.5 ms (1.73x). f32-with-f16-stage is 13.9-20.7 ms (v8n) and 11.7 ms (v11n).
-The detect path also gained a GPU confidence compaction before the NMS readback (~3x faster sequential f16 detect).
-Ultralytics could not be re-run here (its PyTorch build is CUDA-only, the GPU is AMD); the Ultralytics column is the
-same-GPU Linux ROCm measurement above. Details and caveats: `BENCHMARK_REPORT.md`.
+**Update 2026-12-10** (merged pre.3 build on main; nosync, GPU throughput, local LLM server stopped, two rounds
+agreeing within 0.3 %; `scripts/bench_ultralytics.sh`): v8n f16 **7.1 ms (1131 img/s)** (1.99x vs Ultralytics f32),
+v8n fp8 **6.2 ms** (2.28x), v11n f16 **7.6 ms (1052 img/s)** (2.45x), v11n fp8 **7.1 ms** (2.62x); AMP train step
+v8n 31.0 ms (1.52x), v11n 37.5 ms (1.59x). f32 forward: v8n 23.3 ms (1.65x slower than Ultralytics), v11n 19.8 ms
+(parity); f32-with-f16-stage: v8n 10.8 ms (1.31x faster), v11n 11.6 ms (1.66x faster). The detect path also gained a
+GPU confidence compaction before the NMS readback (~3x faster sequential f16 detect). Ultralytics could not be re-run
+here (its PyTorch build is CUDA-only, the GPU is AMD); the Ultralytics column is the same-GPU Linux ROCm measurement
+above. Details and caveats: `BENCHMARK_REPORT.md`.
 
 Caveats: the inference row compares f16 against the f32 forward that `bench_torch.py` measures (PyTorch fp16 inference was
 not measured; earlier f32-vs-f32 numbers are in Round 13 and Round 16 below, where the forward passes are about equal on

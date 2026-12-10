@@ -233,16 +233,16 @@ Two opt-in switches, measured as total process wall time of a cold `bench` (v8n 
 
 Steady-state forward with the databases each setting produced, run warm and interleaved (3 rounds): 7.2-7.4 ms for all four on v8n; v11n 7.8 ms in both cold runs. The remaining 37-47 s is autotune racing and kernel compile. Stays opt-in (not made the default): set `CUBECL_NO_PROBE=1 CUBECL_PROBE_SCALE=0.1` for a first run. Item 4 (parallel planning) turned out to be moot: the single-threaded planning is the probes, which are GPU-bound; the candidate planning itself (list, prepare, estimate) is under 0.1 s in total. Lowering `CUBECL_AUTOTUNE_LEVEL` does not help either (minimal 40 s, balanced 39 s cold, and minimal costs ~1.3 ms steady state): the rest is GPU-bound racing and compilation, not something to parallelise.
 
-## Current state vs Ultralytics (2026-12-09/10, merged pre.3 build)
+## Current state vs Ultralytics (2026-12-10, merged pre.3 build, uncontended)
 
-`feat/gpu-nms-pre3` (cubecl 0.12.0-pre.3 / burn 0.23.0-pre.3 / cubek 0.4.0-pre.3 plus the vendored patches, GPU NMS compaction), Windows/Adrenalin. Ultralytics cannot run on this GPU (its PyTorch build here is CUDA-only), so the Ultralytics column is the README's same-GPU Linux ROCm measurement (f32, eval mode, no fp16, synchronised at the end of the loop). yolo-burn is measured with `YOLO_BENCH_NOSYNC=1` (the like-for-like column), batch 8, 640 px, two rounds of 800 iterations after warm-up.
+main (cubecl 0.12.0-pre.3 / burn 0.23.0-pre.3 / cubek 0.4.0-pre.3 plus the vendored patches, GPU NMS compaction), Windows/Adrenalin, local LLM server stopped. Ultralytics cannot run on this GPU (its PyTorch build here is CUDA-only), so the Ultralytics column is the README's same-GPU Linux ROCm measurement (f32, eval mode, no fp16, synchronised at the end of the loop). yolo-burn is measured with `YOLO_BENCH_NOSYNC=1` (the like-for-like column), batch 8, 640 px, two rounds of 800 iterations after warm-up (`scripts/bench_ultralytics.sh`); the two rounds agree within 0.3 % in every config.
 
-**Caveat:** the GPU was shared with another workload during these runs (the local LLM server). The f32 rows read ~1.5x slower than the 2026-12-08 comparison in this file (v8n f32 33.9 vs 22.9 ms) while f16/fp8 read faster; absolute f32 numbers here are not comparable across sessions. Read the ratios with that in mind.
+An earlier run of the same sweep on 2026-12-09, with the LLM server running, read v8n f32 33.9 ms (vs 23.3 ms here) and v8n f32+stage16 20.7/13.9 ms: f32 is the contention-sensitive path, f16/fp8 were unaffected. The table below is the uncontended run.
 
 | forward, nosync | Ultralytics f32 | yolo-burn f32 | f32 + `CUBEK_F32_STAGE=f16` | f16 | fp8 |
 |---|---|---|---|---|---|
-| v8n | 14.1-14.4 ms | 33.9/33.4 ms (contention) | 20.7/13.9 ms | **7.2/7.1 ms (1.98x)** | **6.3/6.3 ms (2.26x)** |
-| v11n | 18.6-20.4 ms | 20.4/20.3 ms | 11.7/11.7 ms (1.7x) | **7.8/7.7 ms (2.43x)** | **7.1/7.2 ms (2.63x)** |
-| train step, AMP (`CUBEK_F32_STAGE=f16 YOLO_AMP=1`) | 47.0 / 59.6 ms | | | | **29.9 ms (1.57x) / 34.5 ms (1.73x)** |
+| v8n | 14.1-14.4 ms | 23.3 ms (**1.63x slower**) | 10.8 ms (1.32x faster) | **7.1 ms (1.99x)** | **6.2 ms (2.28x)** |
+| v11n | 18.6-20.4 ms | 19.8 ms (parity) | 11.6 ms (1.66x faster) | **7.6 ms (2.45x)** | **7.1 ms (2.62x)** |
+| train step, AMP (`CUBEK_F32_STAGE=f16 YOLO_AMP=1`) | 47.0 / 59.6 ms | | | | **31.0 ms (1.52x) / 37.5 ms (1.59x)** |
 
-f16 forward speed-ups vs the 2026-12-08 table: v8n 1.6x -> 2.0x, v11n 2.4x -> 2.4-2.6x; fp8 v8n 2.0x -> 2.3x. The train step matches the 2026-12-08 numbers (29.9 vs 30.6, 34.5 vs 38.4 ms). The detect path is no longer readback-bound at the old scale: the confidence compaction before the readback (GPU NMS stage 1) cut the sequential f16 detect ~3x.
+f16 forward speed-ups vs the 2026-12-08 table: v8n 1.6x -> 2.0x, v11n 2.4x -> 2.45x; fp8 v8n 2.0x -> 2.28x. The train step is a little above the 2026-12-08 numbers (31.0 vs 30.6, 37.5 vs 38.4 ms). The detect path is no longer readback-bound at the old scale: the confidence compaction before the readback (GPU NMS stage 1) cut the sequential f16 detect ~3x.
