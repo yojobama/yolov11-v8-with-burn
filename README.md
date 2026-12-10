@@ -113,25 +113,33 @@ tools run alternately for 2 rounds (mean of the two shown; rounds agreed within 
 | YOLOv8n | **28.1 ms (285 img/s)** | 47.0 ms (170 img/s) | 1.68x | 148 ms (54 img/s) |
 | YOLO11n | **31.7 ms (253 img/s)** | 59.6 ms (134 img/s) | 1.88x | 141 ms (57 img/s) |
 
-**Inference** (forward only, no NMS):
+**Inference, f32 vs f32** (the fair comparison; forward only, no NMS; yolo-burn re-measured 2026-12-10 on main,
+nosync, LLM server stopped, `scripts/bench_ultralytics.sh`; Ultralytics is the 2026-12-04 same-GPU ROCm measurement):
 
-| model | yolo-burn, f16 | Ultralytics, f32 | speed-up |
+| model | yolo-burn f32 | Ultralytics f32 | result |
 |---|---|---|---|
-| YOLOv8n | **9.6 ms (834 img/s)** | 14.1 ms (568 img/s) | 1.47x |
-| YOLO11n | **10.1 ms (797 img/s)** | 18.6 ms (430 img/s) | 1.84x |
+| YOLOv8n | 23.3 ms | 14.1-14.4 ms | **1.63x slower** |
+| YOLO11n | 19.8 ms | 18.6-20.4 ms | parity |
 
-**Update 2026-12-10** (merged pre.3 build on main; nosync, GPU throughput, local LLM server stopped, two rounds
-agreeing within 0.3 %; `scripts/bench_ultralytics.sh`): v8n f16 **7.1 ms (1131 img/s)** (1.99x vs Ultralytics f32),
-v8n fp8 **6.2 ms** (2.28x), v11n f16 **7.6 ms (1052 img/s)** (2.45x), v11n fp8 **7.1 ms** (2.62x); AMP train step
-v8n 31.0 ms (1.52x), v11n 37.5 ms (1.59x). f32 forward: v8n 23.3 ms (1.65x slower than Ultralytics), v11n 19.8 ms
-(parity); f32-with-f16-stage: v8n 10.8 ms (1.31x faster), v11n 11.6 ms (1.66x faster). The detect path also gained a
-GPU confidence compaction before the NMS readback (~3x faster sequential f16 detect). Ultralytics could not be re-run
-here (its PyTorch build is CUDA-only, the GPU is AMD); the Ultralytics column is the same-GPU Linux ROCm measurement
-above. Details and caveats: `BENCHMARK_REPORT.md`.
+**Inference, f16/fp8 vs Ultralytics f32** (different precision — shown for completeness, not as an iso-accuracy
+comparison; yolo-burn 2026-12-10, Ultralytics 2026-12-04):
 
-Caveats: the inference row compares f16 against the f32 forward that `bench_torch.py` measures (PyTorch fp16 inference was
-not measured; earlier f32-vs-f32 numbers are in Round 13 and Round 16 below, where the forward passes are about equal on
-YOLOv8n). yolo-burn's f16 and AMP paths round convolution inputs to f16 (gradient error vs f32 about 1e-3 relative, see
+| model | yolo-burn f16 | vs Ultralytics f32 | yolo-burn fp8 | vs Ultralytics f32 |
+|---|---|---|---|---|
+| YOLOv8n | 7.1 ms (1131 img/s) | 1.99x faster | 6.2 ms (1281 img/s) | 2.28x faster |
+| YOLO11n | 7.6 ms (1052 img/s) | 2.45x faster | 7.1 ms (1125 img/s) | 2.62x faster |
+
+The honest headline is the f32 row: **on equal footing yolo-burn is 1.63x slower on YOLOv8n and at parity on
+YOLO11n.** RDNA4 has no f32 matrix units, so the f32 convolutions run on scalar FMA; `CUBEK_F32_STAGE=f16` (f32
+activations and BatchNorm, f16 GEMM inputs, f32 accumulate) recovers the gap and then some: v8n 10.8 ms (1.32x
+faster), v11n 11.6 ms (1.66x faster), at ~1e-3 relative error on convolution inputs. The f16/fp8 rows above are
+further along the same trade. AMP train step (2026-12-10): v8n 31.0 ms (1.52x faster than Ultralytics AMP 47.0),
+v11n 37.5 ms (1.59x faster than 59.6). The detect path also gained a GPU confidence compaction before the NMS
+readback (~3x faster sequential f16 detect). Ultralytics could not be re-run here (its PyTorch build is CUDA-only,
+the GPU is AMD); its numbers are the same-GPU Linux ROCm measurement above. Details and caveats:
+`BENCHMARK_REPORT.md`.
+
+Caveats: yolo-burn's f16 and AMP paths round convolution inputs to f16 (gradient error vs f32 about 1e-3 relative, see
 Round 4). The training numbers are steady-state step times on a fixed synthetic batch: they exclude the data loader and
 kernel compilation (cached autotune results make a real run start in about 7 s; a fresh one takes 1-2 min). One GPU, one
 machine, small models only; do not read these as results for other hardware.

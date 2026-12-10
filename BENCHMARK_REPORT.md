@@ -239,10 +239,22 @@ main (cubecl 0.12.0-pre.3 / burn 0.23.0-pre.3 / cubek 0.4.0-pre.3 plus the vendo
 
 An earlier run of the same sweep on 2026-12-09, with the LLM server running, read v8n f32 33.9 ms (vs 23.3 ms here) and v8n f32+stage16 20.7/13.9 ms: f32 is the contention-sensitive path, f16/fp8 were unaffected. The table below is the uncontended run.
 
-| forward, nosync | Ultralytics f32 | yolo-burn f32 | f32 + `CUBEK_F32_STAGE=f16` | f16 | fp8 |
-|---|---|---|---|---|---|
-| v8n | 14.1-14.4 ms | 23.3 ms (**1.63x slower**) | 10.8 ms (1.32x faster) | **7.1 ms (1.99x)** | **6.2 ms (2.28x)** |
-| v11n | 18.6-20.4 ms | 19.8 ms (parity) | 11.6 ms (1.66x faster) | **7.6 ms (2.45x)** | **7.1 ms (2.62x)** |
-| train step, AMP (`CUBEK_F32_STAGE=f16 YOLO_AMP=1`) | 47.0 / 59.6 ms | | | | **31.0 ms (1.52x) / 37.5 ms (1.59x)** |
+**The like-for-like (f32 vs f32) comparison — the headline:**
+
+| forward, nosync | Ultralytics f32 | yolo-burn f32 | result |
+|---|---|---|---|
+| v8n | 14.1-14.4 ms | 23.3 ms | **1.63x slower** |
+| v11n | 18.6-20.4 ms | 19.8 ms | **parity** |
+
+f32 + `CUBEK_F32_STAGE=f16` (f32 activations/BN, f16 GEMM inputs, f32 accumulate): v8n 10.8 ms (1.32x faster than Ultralytics f32), v11n 11.6 ms (1.66x faster).
+
+f16/fp8 vs Ultralytics f32 are **not** iso-accuracy comparisons; shown for completeness:
+
+| forward, nosync | f16 | vs Ultralytics f32 | fp8 | vs Ultralytics f32 |
+|---|---|---|---|---|
+| v8n | 7.1 ms | 1.99x faster | 6.2 ms | 2.28x faster |
+| v11n | 7.6 ms | 2.45x faster | 7.1 ms | 2.62x faster |
+
+Train step, AMP (`CUBEK_F32_STAGE=f16 YOLO_AMP=1`): v8n 31.0 ms (1.52x faster than Ultralytics AMP 47.0), v11n 37.5 ms (1.59x faster than 59.6).
 
 f16 forward speed-ups vs the 2026-12-08 table: v8n 1.6x -> 2.0x, v11n 2.4x -> 2.45x; fp8 v8n 2.0x -> 2.28x. The train step is a little above the 2026-12-08 numbers (31.0 vs 30.6, 37.5 vs 38.4 ms). The detect path is no longer readback-bound at the old scale: the confidence compaction before the readback (GPU NMS stage 1) cut the sequential f16 detect ~3x.
