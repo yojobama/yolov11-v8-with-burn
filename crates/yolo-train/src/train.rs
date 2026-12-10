@@ -191,12 +191,7 @@ pub fn train(cfg: &TrainConfig) -> Result<TrainSummary> {
         let timing = std::env::var_os("YOLO_TRAIN_TIMING").is_some();
         let mut tacc = [0f64; 6];
         let mut cacc = [0f64; 6];
-        let thread_cpu_ms = || {
-            let mut ts = libc::timespec { tv_sec: 0, tv_nsec: 0 };
-            // SAFETY: valid pointer to a timespec; CLOCK_THREAD_CPUTIME_ID is always available on Linux.
-            unsafe { libc::clock_gettime(libc::CLOCK_THREAD_CPUTIME_ID, &mut ts) };
-            ts.tv_sec as f64 * 1e3 + ts.tv_nsec as f64 * 1e-6
-        };
+        let thread_cpu_ms = || cpu_time::ThreadTime::now().as_duration().as_secs_f64() * 1e3;
         let (mut tmark, mut cmark) = (Instant::now(), thread_cpu_ms());
         let mut lap = |slot: usize, tacc: &mut [f64; 6], cacc: &mut [f64; 6]| {
             if timing {
